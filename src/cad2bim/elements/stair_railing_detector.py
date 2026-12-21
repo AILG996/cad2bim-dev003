@@ -772,6 +772,7 @@ def _orient_and_build_shaft_floor(
     g_idx: int,
     step_seq_start: int,
     land_seq_start: int,
+    walls: list[dict] | None = None,
 ) -> tuple[list[dict], Polygon, list[dict], int, int]:
     """
     依据 `上`/`下` 指向标注判定双跑第一跑、上行方向与休息平台端，
@@ -903,11 +904,44 @@ def _orient_and_build_shaft_floor(
 
     if is_double:
         f0 = run_list[0]
-        l_w = max(f0["width_mm"], max(f["u1"] for f in run_list) - min(f["u0"] for f in run_list))
-        l_u_c = 0.5 * (min(f["u0"] for f in run_list) + max(f["u1"] for f in run_list))
+        l_u_lo = min(f["u0"] for f in run_list)
+        l_u_hi = max(f["u1"] for f in run_list)
+        l_w = max(f0["width_mm"], l_u_hi - l_u_lo)
+        l_u_c = 0.5 * (l_u_lo + l_u_hi)
         l_depth = min(1300.0, max(900.0, f0["width_mm"] * 0.9))
         # f1_asc=True 则平台在 n1 端，否则在 n0 端
-        l_n_c = (max(f["n1"] for f in run_list) + l_depth * 0.5) if f1_asc else (min(f["n0"] for f in run_list) - l_depth * 0.5)
+        n_end = max(f["n1"] for f in run_list) if f1_asc else min(f["n0"] for f in run_list)
+        dir_sign = 1.0 if f1_asc else -1.0
+        # 优先将中间休息平台延伸至楼梯井真实封堵后墙内表面（避免固定 1300 mm 截短留缝）
+        if walls:
+            ux_l, uy_l, nx_l, ny_l = float(f0["ux"]), float(f0["uy"]), float(f0["nx"]), float(f0["ny"])
+            span_u = max(1.0, l_u_hi - l_u_lo)
+            best_wall = None
+            for w in walls:
+                ai = _wall_axis_info(w)
+                if ai is None:
+                    continue
+                wx1, wy1, wx2, wy2, wthick = ai
+                wdx, wdy = wx2 - wx1, wy2 - wy1
+                wl = math.hypot(wdx, wdy)
+                if wl < 400.0:
+                    continue
+                if abs((wdx / wl) * ux_l + (wdy / wl) * uy_l) < 0.95:
+                    continue
+                wu1 = wx1 * ux_l + wy1 * uy_l
+                wu2 = wx2 * ux_l + wy2 * uy_l
+                w_u0, w_u1 = (wu1, wu2) if wu1 <= wu2 else (wu2, wu1)
+                ov_u = min(l_u_hi, w_u1) - max(l_u_lo, w_u0)
+                if ov_u / span_u < 0.40:
+                    continue
+                w_cn = 0.5 * ((wx1 + wx2) * nx_l + (wy1 + wy2) * ny_l)
+                inner_dist = dir_sign * (w_cn - n_end) - wthick * 0.5
+                if 900.0 <= inner_dist <= 2400.0:
+                    if best_wall is None or inner_dist < best_wall:
+                        best_wall = inner_dist
+            if best_wall is not None:
+                l_depth = best_wall
+        l_n_c = n_end + dir_sign * l_depth * 0.5
         lcx = f0["ux"] * l_u_c + f0["nx"] * l_n_c
         lcy = f0["uy"] * l_u_c + f0["ny"] * l_n_c
         land_prof = _rect_from_center(lcx, lcy, f0["ux"], f0["uy"], l_w, l_depth)
@@ -1656,7 +1690,8 @@ def build_stairs_and_railings_across_storeys(
                 use_grp = [g0, other_fl]
 
             els, wpoly, finfos, step_seq, land_seq = _orient_and_build_shaft_floor(
-                use_grp, fdata["markers"], sid, sname, zb, zt, g_idx, step_seq, land_seq
+                use_grp, fdata["markers"], sid, sname, zb, zt, g_idx, step_seq, land_seq,
+                walls=ent.get("walls", []),
             )
             f_stairs.extend(els)
             f_wells.append(wpoly)

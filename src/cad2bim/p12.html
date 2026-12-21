@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>P12 · 梁与楼板核查</title>
+<style>
+*{box-sizing:border-box}body{--ink:#183346;--a:#006d6c;--line:#d6e1e5;margin:0;background:#f2f5f6;color:var(--ink);font:14px/1.6 "Microsoft Yahei",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1320px;margin:auto;padding:24px 32px 44px}header,nav,.head,.legend,.links,.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}header,.head,.row{justify-content:space-between}
+h1,h2,h3,p{margin:0}h1{font-size:25px;letter-spacing:1px}h2{font-size:18px}h3{font-size:15px}small,.sub{color:#59707f;font-size:13px}.ok{color:var(--a);font-weight:600;background:#dff2ed;border-radius:5px;padding:5px 12px}
+button,select,a{font:inherit;cursor:pointer;color:var(--a);border:1px solid #c4d6dc;background:white;border-radius:6px;padding:6px 12px;text-decoration:none}
+nav{margin:18px 0 12px}button:hover,a:hover,tr[data-i]:hover{background:#eff9f8}
+button[aria-pressed=true]{background:var(--ink);color:white;border-color:var(--ink)}
+#summary{margin-left:auto;font-weight:600}.grid{display:grid;grid-template-columns:1.6fr 1fr;gap:16px;align-items:start}
+article,aside,section{background:white;border:1px solid var(--line);border-radius:12px;min-width:0;padding:18px 22px}
+section{margin-top:16px}#plan{width:100%;height:clamp(440px,54vh,620px);display:block;background:radial-gradient(#dfe8eb .9px,transparent 1px) 0 0/18px 18px,#f9fbfc;border-radius:6px;margin:12px 0}
+svg text{font-family:inherit}#plan .pick{cursor:pointer;stroke-width:1.3;vector-effect:non-scaling-stroke}#plan .pick:hover{stroke:#da531e;stroke-width:3}#plan .on{fill:#ffcb7a;stroke:#b74213;stroke-width:2.5}
+.legend{font-size:12px;gap:14px}.legend i{display:inline-block;width:12px;height:12px;vertical-align:-1px;margin-right:5px;border-radius:2px}
+select{width:100%;margin:12px 0;color:var(--ink);font-weight:bold}#cross{width:100%;height:143px;display:block;background:#f6f9fa;border-radius:6px}
+#status{font-size:20px;margin-top:8px}.row{padding:6px 0;border-bottom:1px solid #e9eff1;gap:4px;font-size:13px}.row span{color:#607581}.row b{max-width:76%;text-align:right;overflow-wrap:anywhere}
+#trace{font-size:13px;margin-top:12px;overflow-wrap:anywhere;color:#445e6c}.hint{margin-top:12px;padding:10px 12px;background:#fff5e5;color:#814b13;border-radius:6px;font-size:13px}
+.links{margin-top:12px;gap:6px}.links a{font-size:13px;padding:4px 9px}.scroll{overflow:auto}table{border-collapse:collapse;width:100%;text-align:left;white-space:nowrap;margin-top:10px;font-size:13px}th,td{padding:7px 12px;border-bottom:1px solid #e4ecee}th{color:#5e7380;background:#f5f8f9}tr[data-i]{cursor:pointer}tr.current{background:#fff1d8}#held{margin-top:12px;color:#576d7b;font-size:13px}summary{cursor:pointer}#held div{display:inline-block;background:#f2f5f6;margin:6px 6px 0 0;padding:5px 10px;border-radius:4px}
+@media(max-width:860px){.grid{grid-template-columns:100%}main{padding:14px}article,aside,section{padding:14px}#summary{margin:0;width:100%}nav{gap:6px}button{font-size:13px;padding:6px 9px}#plan{height:420px}h1{font-size:22px}}
+</style>
+<main>
+<header><div><h1>梁与楼板核查</h1><div class="sub" id="run"></div></div><span class="ok">✓ P08 → P10 已自检</span></header>
+<nav><button id="frame">001 · 二层梁板</button><button id="drop">002 · 五层降板</button><button id="before">试验 · 改前</button><button id="demo">试验 · 改后</button><span id="summary"></span></nav>
+<div class="grid">
+<article><div class="head"><h2 id="title"></h2><small>全局 XY · 毫米　↑ Y</small></div>
+<svg id="plan" role="img" aria-label="可点选的梁跨和板区"></svg>
+<div class="legend" id="legend"></div><p id="note" class="hint"></p>
+</article>
+<aside><div class="head"><h2>构件剖面</h2><small>IFC 实测 · 毫米</small></div>
+<select id="choice" aria-label="选择构件"></select>
+<svg viewBox="0 0 340 145" id="cross" aria-label="截面及标高"></svg>
+<h3 id="status"></h3><div id="numbers"></div><div id="trace"></div><div class="links" id="links"></div>
+</aside></div>
+<section><div class="head"><h2>分段规格与板区体积</h2><small>点选记录查看位置与来源 · 尺寸单位 mm</small></div>
+<div class="scroll"><table><thead><tr><th>构件</th><th>跨次 / 区域</th><th>净跨 / 净面积</th><th>宽 × 高 / 厚</th><th>底 → 顶</th><th>体积 m³</th><th>标注 / 边界</th></tr></thead><tbody id="list"></tbody></table></div>
+<details id="held"><summary></summary><p></p></details><div class="links" id="files"></div></section>
+</main>
+<script>
+const d=/*DATA*/;
+const $=id=>document.getElementById(id), text=(id,v)=>$(id).textContent=v;
+let key,group,selected;
+const n=v=>Number(v.toFixed(6)),beam=e=>e.category==='beam',dep=e=>e.height_mm||e.thickness_mm;
+const el=(tag,parent,txt,attrs={})=>{const t=document.createElement(tag);t.textContent=txt;for(const k in attrs)t.setAttribute(k,attrs[k]);parent.append(t);return t};
+const svg=(p,tag,attrs,t='')=>{const o=document.createElementNS('http://www.w3.org/2000/svg',tag);for(const k in attrs)o.setAttribute(k,attrs[k]);o.textContent=t;p.append(o);return o};
+const bounds=ring=>[0,1].map(i=>{const a=ring.map(p=>p[i]);return [Math.min(...a),Math.max(...a)]});
+const label=(p,x,y,t,size,color='#193848',angle=0)=>svg(p,'text',{x,y,'font-size':size,'fill':color,'text-anchor':'middle','pointer-events':'none','dominant-baseline':'central',transform:'rotate('+angle+' '+x+' '+y+')'},t);
+const color=e=>beam(e)?(e.provenance.local_id?'#aa611b':'#294e69'):dep(e)===150?'#a7c8ee':'#aee2d9';
+const size=e=>beam(e)?e.width_mm+' × '+dep(e):'厚 '+dep(e);
+const zone=e=>beam(e)?e.provenance.ordinal?e.provenance.ordinal+' / '+e.provenance.count:'平面斜梁':key==='drop'?e.provenance.rooms[0]?.name||'同组推定':e.holes_mm.length?'内洞':e.provenance.removed_mm2?'边洞':'板区';
+const link=(p,t,url)=>el('a',p,t,{href:url});
+text('run','P12.1　/　'+d.report.run_id+'　/　人工验收待确认');
+function plan(){
+ const g=$('plan'),frame=key==='frame',drop=key==='drop';g.replaceChildren();
+ const [[x,u],[y,v]]=bounds(group.items.flatMap(e=>e.profile_mm));
+ let pad=Math.max(u-x,v-y)*.046;
+ g.setAttribute('viewBox',[x-pad,-v-pad,u-x+2*pad,v-y+2*pad].join(' '));
+ const path=(rings,attrs)=>svg(g,'path',{d:rings.map(r=>'M'+r.map(([a,b])=>a+','+(-b)).join('L')+'Z').join(' '),'fill-rule':'evenodd',...attrs});
+ if(frame){
+  for(let f of d.framing.faces)path([f.ring],{fill:'#8b9aa7',stroke:'#536779','stroke-width':18});
+  for(let f of d.framing.voids){path([f.ring],{fill:'#faeae6',stroke:'#c35c44','stroke-width':40,'stroke-dasharray':'130 80'});const [[a,b],[c,h]]=bounds(f.ring);label(g,(a+b)/2,-(c+h)/2,f.ids?'洞口':'楼梯',390,'#9b4229')}
+ }
+ group.items.forEach((e,i)=>{
+  const p=e.provenance,on=i===selected;
+  const item=path(group.checks[i].section_mm,{class:'pick'+(on?' on':''),fill:color(e),stroke:beam(e)?'#213e55':'#478e8a'});
+  item.onclick=()=>show(i);svg(item,'title',{},e.element_id+' · '+size(e));
+  const [[a,b],[c,h]]=bounds(e.profile_mm),cx=(a+b)/2,cy=-(c+h)/2;
+  if(beam(e)){
+   const ang=!p.ordinal?-53.13:h-c>b-a?-90:0;
+   const t=label(g,cx,cy,e.element_id.split('-').slice(1).join('-'),frame?390:Math.min(e.width_mm*.86,205),on?'#652c13':'white',ang);
+   if(frame){t.setAttribute('paint-order','stroke');t.setAttribute('stroke',on?'#ffcb7a':color(e));t.setAttribute('stroke-width',180);t.setAttribute('stroke-linejoin','round')}
+  }else{
+   label(g,cx,e.holes_mm.length?-h+450:cy,drop?zone(e):e.element_id.replace(/^F\d+-/,''),drop?405:frame?420:225,'#193848',drop&&b-a<1900?-90:0);
+   if(drop){
+     label(g,cx,-h-510,p.source_id.split('/').pop(),330,'#4f687a');
+     label(g,cx,-c+570,n(b-a)+'',345,'#4f687a');
+   }
+   if(drop)for(const r of p.rooms)svg(g,'circle',{cx:r.xy_mm[0],cy:-r.xy_mm[1],r:110,fill:'#006d6c','pointer-events':'none'});
+   if(e.holes_mm.length){path(e.holes_mm,{fill:'#fff3ee',stroke:'#bb4621','stroke-width':25,'stroke-dasharray':'60 42'});label(g,cx,cy,'1 m²',190,'#a13c21')}
+  }
+ });
+ for(const t of g.querySelectorAll('text'))g.append(t);
+}
+function cross(e,c){
+ const g=$('cross');g.replaceChildren();
+ const h=c.top_mm-c.bottom_mm,w=beam(e)?c.area_mm2/e.length_mm:600;
+ const scale=Math.min(158/w,92/h),x=113-w*scale/2,y=key==='drop'?90:72-h*scale/2;
+ const rect=(x,y,w,h,fill)=>svg(g,'rect',{x,y,width:w,height:h,fill});
+ const line=(y,txt)=>{svg(g,'line',{x1:24,y1:y,x2:225,y2:y,stroke:'#8197a3','stroke-dasharray':'4 3'});label(g,278,y,txt,12)};
+ if(key==='drop')line(y-e.provenance.drop_mm*.15,'基准 '+(d.decision.structure.top/1000).toFixed(3)+' m');
+ const height=key==='drop'?h*.15:scale*h;
+ line(y,'顶 '+(c.top_mm/1000).toFixed(3)+' m');line(y+height,'底 '+(c.bottom_mm/1000).toFixed(3)+' m');
+ rect(x,y,w*scale,height,color(e));
+ label(g,113,y-13,beam(e)?n(w)+' mm':'板厚 '+n(h)+' mm',13);
+ if(beam(e))label(g,113,y+height/2,h,13,'white');
+ if(e.holes_mm.length)rect(113-79/4,y,158/4,height,'#f6f9fa');
+ if(key==='drop')label(g,113,52,'↓ 降 '+e.provenance.drop_mm+' mm',13,'#9d5119');
+}
+function show(i){
+ selected=i;$('choice').value=i;
+ const e=group.items[i],c=group.checks[i],p=e.provenance;
+ plan();cross(e,c);
+ text('status',e.element_id+'　'+size(e)+' mm');
+ $('numbers').replaceChildren();
+ function row(k,v){const a=el('div',$('numbers'),'',{class:'row'});el('span',a,k);el('b',a,v)}
+ if(beam(e)){row('净跨',n(e.length_mm)+' mm · '+zone(e));if(p.axis_mm)row('两端坐标',p.axis_mm.map(q=>'('+q.join(', ')+')').join(' → '))}
+ else{row('净面积',n(c.area_mm2/1e6)+' m² · '+zone(e));row('洞口',c.holes+' 个内洞 · 扣除 '+n((p.removed_mm2||0)/1e6)+' m²')}
+ row('实测体积',n(c.volume_m3)+' m³');row('轮廓对称差',n(c.delta_mm2)+' mm²');
+ row('图纸 / 来源',p.sheet+' · '+p.source_id);
+ if(p.supports)row('支座',p.supports.join(' → '));
+ if(p.faces)row('支座面',p.faces.join(' / '));
+ if(p.global_text)row('集中标注',p.global_text);
+ if(p.local_id)row('原位覆盖',p.local_id+' · 仅本跨');
+ if(p.thickness_id)row('厚度依据',p.thickness_id);
+ if(p.hatch)row('结构填充',p.hatch+' · '+(p.rooms[0]?.id||'无房名落点'));
+ text('trace','IFC #'+c.step_id+' · '+c.guid);
+ for(const warning of e.warnings)el('p',$('trace'),warning,{class:'hint'});
+ const ids=p.edges||p.bounds_ids;
+ if(ids){const detail=el('details',$('trace'),'');el('summary',detail,'展开边线与洞口来源');el('div',detail,ids.concat(p.hole_ids||[]).join(' / '))}
+ for(const r of $('list').rows)r.classList.toggle('current',+r.dataset.i===i);
+}
+function load(k){
+ const old=key,frame=k==='frame',drop=k==='drop',test=!frame&&!drop;
+ key=k;group=d[k];
+ for(const b of document.querySelectorAll('nav button'))b.setAttribute('aria-pressed',b.id===k);
+ const meta=d.report.groups[k];
+ text('summary',meta.beams+' 梁段　'+meta.slabs+' 板区　'+n(meta.volume_m3)+' m³');
+ text('title',frame?'梁跨与板区 · '+d.framing.sheets.map(s=>s.sheet).join(' / '):drop?'卫生间降板 · 结构方案 B':'局部截面与洞口试验');
+ const legends=[['#ffcb7a','选中'],['#aee2d9','板厚 120']];
+ if(!drop)legends.push(['#294e69','梁段'],['#aa611b','原位覆盖']);
+ if(frame)legends.push(['#a7c8ee','板厚 150'],['#8b9aa7','支座面']);
+ if(drop)legends.push(['#006d6c','房名落点']);
+ $('legend').replaceChildren();
+ for(const [color,t] of legends){const a=el('span',$('legend'),'');el('i',a,'',{style:'background:'+color});a.append(t)}
+ const bar=d.framing.reinforcement[0];
+ $('plan').style.height=drop?'clamp(205px,34vh,380px)':'';
+ const local=group.items.find(e=>e.provenance.local_id);
+ const peer=local&&group.items.find(e=>e!==local&&e.provenance.name===local.provenance.name);
+ const change=local&&peer?local.element_id+' 按 '+local.provenance.local_id+' 取 '+size(local)+'，'+peer.element_id+' 沿用 '+size(peer)+'。':'';
+ const rebar=bar?'配筋 '+bar.text+'（'+bar.id+'）不作截面。':'';
+ text('note',frame?'仅显示已放行梁板。'+change+rebar:drop?'开发试验仅建结构板。男厕、女厕各有一个房名落点，中间两区由同组填充推定，需人工核实。比赛计划 A 保持原样。':'改后仅 B1 梁高从 500 增至 650，B2 保持 500。平面斜梁长 5000。板净体积为 (4 × 3 − 1) × 0.12 = 1.32 m³。空间斜梁另见下方回读。');
+ $('list').replaceChildren();$('choice').replaceChildren();
+ group.items.forEach((e,i)=>{
+  const c=group.checks[i],p=e.provenance;
+  el('option',$('choice'),e.element_id+'　'+size(e)+'　'+zone(e),{value:i});
+  const r=el('tr',$('list'),'',{'data-i':i});
+  for(const v of [e.element_id,zone(e),beam(e)?n(e.length_mm):n(c.area_mm2/1e6)+' m²',size(e),c.bottom_mm+' → '+c.top_mm,n(c.volume_m3),p.local_id||p.thickness_id||p.source_id])el('td',r,v);
+  r.onclick=()=>{show(i);$('title').scrollIntoView({block:'center'})};
+ });
+ const held=$('held');held.hidden=!frame;
+ held.firstElementChild.textContent='查看暂缓及留空原因';
+ const reasons=held.lastElementChild;reasons.replaceChildren();
+ for(const r of d.framing.held.concat(d.framing.voids))el('div',reasons,r.name+' · '+r.reason);
+ const links=$('links'),files=$('files');links.replaceChildren();files.replaceChildren();
+ for(const [id,t] of Object.entries({p08:'P08 检查',p09:'P09 模型',p10:'P10 偏移'}))link(links,t,group.links[id]);
+ link(links,'IFC 文件',group.ifc);
+ if(meta.beams)link(files,'梁段记录',k+'/parts_beams.json');
+ link(files,'板区记录',k+'/parts_slabs.json');link(files,'实测切片',k+'/sections.json');
+ if(test){link(files,'空间斜梁 IFC','slope.ifc');link(files,'空间斜梁回读',d.slope)}
+ if(drop)link(files,'互斥选择','decision.json');
+ if(frame)link(files,'支座与留空','framing.json');
+ link(files,'总报告','report.json');
+ const start=frame?group.items.findIndex(e=>e.provenance.local_id):test&&['demo','before'].includes(old)?selected:0;
+ show(Math.max(start,0));
+}
+$('choice').onchange=e=>show(+e.target.value);
+for(const b of document.querySelectorAll('nav button'))b.onclick=()=>load(b.id);
+load('frame');
+</script></html>

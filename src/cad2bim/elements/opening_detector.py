@@ -28,19 +28,19 @@ from cad2bim.geo.grid_aligner import apply_transform_2d
 from cad2bim.views.dxf_utils import get_text_anchor_xy, get_text_content
 
 OPENING_CODE_RE = re.compile(
-    r"^(FM|GFM|FDM|BYM|LM|TLM|TM|MLC|MQ|LC|TC|PC|BLC|GC|M|C)([甲乙丙丁0-9][0-9A-Za-z'\-]{0,7}(?:\.\d{2})?)$"
+    r"^(?:[甲乙丙丁]?(?:FM|GFM|FDM)|ZDM|DTM|PKM|JLM|FHM|BYM|HM|TLM|LM|TM|YM|MLC|MQ|JYC|BYC|BLC|TLC|PKC|GDC|LC|TC|PC|GC|M|C)([甲乙丙丁0-9][0-9A-Za-z'\-]{0,7}(?:\.\d{2})?)$"
 )
 SIZE_PAIR_RE = re.compile(r"(\d{3,5})\s*[xX×\*]\s*(\d{3,5})")
 GB_4DIGIT_RE = re.compile(
-    r"^(?:FM|GFM|FDM|BYM|LM|TLM|TM|MLC|LC|TC|PC|BLC|GC|M|C)[甲乙丙丁]?(\d{2})(\d{2})[A-Za-z]?(\.\d{2})?$"
+    r"^(?:[甲乙丙丁]?(?:FM|GFM|FDM)|ZDM|DTM|PKM|JLM|FHM|BYM|HM|TLM|LM|TM|YM|MLC|JYC|BYC|BLC|TLC|PKC|GDC|LC|TC|PC|GC|M|C)[甲乙丙丁]?(\d{2})(\d{2})[A-Za-z]?(\.\d{2})?$"
 )
 
 
 def _classify_code(code: str) -> str:
-    u = code.upper()
-    if u.startswith(("MLC", "MQ", "GC", "LC", "TC", "PC", "BLC", "C")):
+    u = re.sub(r"^[甲乙丙丁]", "", code.upper())
+    if u.startswith(("MLC", "MQ", "JYC", "BYC", "BLC", "TLC", "PKC", "GDC", "LC", "TC", "PC", "GC", "C")):
         return "window"
-    if u.startswith(("FM", "GFM", "FDM", "BYM", "TLM", "LM", "TM", "M")):
+    if u.startswith(("FM", "GFM", "FDM", "ZDM", "DTM", "PKM", "JLM", "FHM", "BYM", "HM", "TLM", "LM", "TM", "YM", "M")):
         return "door"
     return "window"
 
@@ -89,22 +89,111 @@ def _rect_profile(
     return [[round(px, 2), round(py, 2)] for px, py in pts]
 
 
+_SCHED_BLOCK_KW = (
+    "门窗表", "门表", "窗表", "门窗明细", "门窗统计", "设计编号", "门窗编号", "洞口尺寸", "洞口宽", "窗台高", "窗台",
+)
+_SCHED_W_HEADERS = {"宽", "洞口宽", "门窗宽", "宽度", "洞口宽度", "洞宽"}
+_SCHED_H_HEADERS = {"高", "洞口高", "门窗高", "高度", "洞口高度", "洞高"}
+_SCHED_SILL_HEADERS = {"窗台", "窗台高", "窗台高度", "台高", "离地高", "离地高度", "窗台标高", "底标高", "洞底标高"}
+_SILL_NUM_RE = re.compile(r"^(?:0|[1-9]\d{0,3}|\d+\.\d{1,3})$")
+
+
+def _iter_schedule_texts(doc, max_depth: int = 3) -> list[tuple[float, float, str]]:
+    """收集模型空间及含门窗表关键词的嵌套 INSERT 块内文字（按缓存过滤无关图块）。"""
+    out: list[tuple[float, float, str]] = []
+    cache: dict[str, bool] = {}
+
+    def _blk_has_sched(blk_name: str, depth: int) -> bool:
+        if blk_name in cache:
+            return cache[blk_name]
+        try:
+            blk = doc.blocks.get(blk_name)
+        except Exception:
+            cache[blk_name] = False
+            return False
+        if blk is None:
+            cache[blk_name] = False
+            return False
+        for ent in blk:
+            et = ent.dxftype()
+            if et in ("TEXT", "MTEXT"):
+                t = get_text_content(ent)
+                if t and (any(k in t for k in _SCHED_BLOCK_KW) or SIZE_PAIR_RE.search(t)):
+                    cache[blk_name] = True
+                    return True
+            elif et == "INSERT" and depth < max_depth:
+                sub_name = ent.dxf.get("name", "")
+                if sub_name and sub_name != blk_name and _blk_has_sched(sub_name, depth + 1):
+                    cache[blk_name] = True
+                    return True
+        cache[blk_name] = False
+        return False
+
+    def _walk(entities, depth: int) -> None:
+        for ent in entities:
+            et = ent.dxftype()
+            if et in ("TEXT", "MTEXT"):
+                txt = get_text_content(ent)
+                if txt:
+                    tx, ty = get_text_anchor_xy(ent)
+                    out.append((tx, ty, txt))
+            elif et == "INSERT":
+                for attr in getattr(ent, "attribs", ()):
+                    atxt = get_text_content(attr)
+                    if atxt:
+                        ax, ay = get_text_anchor_xy(attr)
+                        out.append((ax, ay, atxt))
+                if depth < max_depth:
+                    blk_name = ent.dxf.get("name", "")
+                    if blk_name and _blk_has_sched(blk_name, depth + 1):
+                        try:
+                            children = list(ent.virtual_entities())
+                        except Exception:
+                            continue
+                        _walk(children, depth + 1)
+
+    _walk(doc.modelspace(), 0)
+    return out
+
+
+def _upsert_schedule_entry(schedule: dict[str, dict], code: str, entry: dict) -> None:
+    """写入门窗表条目；同编号冲突时优先保留与国标 4 位编号尺寸更一致的行。"""
+    prev = schedule.get(code)
+    if prev is None:
+        schedule[code] = entry
+        return
+    m4 = GB_4DIGIT_RE.match(code)
+    if not m4:
+        return
+    gb_w = int(m4.group(1)) * 100.0
+    gb_h = int(m4.group(2)) * 100.0
+    old_err = abs(float(prev["width_mm"]) - gb_w) + abs(float(prev["height_mm"]) - gb_h)
+    new_err = abs(float(entry["width_mm"]) - gb_w) + abs(float(entry["height_mm"]) - gb_h)
+    if new_err < old_err:
+        schedule[code] = entry
+
+
 def parse_opening_schedule(doc) -> dict[str, dict]:
     """
-    自动解析建筑图中的门窗表/门表/窗表。
-    返回 {code_upper: {"code": ..., "kind": "door"|"window", "width_mm": float, "height_mm": float}}。
+    自动解析建筑图中的门窗表/门表/窗表（支持块内展开、多行表头、分列宽高与窗台高列）。
+    返回 {code_upper: {"code": ..., "kind": "door"|"window", "width_mm": float, "height_mm": float, "sill_mm": float|None}}。
     """
-    msp = doc.modelspace()
+    all_texts = _iter_schedule_texts(doc, max_depth=3)
     anchors: list[tuple[float, float]] = []
-    all_texts: list[tuple[float, float, str]] = []
 
-    for ent in msp.query("TEXT MTEXT"):
-        txt = get_text_content(ent)
-        if not txt:
-            continue
-        tx, ty = get_text_anchor_xy(ent)
-        all_texts.append((tx, ty, txt))
-        if len(txt) <= 18 and ("门窗表" in txt or txt in ("门表", "窗表")) and "见" not in txt and "备注" not in txt:
+    for tx, ty, txt in all_texts:
+        if (
+            len(txt) <= 18
+            and (
+                "门窗表" in txt
+                or txt in ("门表", "窗表", "门窗明细", "门窗统计", "设计编号", "门窗编号")
+                or "门窗明细表" in txt
+                or "门窗统计表" in txt
+            )
+            and "见" not in txt
+            and "备注" not in txt
+            and "说明" not in txt
+        ):
             anchors.append((tx, ty))
 
     schedule: dict[str, dict] = {}
@@ -123,10 +212,26 @@ def parse_opening_schedule(doc) -> dict[str, dict]:
             else:
                 rows[-1].append(item)
 
+        # 多行表头扫描（前 6 行兼容两行复合表头：如上行“洞口尺寸(mm)”，下行“宽|高|窗台高”）
+        col_w_x: float | None = None
+        col_h_x: float | None = None
+        col_sill_x: float | None = None
+        for row in rows[:6]:
+            for tx, _ty, txt in row:
+                t_s = txt.replace(" ", "").replace("\u3000", "").split("(")[0].split("（")[0]
+                if col_w_x is None and t_s in _SCHED_W_HEADERS:
+                    col_w_x = tx
+                if col_h_x is None and t_s in _SCHED_H_HEADERS:
+                    col_h_x = tx
+                if col_sill_x is None and t_s in _SCHED_SILL_HEADERS:
+                    col_sill_x = tx
+
         for row in rows:
             row.sort(key=lambda t: t[0])
             codes = []
             sizes = []
+            nums = []
+            sill_nums = []
             for tx, ty, txt in row:
                 tok = _normalize_code(txt)
                 if OPENING_CODE_RE.match(tok):
@@ -136,11 +241,34 @@ def parse_opening_schedule(doc) -> dict[str, dict]:
                     w, h = float(ms.group(1)), float(ms.group(2))
                     if 300.0 <= w <= 15000.0 and 300.0 <= h <= 10000.0:
                         sizes.append((tx, w, h))
+                elif re.fullmatch(r"\d{3,5}", tok):
+                    val = float(tok)
+                    nums.append((tx, val))
+                    if 0.0 <= val <= 3500.0:
+                        sill_nums.append((tx, val))
+                elif _SILL_NUM_RE.fullmatch(tok):
+                    val = float(tok)
+                    val_mm = val * 1000.0 if ("." in tok or (0 < val < 10.0)) else val
+                    if 0.0 <= val_mm <= 3500.0:
+                        sill_nums.append((tx, val_mm))
             for cx, code in codes:
                 right_sizes = [s for s in sizes if s[0] > cx - 200.0 and (s[0] - cx) <= 12000.0]
-                if not right_sizes:
+                if right_sizes:
+                    _, w, h = min(right_sizes, key=lambda s: abs(s[0] - cx))
+                elif col_w_x is not None and col_h_x is not None and nums:
+                    cw_cands = [n for n in nums if abs(n[0] - col_w_x) <= 1200.0 and 300.0 <= n[1] <= 15000.0]
+                    ch_cands = [n for n in nums if abs(n[0] - col_h_x) <= 1200.0 and 300.0 <= n[1] <= 10000.0]
+                    if not cw_cands or not ch_cands:
+                        continue
+                    w = min(cw_cands, key=lambda n: abs(n[0] - col_w_x))[1]
+                    h = min(ch_cands, key=lambda n: abs(n[0] - col_h_x))[1]
+                else:
                     continue
-                _, w, h = min(right_sizes, key=lambda s: abs(s[0] - cx))
+                sill_mm: float | None = None
+                if col_sill_x is not None and sill_nums:
+                    cs_cands = [n for n in sill_nums if abs(n[0] - col_sill_x) <= 1200.0]
+                    if cs_cands:
+                        sill_mm = round(min(cs_cands, key=lambda n: abs(n[0] - col_sill_x))[1], 2)
                 base_code = code.split(".")[0]
                 entry = {
                     "code": code,
@@ -148,8 +276,42 @@ def parse_opening_schedule(doc) -> dict[str, dict]:
                     "width_mm": w,
                     "height_mm": h,
                 }
-                schedule.setdefault(code, entry)
-                schedule.setdefault(base_code, entry)
+                if sill_mm is not None:
+                    entry["sill_mm"] = sill_mm
+                _upsert_schedule_entry(schedule, code, entry)
+                _upsert_schedule_entry(schedule, base_code, entry)
+
+    # 兜底解析门窗大样图中的竖排标注（如 `M0818` 与下方 `800X1800`，Y 差 150..900 mm）
+    if not schedule:
+        code_pts = []
+        size_pts = []
+        for tx, ty, txt in all_texts:
+            tok = _normalize_code(txt)
+            if OPENING_CODE_RE.match(tok):
+                code_pts.append((tx, ty, tok))
+            ms = SIZE_PAIR_RE.search(txt)
+            if ms:
+                w, h = float(ms.group(1)), float(ms.group(2))
+                if 300.0 <= w <= 15000.0 and 300.0 <= h <= 10000.0:
+                    size_pts.append((tx, ty, w, h))
+        for cx, cy, code in code_pts:
+            cands = [
+                (abs(sx - cx) + abs(cy - sy), w, h)
+                for sx, sy, w, h in size_pts
+                if abs(sx - cx) <= 1200.0 and 150.0 <= (cy - sy) <= 900.0
+            ]
+            if not cands:
+                continue
+            _, w, h = min(cands, key=lambda t: t[0])
+            base_code = code.split(".")[0]
+            entry = {
+                "code": code,
+                "kind": _classify_code(code),
+                "width_mm": w,
+                "height_mm": h,
+            }
+            _upsert_schedule_entry(schedule, code, entry)
+            _upsert_schedule_entry(schedule, base_code, entry)
     return schedule
 
 
@@ -174,6 +336,7 @@ def infer_opening_dims(
     kind = fallback_kind
     width_mm = fallback_width_mm
     height_mm = 2100.0 if fallback_kind == "door" else 1800.0
+    sched_sill: float | None = None
     source = "fallback"
 
     if clean and clean in schedule:
@@ -181,12 +344,14 @@ def infer_opening_dims(
         kind = it["kind"]
         width_mm = it["width_mm"]
         height_mm = it["height_mm"]
+        sched_sill = it.get("sill_mm")
         source = "schedule"
     elif base and base in schedule:
         it = schedule[base]
         kind = it["kind"]
         width_mm = it["width_mm"]
         height_mm = it["height_mm"]
+        sched_sill = it.get("sill_mm")
         source = "schedule"
     elif clean:
         m4 = GB_4DIGIT_RE.match(clean)
@@ -206,6 +371,8 @@ def infer_opening_dims(
         sill_mm = 0.0
     elif sill_from_suffix is not None:
         sill_mm = sill_from_suffix
+    elif sched_sill is not None:
+        sill_mm = float(sched_sill)
     elif clean.startswith("GC"):
         sill_mm = max(1500.0, storey_height_mm - height_mm - 400.0)
     elif clean.startswith("MLC") or height_mm >= 2400.0:
@@ -342,6 +509,75 @@ def _insert_geom_bbox(ent):
         return None
 
 
+def _arc_midpoint_xy(arc_ent) -> tuple[float, float]:
+    """计算 DXF ARC 实体在局部/当前坐标系下的弧中点 (x, y)。"""
+    ac = arc_ent.dxf.center
+    r = float(arc_ent.dxf.radius)
+    sa = math.radians(float(arc_ent.dxf.get("start_angle", 0.0)))
+    ea = math.radians(float(arc_ent.dxf.get("end_angle", 90.0)))
+    da = (ea - sa) % (2.0 * math.pi)
+    mid_a = sa + 0.5 * da
+    return (float(ac.x) + r * math.cos(mid_a), float(ac.y) + r * math.sin(mid_a))
+
+
+def _insert_swing_sign(
+    ent,
+    mat: list[list[float]],
+    scx: float,
+    scy: float,
+    sang: float,
+    ext,
+) -> tuple[bool, float]:
+    """基于纯 DXF 图块几何判定平开门开启侧符号 (+1 / -1 沿墙法向 nx, ny)。"""
+    nx, ny = -math.sin(sang), math.cos(sang)
+    arc_projs: list[float] = []
+
+    def _walk_arcs(entity, depth: int) -> None:
+        if depth > 2:
+            return
+        try:
+            children = list(entity.virtual_entities())
+        except Exception:
+            return
+        for ve in children:
+            vt = ve.dxftype()
+            if vt == "ARC":
+                r = float(ve.dxf.radius)
+                if 300.0 <= r <= 1800.0:
+                    gx, gy = apply_transform_2d(_arc_midpoint_xy(ve), mat)
+                    arc_projs.append((gx - scx) * nx + (gy - scy) * ny)
+            elif vt == "INSERT" and depth < 2:
+                _walk_arcs(ve, depth + 1)
+
+    _walk_arcs(ent, 0)
+    if arc_projs:
+        mean_proj = sum(arc_projs) / len(arc_projs)
+        if abs(mean_proj) >= 60.0:
+            return True, (1.0 if mean_proj > 0.0 else -1.0)
+
+    # 兜底：无 ARC（例如折线化开启弧）时使用外接框中心相对宿主墙中线的法向偏移
+    if ext is not None:
+        bx_c = 0.5 * (float(ext.extmin.x) + float(ext.extmax.x))
+        by_c = 0.5 * (float(ext.extmin.y) + float(ext.extmax.y))
+        gx_b, gy_b = apply_transform_2d((bx_c, by_c), mat)
+        proj = (gx_b - scx) * nx + (gy_b - scy) * ny
+        if abs(proj) >= 80.0:
+            return True, (1.0 if proj > 0.0 else -1.0)
+    return False, 0.0
+
+
+def _code_expected_width_mm(code: str, schedule: dict[str, dict]) -> float:
+    base = code.split(".")[0]
+    if code in schedule:
+        return float(schedule[code]["width_mm"])
+    if base in schedule:
+        return float(schedule[base]["width_mm"])
+    m4 = GB_4DIGIT_RE.match(code)
+    if m4:
+        return float(int(m4.group(1)) * 100.0)
+    return 0.0
+
+
 def _detect_channel_a_inserts(
     msp,
     bbox_mm: list[float],
@@ -433,10 +669,21 @@ def _detect_channel_a_inserts(
         gcx, gcy = apply_transform_2d((cx_loc, cy_loc), mat)
 
         if not code and codes:
-            near_codes = [(math.hypot(tx - gcx, ty - gcy), c) for c, tx, ty in codes]
-            near_codes.sort(key=lambda t: t[0])
-            if near_codes and near_codes[0][0] <= 1400.0:
-                code = near_codes[0][1]
+            near_codes = []
+            for c, tx, ty in codes:
+                dist = math.hypot(tx - gcx, ty - gcy)
+                if dist > 1400.0:
+                    continue
+                if _classify_code(c) != fallback_kind:
+                    continue
+                cw = _code_expected_width_mm(c, schedule)
+                if raw_w >= 400.0 and cw > 0.0 and not (0.65 <= (raw_w / cw) <= 1.50):
+                    continue
+                tier = 0 if (cw <= 0.0 or 0.85 <= (raw_w / cw) <= 1.18) else 1
+                near_codes.append((tier, dist, c))
+            near_codes.sort(key=lambda t: (t[0], t[1]))
+            if near_codes:
+                code = near_codes[0][2]
 
         dims = infer_opening_dims(code, schedule, fallback_kind, raw_w, storey_height_mm)
         width_use = raw_w if (350.0 <= raw_w <= 12000.0 and abs(raw_w - dims["width_mm"]) > 400.0) else dims["width_mm"]
@@ -449,9 +696,24 @@ def _detect_channel_a_inserts(
         # 过滤无宿主、无编号且宽度 < 700 mm 的小隔断门误检（保留常规建筑单扇门）
         if dims["kind"] == "door" and host_id is None and not code and width_use < 700.0:
             continue
-        # 分离建筑门窗实体厚（门框 ≤130 mm、窗框 ≤60 mm）与宿主满墙厚留洞轮廓
-        body_thick = min(130.0 if dims["kind"] == "door" else 60.0, sthick)
-        prof = _rect_profile(scx, scy, sang, width_use, body_thick)
+        # 实体厚与满墙厚留洞解耦：平开门用 60 mm 薄扇贴合开启侧墙面（立樘与开启方向墙平），窗保持 ≤60 mm 居中
+        body_off = 0.0
+        if dims["kind"] == "window":
+            body_thick = min(60.0, sthick)
+        else:
+            has_swing, swing_sign = _insert_swing_sign(ent, mat, scx, scy, sang, ext)
+            if has_swing and swing_sign != 0.0:
+                body_thick = min(60.0, sthick)
+                body_off = swing_sign * max(0.0, sthick * 0.5 - body_thick * 0.5)
+            else:
+                drawn_t = (
+                    min(float(ext.extmax.x - ext.extmin.x), float(ext.extmax.y - ext.extmin.y))
+                    if ext is not None
+                    else 200.0
+                )
+                body_thick = min(60.0, sthick) if drawn_t <= 90.0 else min(150.0, sthick)
+        nx, ny = -math.sin(sang), math.cos(sang)
+        prof = _rect_profile(scx + nx * body_off, scy + ny * body_off, sang, width_use, body_thick)
         void_prof = _rect_profile(scx, scy, sang, width_use, sthick)
         z_b = z_bottom_mm + dims["sill_mm"]
         z_t = z_b + dims["height_mm"]
@@ -552,6 +814,7 @@ def _detect_channel_b_vectors(
                 "center": gc,
                 "start_rad": sa_g,
                 "end_rad": ea_g,
+                "arc_mid_xy": apply_transform_2d(_arc_midpoint_xy(ent), mat),
                 "handle": ent.dxf.handle,
             })
 
@@ -588,15 +851,13 @@ def _detect_channel_b_vectors(
     for i, it in enumerate(items):
         clusters[_find(i)].append(it)
 
-    results: list[dict] = []
+    # 先记录所有带圆弧门簇的中心，避免同位置无圆弧窗/百叶线簇抢占已归属门弧的门编号（如 M0818）
+    raw_clusters: list[dict] = []
     for cl in clusters.values():
         if len(cl) < 2:
             continue
         arc_items = [it for it in cl if it["is_arc"] and 450.0 <= it["radius"] <= 1600.0]
         has_arc = bool(arc_items)
-        fallback_kind = "door" if has_arc else "window"
-
-        # 收集非圆弧线段顶点求主导方向与包围尺寸
         pts_xy: list[tuple[float, float]] = []
         best_seg = None
         best_len = 0.0
@@ -612,21 +873,17 @@ def _detect_channel_b_vectors(
                     best_seg = (a, b)
         if not pts_xy or best_seg is None:
             continue
-
         arr = np.array(pts_xy, dtype=float)
         xs_c, ys_c = arr[:, 0], arr[:, 1]
         bw = float(xs_c.max() - xs_c.min())
         bh = float(ys_c.max() - ys_c.min())
         if max(bw, bh) < 450.0 or max(bw, bh) > 12000.0:
             continue
-
         gcx = float(0.5 * (xs_c.min() + xs_c.max()))
         gcy = float(0.5 * (ys_c.min() + ys_c.max()))
         (ax, ay), (bx, by) = best_seg
         ang = math.atan2(by - ay, bx - ax)
         raw_w = max(bw, bh) if not has_arc else min(max(bw, bh), max(it["radius"] for it in arc_items) * 2.1)
-
-        # 双开门精确几何中心：两圆心中点 + 两圆心连线方向 + 圆心距
         double_door_exact = False
         if len(arc_items) == 2:
             a1, a2 = arc_items
@@ -639,6 +896,24 @@ def _detect_channel_b_vectors(
                 ang = math.atan2(c2[1] - c1[1], c2[0] - c1[0])
                 raw_w = cd
                 double_door_exact = True
+        raw_clusters.append({
+            "cl": cl, "arc_items": arc_items, "has_arc": has_arc,
+            "pts_xy": pts_xy, "gcx": gcx, "gcy": gcy, "ang": ang,
+            "raw_w": raw_w, "double_door_exact": double_door_exact,
+        })
+
+    # 计算每个门编号文字最近的可信带圆弧门簇距离
+    door_arc_centers = [(rc["gcx"], rc["gcy"]) for rc in raw_clusters if rc["has_arc"]]
+
+    results: list[dict] = []
+    for rc in raw_clusters:
+        cl = rc["cl"]
+        arc_items = rc["arc_items"]
+        has_arc = rc["has_arc"]
+        pts_xy = rc["pts_xy"]
+        gcx, gcy, ang, raw_w = rc["gcx"], rc["gcy"], rc["ang"], rc["raw_w"]
+        double_door_exact = rc["double_door_exact"]
+        fallback_kind = "door" if has_arc else "window"
 
         # 单开门候选射线：门洞位于圆弧圆心沿起角或终角方向 r/2 处，优选更贴合宿主墙的一侧
         single_door_cands: list[tuple[float, float, float]] = []
@@ -654,9 +929,9 @@ def _detect_channel_b_vectors(
 
         code = ""
         if codes:
-            near = [(math.hypot(tx - gcx, ty - gcy), c) for c, tx, ty in codes]
+            near = [(math.hypot(tx - gcx, ty - gcy), c, tx, ty) for c, tx, ty in codes]
             near.sort(key=lambda t: t[0])
-            cand_dist, cand_code = near[0] if near else (99999.0, "")
+            cand_dist, cand_code, ctx, cty = near[0] if near else (99999.0, "", 0.0, 0.0)
             if cand_dist <= 2200.0 and cand_code:
                 cand_kind = _classify_code(cand_code)
                 # 防止远处无关门编号劫持非圆弧矢量簇的类别与宽度（例如把普通窗/幕墙线标成 4.3m 巨门）
@@ -669,8 +944,14 @@ def _detect_channel_b_vectors(
                     if cand_kind == "window":
                         if cand_w <= 0.0 or (0.55 <= raw_w / cand_w <= 1.65):
                             code = cand_code
-                    elif cand_dist <= 1200.0 and cand_w > 0.0 and (0.60 <= raw_w / cand_w <= 1.55):
-                        code = cand_code
+                    elif cand_w > 0.0 and (0.55 <= raw_w / cand_w <= 1.65):
+                        # 若该门编号附近存在更近的带圆弧门簇，禁止无圆弧簇抢占该门编号
+                        arc_claims_it = any(
+                            math.hypot(ax - ctx, ay - cty) < cand_dist * 0.85
+                            for ax, ay in door_arc_centers
+                        )
+                        if not arc_claims_it:
+                            code = cand_code
 
         dims = infer_opening_dims(code, schedule, fallback_kind, raw_w, storey_height_mm)
         width_use = raw_w if (double_door_exact or (not has_arc and dims["dim_source"] == "fallback")) else dims["width_mm"]
@@ -730,19 +1011,40 @@ def _detect_channel_b_vectors(
                         width_use = proj_w
         if host_id is None and not code:
             continue
-        # 严格门禁：无宿主的非圆弧门簇或超宽(>3200mm)无宿主门簇属于误检噪声，直接拦截
+        # 无宿主门门禁：若无圆弧但具备经过几何宽度校验的门编号（如宽推拉门 M4321/M5521），
+        # 允许在 ≤8000 mm 且邻近 500 mm 内存在墙体夹持时保留；仅拦截浮空或未校验噪声门簇。
         if dims["kind"] == "door" and host_id is None:
-            if (not has_arc) or width_use > 3200.0:
+            has_valid_code_size = (
+                bool(code)
+                and dims["dim_source"] in ("schedule", "code_gb4")
+                and dims["width_mm"] > 0.0
+                and 0.55 <= (raw_w / dims["width_mm"]) <= 1.65
+            )
+            if width_use > 8000.0:
                 continue
-            # 无宿主但有圆弧的门，需在 250 mm 内存在墙体夹持，否则过滤
+            if (not has_arc) and (not has_valid_code_size):
+                continue
             if wall_tree is None:
                 continue
-            op_chk = Polygon(_rect_profile(scx, scy, sang, width_use, 220.0)).buffer(250.0)
+            near_buf = 500.0 if has_valid_code_size else 250.0
+            op_chk = Polygon(_rect_profile(scx, scy, sang, width_use, 220.0)).buffer(near_buf)
             if len(wall_tree.query(op_chk, predicate="intersects")) == 0:
                 continue
 
-        body_thick = min(130.0 if dims["kind"] == "door" else 60.0, sthick)
-        prof = _rect_profile(scx, scy, sang, width_use, body_thick)
+        # 实体厚与满墙厚留洞解耦：平开门/移门均采用 ≤60 mm 薄扇厚；平开门（含开启弧）沿开启侧与墙面齐平
+        nx, ny = -math.sin(sang), math.cos(sang)
+        body_thick = min(60.0, sthick)
+        body_off = 0.0
+        if dims["kind"] == "door" and has_arc:
+            projs = [
+                (mx - scx) * nx + (my - scy) * ny
+                for mx, my in (it["arc_mid_xy"] for it in arc_items)
+            ]
+            p_mean = sum(projs) / len(projs)
+            if abs(p_mean) >= 60.0:
+                swing_sign = 1.0 if p_mean > 0.0 else -1.0
+                body_off = swing_sign * max(0.0, sthick * 0.5 - body_thick * 0.5)
+        prof = _rect_profile(scx + nx * body_off, scy + ny * body_off, sang, width_use, body_thick)
         void_prof = _rect_profile(scx, scy, sang, width_use, sthick)
         z_b = z_bottom_mm + dims["sill_mm"]
         z_t = z_b + dims["height_mm"]

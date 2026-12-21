@@ -72,16 +72,62 @@ def _configure_cjk_font() -> None:
 
 
 def _extract_meshes_by_category(ifc_path: Path) -> dict[str, list[trimesh.Trimesh]]:
-    """读取 IFC 文件并按 8 类提取全局毫米坐标系下的三角网格。"""
+    """读取 IFC 文件并按 8 类提取全局毫米坐标系下的三角网格。
+
+    口径校准：
+    - 遍历 `IfcRelAggregates` 分解关系，使无直接分类的 `IfcBuildingElementPart`、
+      `IfcMember`、`IfcPlate` 继承其父构件分类（例如装配式空心板、幕墙构件等）；
+    - 将 `IfcSlab(PredefinedType="LANDING")` 或作为 `IfcStair` 分解子件的 `IfcSlab`
+      统一归入 `stair` 桶，而非 `slab` 桶。
+    """
     f = ifcopenshell.open(str(ifc_path))
     settings = ifcopenshell.geom.settings()
     settings.set("use-world-coords", True)
 
+    parent_of: dict[int, object] = {}
+    for rel in f.by_type("IfcRelAggregates"):
+        parent = getattr(rel, "RelatingObject", None)
+        if parent is None:
+            continue
+        for child in (getattr(rel, "RelatedObjects", None) or []):
+            parent_of[child.id()] = parent
+
+    def _has_ancestor_type(ent, target_cls: str) -> bool:
+        seen: set[int] = {ent.id()}
+        cur = parent_of.get(ent.id())
+        while cur is not None and cur.id() not in seen:
+            seen.add(cur.id())
+            if cur.is_a() == target_cls:
+                return True
+            cur = parent_of.get(cur.id())
+        return False
+
+    def _resolve_category(ent) -> str | None:
+        cls = ent.is_a()
+        if cls == "IfcSlab":
+            ptype = str(getattr(ent, "PredefinedType", "") or "").upper()
+            if ptype == "LANDING" or _has_ancestor_type(ent, "IfcStair"):
+                return "stair"
+        direct = IFC_CLASS_TO_CAT.get(cls)
+        if direct is not None:
+            return direct
+        if cls in ("IfcBuildingElementPart", "IfcMember", "IfcPlate"):
+            seen: set[int] = {ent.id()}
+            cur = parent_of.get(ent.id())
+            while cur is not None and cur.id() not in seen:
+                seen.add(cur.id())
+                pcat = _resolve_category(cur)
+                if pcat is not None:
+                    return pcat
+                cur = parent_of.get(cur.id())
+        return None
+
     meshes: dict[str, list[trimesh.Trimesh]] = {c: [] for c in ALL_CATS}
     for ent in f.by_type("IfcProduct"):
-        cls = ent.is_a()
-        cat = IFC_CLASS_TO_CAT.get(cls)
-        if cat is None or getattr(ent, "Representation", None) is None:
+        if getattr(ent, "Representation", None) is None:
+            continue
+        cat = _resolve_category(ent)
+        if cat is None:
             continue
         try:
             shape = ifcopenshell.geom.create_shape(settings, ent)

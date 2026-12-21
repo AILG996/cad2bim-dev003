@@ -246,14 +246,17 @@ def _infer_target_storeys_and_explicit_z(
         # 显式标高存在但超出常规建筑层容差（例如机房顶 20.400、裙房顶 13.550）：直接保留显式标高！
         return [], elev_hits[0]
 
-    # 也检查“梁顶基准标高为H=21.850”
-    m_h = re.search(r"H\s*=\s*(-?\d+\.\d{2,3})", joined)
-    if m_h:
-        ev = float(m_h.group(1)) * 1000.0
-        sid = _match_nearest_storey(ev, arch_storeys, tol_mm=400.0)
-        if sid:
-            return [sid], None
-        return [], ev
+    # 也检查“梁顶基准标高为H=21.850”：遍历全部 H=...，优先匹配现有建筑层标高（如叠加屋面层+小屋面层）
+    h_hits = [float(m.group(1)) * 1000.0 for m in re.finditer(r"H\s*=\s*(-?\d+\.\d{2,3})", joined)]
+    if h_hits:
+        matched_h: list[str] = []
+        for ev in h_hits:
+            sid = _match_nearest_storey(ev, arch_storeys, tol_mm=400.0)
+            if sid and sid not in matched_h:
+                matched_h.append(sid)
+        if matched_h:
+            return matched_h, None
+        return [], h_hits[0]
 
     if "闷顶" in joined and "ATTIC" in arch_ids:
         return ["ATTIC"], None
@@ -388,6 +391,8 @@ def _split_multi_plan_sheet(
     h_grid_ys: list[float],
     grid_midpoints: list[tuple[float, float]],
     grid_circles: list[tuple[float, float]],
+    v_grid_pts: list[tuple[float, float]] | None = None,
+    h_grid_pts: list[tuple[float, float]] | None = None,
 ) -> list[tuple[float, float, float, float, str]] | None:
     """
     借鉴 P05 `sub_box`：利用相邻主标题间的轴网空隙对非对称双拼/三拼图框精确切分。
@@ -452,6 +457,17 @@ def _split_multi_plan_sheet(
         g_cnt += sum(1 for cx, cy in grid_circles if sx0 <= cx <= sx1 and sy0 <= cy <= sy1)
         if g_cnt < 4:
             return None
+        # 防止把同一张轴网上的叠加标题（如屋面层 + 小屋面层）切碎成不足 2×2 轴线或跨度不足 4 m 的残片
+        if v_grid_pts is not None and h_grid_pts is not None:
+            sub_vxs = _cluster_1d_tol([vx for vx, vy in v_grid_pts if sx0 <= vx <= sx1 and sy0 <= vy <= sy1], tol_mm=10.0)
+            sub_hys = _cluster_1d_tol([hy for hx, hy in h_grid_pts if sx0 <= hx <= sx1 and sy0 <= hy <= sy1], tol_mm=10.0)
+            if (
+                len(sub_vxs) < 2
+                or len(sub_hys) < 2
+                or (sub_vxs[-1] - sub_vxs[0]) < 4000.0
+                or (sub_hys[-1] - sub_hys[0]) < 4000.0
+            ):
+                return None
         sub_frames.append((sx0, sy0, sx1, sy1, f"{layer}#grid_split"))
     return sub_frames if len(sub_frames) >= 2 else None
 
@@ -946,7 +962,7 @@ def detect_and_align_struct_views(
     all_texts: list[tuple[float, float, str, str]] = []
     text_items: list[tuple[float, float, str, str, float]] = []
     beam_lbl_pts: list[tuple[float, float]] = []
-    loose_title_pts: list[tuple[float, float, str]] = []
+    loose_title_pts: list[tuple[float, float, str, float]] = []
     for ent in msp.query("TEXT MTEXT"):
         txt = get_text_content(ent)
         if not txt:
@@ -963,10 +979,11 @@ def detect_and_align_struct_views(
             and LOOSE_TITLE_RE.search(txt)
             and not any(sk in txt for sk in ("目录", "说明", "楼梯", "详图", "见", "大样", "节点"))
         ):
-            loose_title_pts.append((tx, ty, txt))
+            loose_title_pts.append((tx, ty, txt, th))
 
-    # 散框补抓：对未被任何现有图框覆盖的结构标题，向上构造标准图幅候选窗
-    for tx, ty, ttxt in loose_title_pts:
+    # 散框补抓：按字高降序、靠左优先，避免图签小字主标题抢占窗口裁掉真实主图左侧轴网
+    loose_title_pts.sort(key=lambda it: (-it[3], it[0]))
+    for tx, ty, ttxt, _th in loose_title_pts:
         covered = any(x0 <= tx <= x1 and y0 <= ty <= y1 and (x1 - x0) <= 160000.0 for x0, y0, x1, y1, _ in unique_frames)
         if not covered:
             cand = (tx - 32000.0, ty - 5000.0, tx + 32000.0, ty + 42000.0, "LOOSE_TITLE_WIN")
@@ -1019,15 +1036,18 @@ def detect_and_align_struct_views(
     expanded_frames: list[tuple[float, float, float, float, str]] = []
     for x0, y0, x1, y1, layer in unique_frames:
         w, h = x1 - x0, y1 - y0
-        if w <= 180000.0 and h <= 180000.0 and h > 0:
+        if layer != "LOOSE_TITLE_WIN" and w <= 180000.0 and h <= 180000.0 and h > 0:
             frame_items = [
                 it for it in text_items if x0 <= it[0] <= x1 and y0 <= it[1] <= y1
             ]
             joined_titles = _join_baseline_titles(frame_items, (x0, y0, x1, y1))
-            f_vxs = [vx for vx, vy in v_grid_lines if x0 <= vx <= x1 and y0 <= vy <= y1]
-            f_hys = [hy for hx, hy in h_grid_lines if x0 <= hx <= x1 and y0 <= hy <= y1]
+            f_vpts = [(vx, vy) for vx, vy in v_grid_lines if x0 <= vx <= x1 and y0 <= vy <= y1]
+            f_hpts = [(hx, hy) for hx, hy in h_grid_lines if x0 <= hx <= x1 and y0 <= hy <= y1]
+            f_vxs = [vx for vx, _ in f_vpts]
+            f_hys = [hy for _, hy in f_hpts]
             grid_split = _split_multi_plan_sheet(
-                (x0, y0, x1, y1), layer, joined_titles, f_vxs, f_hys, grid_midpoints, grid_circles
+                (x0, y0, x1, y1), layer, joined_titles, f_vxs, f_hys, grid_midpoints, grid_circles,
+                v_grid_pts=f_vpts, h_grid_pts=f_hpts,
             )
             if grid_split:
                 expanded_frames.extend(grid_split)

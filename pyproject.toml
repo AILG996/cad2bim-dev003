@@ -30,5 +30,4 @@ testpaths = ["tests"]
 pythonpath = ["src", "."]
 
 [tool.setuptools.package-data]
-cad2bim = ["p01.html", "p02.html", "decisions.html", "p03.js", "p04.html", "p05.html", "p06.html", "p07.html", "p08.html", "model.html"]
-
+cad2bim = ["p01.html", "p02.html", "decisions.html", "p03.js", "p04.html", "p05.html", "p06.html", "p07.html", "p08.html", "model.html", "p11.html", "p12.html"]

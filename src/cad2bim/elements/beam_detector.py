@@ -181,6 +181,40 @@ def _match_beam_height(
     return float(best[1]), best[2]
 
 
+def _seg_proj_interval(seg_mm: tuple[tuple[float, float], tuple[float, float]], res: dict) -> tuple[float, float]:
+    """计算配对梁中心线在原始线段方向上的 1D 投影区间（毫米），用于防止已配对边二次跨空隙配对。"""
+    (sx1, sy1), (sx2, sy2) = seg_mm
+    sdx, sdy = sx2 - sx1, sy2 - sy1
+    slen = math.hypot(sdx, sdy)
+    if slen < 1e-6:
+        return (0.0, 0.0)
+    ux, uy = sdx / slen, sdy / slen
+    (cx1, cy1), (cx2, cy2) = res["centerline_mm"]
+    t1 = (cx1 - sx1) * ux + (cy1 - sy1) * uy
+    t2 = (cx2 - sx1) * ux + (cy2 - sy1) * uy
+    lo, hi = (t1, t2) if t1 <= t2 else (t2, t1)
+    return (max(0.0, lo), min(slen, hi))
+
+
+def _interval_covered_ratio(intervals: list[tuple[float, float]], t0: float, t1: float) -> float:
+    span = t1 - t0
+    if span <= 1e-6 or not intervals:
+        return 0.0
+    clips = sorted((max(a, t0), min(b, t1)) for a, b in intervals if min(b, t1) > max(a, t0))
+    if not clips:
+        return 0.0
+    covered = 0.0
+    cur_a, cur_b = clips[0]
+    for a, b in clips[1:]:
+        if a <= cur_b:
+            cur_b = max(cur_b, b)
+        else:
+            covered += cur_b - cur_a
+            cur_a, cur_b = a, b
+    covered += cur_b - cur_a
+    return covered / span
+
+
 def _pair_beams_in_plan(segs: list[dict], min_b_mm: float = 150.0, max_b_mm: float = 800.0, min_overlap_mm: float = 350.0) -> list[dict]:
     if len(segs) < 2:
         return []
@@ -207,6 +241,10 @@ def _pair_beams_in_plan(segs: list[dict], min_b_mm: float = 150.0, max_b_mm: flo
             if not poly.is_valid or poly.area < 50000.0:
                 continue
             candidates.append({
+                "i": i,
+                "j": j,
+                "ti": _seg_proj_interval(sa["seg_mm"], res),
+                "tj": _seg_proj_interval(segs[j]["seg_mm"], res),
                 "res": res,
                 "poly": poly,
                 "handles": [sa["handle"], segs[j]["handle"]],
@@ -214,10 +252,20 @@ def _pair_beams_in_plan(segs: list[dict], min_b_mm: float = 150.0, max_b_mm: flo
 
     candidates.sort(key=lambda c: (round(c["res"]["thickness_mm"] / 10.0), -c["res"]["overlap_length_mm"]))
     kept: list[dict] = []
+    consumed: dict[int, list[tuple[float, float]]] = {}
     indexed_polys: list[Polygon] = []
     pending_polys: list[Polygon] = []
     acc_tree = None
     for cand in candidates:
+        ci, cj = cand["i"], cand["j"]
+        t0_i, t1_i = cand["ti"]
+        t0_j, t1_j = cand["tj"]
+        # 已配对给更窄真实梁的边区间（≥55% 已被占用），禁止再与邻梁边跨空隙配出假宽梁
+        if (
+            _interval_covered_ratio(consumed.get(ci, ()), t0_i, t1_i) >= 0.55
+            or _interval_covered_ratio(consumed.get(cj, ()), t0_j, t1_j) >= 0.55
+        ):
+            continue
         poly = cand["poly"]
         skip = False
         if acc_tree is not None:
@@ -234,6 +282,8 @@ def _pair_beams_in_plan(segs: list[dict], min_b_mm: float = 150.0, max_b_mm: flo
         if skip:
             continue
         kept.append(cand)
+        consumed.setdefault(ci, []).append((t0_i, t1_i))
+        consumed.setdefault(cj, []).append((t0_j, t1_j))
         pending_polys.append(poly)
         if len(pending_polys) >= 50:
             indexed_polys.extend(pending_polys)
