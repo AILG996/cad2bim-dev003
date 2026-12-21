@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CAD2BIM · 模型检查</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font:14px/1.55 "Microsoft YaHei",sans-serif;color:#163146;background:#eef3f6}
+header{color:white;background:#102c40}header>div,main{width:min(1430px,94%);margin:auto}header>div{padding:20px 0;display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}small{color:#78d7c7;letter-spacing:2px}h1{font-size:25px;margin:2px 0 0}h2{margin:0;font-size:16px}a{color:#036688;text-underline-offset:4px}header a{color:white}header nav,nav,.line{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+#tabs{margin:18px 0}button,select{max-width:100%;cursor:pointer;font:inherit;color:#244158;border:1px solid #bed0dc;background:white;padding:7px 14px;border-radius:6px}
+button.active{color:white;border-color:#14506a;background:#14506a}button:hover{border-color:#078c88}section,aside{min-width:0;border:1px solid #d9e3e8;background:white;border-radius:10px;padding:17px;overflow-wrap:anywhere}
+article{display:grid;grid-template-columns:minmax(210px, .74fr) 1.25fr 1.48fr;gap:14px}.line{justify-content:space-between}
+#status{padding:11px 15px;border-radius:6px;margin-bottom:14px;background:#dbf2e9;color:#046251;font-size:15px;overflow-wrap:anywhere}
+#status.fail{background:#ffe3d8;color:#a33618}p{margin:9px 0}.muted,footer{color:#526b7e;font-size:13px}select{margin:10px 0;width:100%}
+canvas{display:block;width:100%;height:360px;border-radius:6px;margin:10px 0;background:#f4f8fa}#scene{cursor:grab;touch-action:none}#scene:active{cursor:grabbing}#plan{height:240px}
+input{width:100%;accent-color:#067e81}details{padding:6px 0}summary{cursor:pointer}
+table{width:100%;border-collapse:collapse;font:14px/1.55 Consolas,"Microsoft YaHei",sans-serif}td,th{border-bottom:1px solid #e4edf1;padding:5px 4px;text-align:right}td:first-child,th:first-child{text-align:left}th{color:#587086;font-weight:400}.warn{color:#b33813;font-weight:bold}.tree{padding:9px 0 12px 12px;border-left:2px solid #dbe6eb;margin:8px 0 8px 5px}.tree button{padding:6px 9px;margin:3px 0;display:block;text-align:left}.tree p{margin:2px 0}.metric{font-size:22px;font-weight:bold;color:#006f70}.ref{color:#8551b1}.live{color:#007b78}#reset{padding:3px 9px;font-size:13px}footer{margin:15px 0 30px;overflow-wrap:anywhere}#extra{margin-top:14px}code{font-family:Consolas,monospace}hr{border:none;border-top:1px solid #dbe6eb;margin:14px 0}
+@media(max-width:960px){article{grid-template-columns:1fr 1fr}aside{grid-column:span 2}.tree{display:flex;gap:15px;flex-wrap:wrap}#scene{height:310px}}
+@media(max-width:660px){article{display:block}section,aside{margin-bottom:12px;padding:13px}header>div{padding:13px 0}#tabs{gap:6px}button{padding:6px 10px}table{font-size:12px}h1{font-size:22px}}
+</style>
+<header><div><div><small id="stage"></small><h1 id="title"></h1></div><nav id="links"></nav></div></header>
+<main><nav id="tabs"></nav><div id="status" role="status"></div>
+<article><aside><h2>空间树</h2><details open><summary>项目　›　场地　›　建筑</summary><div class="tree" id="tree"></div></details>
+<label>定位构件<select id="pick"></select></label><p id="identity"></p><hr>
+<h2>来源与编号</h2><p id="source"></p><code id="guid"></code><p id="step" class="muted"></p></aside>
+<section><div class="line"><h2>落盘实体</h2><button id="reset">复位视角</button></div>
+<canvas id="scene" aria-label="可旋转三维回读模型"></canvas>
+<div class="line"><label for="cut">水平剖切</label><span id="z"></span></div><input type="range" id="cut" min="1" max="100" value="100">
+<div class="muted">拖动旋转模型，滑动剖切查看截面。</div>
+<p id="volume" class="metric"></p><p id="dims"></p></section>
+<section><div class="line"><h2 id="view"></h2><div><span id="legend" class="ref">┄ 手算边界　</span><span class="live">━ 回读</span></div></div>
+<canvas id="plan" aria-label="实测截面和预期轮廓"></canvas><p id="caption"></p>
+<table id="diff"></table><p class="muted" id="tolerance"></p></section></article>
+<section id="extra" hidden></section><footer id="hash"></footer></main>
+<script>
+const d=/*DATA*/, $=id=>document.getElementById(id),p9=d.stage===9;
+const fmt=n=>n==null?'—':String(+n.toFixed(6)),vec=a=>a?.map(fmt).join(' × ')||'—',signed=n=>(n>1e-8?'+':'')+fmt(n);
+function add(p,t,s,c=''){let n=document.createElement(t);n.textContent=s;n.className=c;p.append(n);return n}
+function link(s,url){add($('links'),'a',s).href=url}
+$('stage').textContent='CAD2BIM　/　'+(p9?'P09':'P10')+'　　IFC4';
+document.title=$('title').textContent=p9?'三维建模与 IFC 导出':'模型回读与偏差检查';
+if(p9){link('空模型','empty.ifc');link('单独打开 IFC','model.ifc');link('编号映射','mapping.json');if(d.p08url)link('P08 原记录',d.p08url)}
+else{if(d.p09)link('P09 导出页',d.p09);link('原文件',d.original);link('手算表','expected.json');if(d.shifted)link('偏移副本','shifted.ifc')}
+let key,model,row,mesh,az=-.62,tilt=.36;
+const tabs={model:p9?'原始模型':'① 原件',shifted:'② 偏移 +100 mm',restored:'③ 恢复原件',elevated:'测试层 3000 mm',slope:'斜体剖面',damaged:'缺面定位'};
+if(d.slope)d.damaged=d.slope;
+for(let [k,s] of Object.entries(tabs))if(d[k]){let b=add($('tabs'),'button',s);b.id='tab-'+k;b.onclick=()=>choose(k)}
+function choose(k){
+ key=k;model=d[k];$('cut').value=100;
+ document.querySelectorAll('#tabs button').forEach(b=>b.className=b.id==='tab-'+k?'active':'');
+ const pick=$('pick');pick.replaceChildren();
+ model.elements.forEach((e,i)=>add(pick,'option',e.element_id+' · '+e.ifc_class).value=i);
+ pick.onchange=()=>select(+pick.value);select(0)
+}
+function select(i){
+ $('pick').value=i;row=model.elements[i];mesh=key==='damaged'?model.damaged:row;
+ const tree=$('tree');tree.replaceChildren();
+ for(let f of model.storeys){
+ const box=add(tree,'div','');add(box,'p',f.storey_id+' · '+f.storey_name);add(box,'p','Z = '+fmt(f.origin_mm[2])+' mm','muted');
+ model.elements.forEach((e,j)=>{if(e.storey_id===f.storey_id)add(box,'button',e.element_id,i===j?'active':'').onclick=()=>select(j)})}
+ const errors=[...model.issues,...(row?.issues||[])];
+ if(key==='damaged')errors.push('网格副本去掉一片三角面，红线标出 '+mesh.open_edges.length+' 条开边');
+ if(!model.ok&&!errors.length)errors.push('本批其他构件存在异常');
+ $('status').className=errors.length?'fail':'';
+ $('status').textContent=(row?.element_id||'无构件')+'　'+(errors.length?errors.join('　'):key==='restored'?'原件复查通过，偏移告警已消失':p9?'空间归属、三维实体与编号检查通过':'手算与回读一致，偏差在容差内');
+ $('identity').textContent=(row?.ifc_class||'—')+' / '+(row?.storey_id||'未关联楼层');
+ const src=row?.source||{};$('source').textContent=[src.SourceFile,src.SourceHandles,src.SourceView].filter(Boolean).join(' · ');
+ $('guid').textContent=row?.global_id||'—';$('step').textContent='GlobalId　/　STEP #'+(row?.step_id||'—');
+ $('volume').textContent=mesh?.volume_m3==null?'无法确认闭合体积':fmt(mesh.volume_m3)+' m³';
+ $('dims').textContent='世界包围盒　'+vec(mesh?.size_mm)+' mm';
+ $('hash').textContent=model.file+'　·　'+model.schema+'　·　'+(model.unit||'单位异常')+'　·　SHA-256　'+model.sha256;
+ $('extra').hidden=true;
+ if(d.missing&&key==='model'){
+ const box=$('extra');box.hidden=false;box.replaceChildren();add(box,'h2','故意删除信息的两个独立副本');
+ for(const [k,v] of Object.entries(d.missing)){let p=add(box,'p','');add(p,'a',v.file).href=v.file;add(p,'span','　'+v.elements[0].element_id+'　'+v.elements[0].issues.join(' / '),'warn')}
+ }
+ const t=$('diff');t.replaceChildren();const ref=row?.expected;$('legend').hidden=!ref;
+ const tr=add(t,'tr','');for(let s of ref?['项目','手算','实测','偏差']:['项目','实测'])add(tr,'th',s);
+ function line(label,value,target){
+ let l=add(t,'tr','');add(l,'td',label);if(ref)add(l,'td',fmt(target));add(l,'td',fmt(value));
+ if(ref){let n=value==null?null:value-target;add(l,'td',n==null?'—':signed(n),n==null||Math.abs(n)>(label.includes('m³')?1e-12:1+1e-9)?'warn':'')}
+ }
+ if(mesh?.size_mm){for(let j=0;j<3;j++)line('XYZ'[j]+' 起点',mesh.min_mm[j],ref?.min_mm[j]);
+ for(let j=0;j<3;j++)line('XYZ'[j]+' 尺寸',mesh.size_mm[j],ref?ref.max_mm[j]-ref.min_mm[j]:null);
+ line('顶标高',mesh.max_mm[2],ref?.max_mm[2]);line('体积 m³',mesh.volume_m3,ref?.volume_m3)}
+ $('tolerance').textContent=ref?'长度单位 mm，允许偏差 ±1 mm。体积允许偏差 10⁻¹² m³。':'长度单位 mm，标高为世界坐标。';
+ $('view').textContent=model.centres_mm?'斜体侧视 · XZ':'水平截面 · XY';
+ $('caption').textContent=model.centres_mm?'端面中心 (0,0,0) → (3000,0,4000)，坡度 4/3，正交截面 200 × 100 mm。':row?.delta_min_mm?'ΔX '+signed(row.delta_min_mm[0])+'　ΔY '+signed(row.delta_min_mm[1])+'　ΔZ '+signed(row.delta_min_mm[2])+' mm':'右方为 +X，上方为 +Y。';
+ draw()
+}
+function canvas(id){
+ const el=$(id),w=el.clientWidth,h=el.clientHeight,s=devicePixelRatio||1;el.width=w*s;el.height=h*s;
+ const g=el.getContext('2d');g.scale(s,s);g.font='13px Consolas, sans-serif';g.lineJoin='round';
+ g.fillStyle='#d1e0e6';for(let x=12;x<w;x+=18)for(let y=12;y<h;y+=18)g.fillRect(x,y,1.3,1.3);
+ function path(a,stroke,fill,width=1){if(!a.length)return;g.beginPath();for(let [x,y] of a)g.lineTo(x,y);if(fill){g.closePath();g.fillStyle=fill;g.fill()}g.strokeStyle=stroke;g.lineWidth=width;g.stroke()}
+ return {g,w,h,path}
+}
+function draw(){
+ const s=canvas('scene'),p=canvas('plan');if(!mesh?.vertices_mm){$('z').textContent='无网格';return}
+ const v=mesh.vertices_mm,lo=mesh.min_mm,hi=mesh.max_mm,sz=mesh.size_mm;
+ const z=lo[2]+sz[2]*$('cut').value/100;$('z').textContent='Z '+fmt(z)+' mm';
+ const mid=lo.map((q,j)=>(hi[j]+q)/2),ca=Math.cos(az),sa=Math.sin(az),ct=Math.cos(tilt),st=Math.sin(tilt);
+ function proj(q){let [x,y,h]=q.map((a,j)=>a-mid[j]),b=sa*x+ca*y;return [ca*x-sa*y,st*b-ct*h,ct*b+st*h]}
+ const extent=v.map(proj).reduce(([a,b],[x,y])=>[Math.max(a,Math.abs(x)),Math.max(b,Math.abs(y))],[1,1]);
+ const k=Math.min((s.w-55)/2/extent[0],(s.h-52)/2/extent[1]);
+ function screen(q){let [x,y]=proj(q);return [s.w/2+x*k,s.h/2+y*k]}
+ const polygons=[],cuts=[];
+ for(const face of mesh.faces){
+ let out=[],line=[];
+ for(let j=0;j<3;j++){
+ let a=v[face[j]],b=v[face[(j+1)%3]];if(a[2]<=z)out.push(a);
+ if((a[2]<=z)!==(b[2]<=z)){let t=(z-a[2])/(b[2]-a[2]),pt=a.map((x,i)=>x+t*(b[i]-x));out.push(pt);line.push(pt)}
+ }
+ if(line.length)cuts.push(line);
+ if(out.length>=3)polygons.push([out.reduce((a,b)=>a+proj(b)[2],0)/out.length,out])
+ }
+ for(let [depth,poly] of polygons.sort((a,b)=>a[0]-b[0])){
+ const top=poly.every(q=>q[2]===poly[0][2]),side=poly.every(q=>q[0]===poly[0][0]);
+ s.path(poly.map(screen),'#134d62',top?'#85d7c4':side?'#1c6882':'#33989f',.7)
+ }
+ for(let line of cuts)s.path(line.map(screen),'#ff912e',null,3);
+ for(let edge of mesh.open_edges)s.path(edge.map(i=>screen(v[i])),'#e64c25',null,4);
+ s.g.fillStyle='#2b5364';s.g.fillText(row.element_id+'   '+row.storey_id,12,21);
+ const side=!!model.centres_mm,j=side?2:1,ref=row.expected;
+ const a=[0,j].map(i=>Math.min(lo[i],ref?.min_mm[i]??lo[i])),b=[0,j].map(i=>Math.max(hi[i],ref?.max_mm[i]??hi[i]));
+ const scale=Math.min((p.w-70)/(b[0]-a[0]),(p.h-60)/(b[1]-a[1]));
+ function xy(q){return [p.w/2+(q[0]-(a[0]+b[0])/2)*scale,p.h/2-(q[j]-(a[1]+b[1])/2)*scale]}
+ function rect(r){let [x,y]=xy(r.min_mm),[u,t]=xy(r.max_mm);return [[x,y],[u,y],[u,t],[x,t],[x,y]]}
+ if(side){for(let f of mesh.faces)p.path(f.map(i=>xy(v[i])),'#007b78','#83c8c3',1);
+ for(let e of mesh.open_edges)p.path(e.map(i=>xy(v[i])),'#d93e1c',null,3)}
+ else if(cuts.length){for(let c of cuts)p.path(c.map(xy),'#007b78',null,3)}
+ else{for(let f of mesh.faces)p.path(f.map(i=>xy(v[i])),'#007b78','#a5d9d7',1)}
+ if(ref){p.g.setLineDash([7,4]);p.path(rect(ref),'#8953b0',null,2.5);p.g.setLineDash([])}
+ p.g.fillStyle='#28485e';p.g.textAlign='center';p.g.fillText(fmt(sz[0])+' mm',p.w/2,19);p.g.fillText('X '+fmt(lo[0])+' … '+fmt(hi[0])+' mm',p.w/2,p.h-9);
+ if(ref&&Math.abs(lo[0]-ref.min_mm[0])>1){let x=xy(ref.min_mm)[0],u=xy(lo)[0],y=p.h/2;p.path([[x,y],[u,y]],'#bc491b',null,3);p.g.fillStyle='#ad3712';p.g.fillText(signed(lo[0]-ref.min_mm[0]),(x+u)/2,y-7)}
+}
+let last;const scene=$('scene');scene.onpointerdown=e=>{scene.setPointerCapture(e.pointerId);last=e};
+scene.onpointermove=e=>{if(!last)return;az+=(e.clientX-last.clientX)*.012;tilt=Math.max(-1.5,Math.min(1.5,tilt+(e.clientY-last.clientY)*.01));last=e;draw()};
+scene.onlostpointercapture=()=>last=null;$('cut').oninput=draw;$('reset').onclick=()=>{az=-.62;tilt=.36;$('cut').value=100;draw()};window.onresize=draw;
+choose('model')
+</script></html>

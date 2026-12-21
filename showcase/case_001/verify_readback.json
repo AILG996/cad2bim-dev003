@@ -1,0 +1,112 @@
+{
+  "ifc_path": "showcase/case_001/001.ifc",
+  "schema": "IFC4",
+  "valid_element_count": 611,
+  "failed_element_count": 0,
+  "count_matches_expected": true,
+  "class_counts": {
+    "IfcBeam": 120,
+    "IfcColumn": 43,
+    "IfcDoor": 32,
+    "IfcRailing": 38,
+    "IfcRoof": 6,
+    "IfcSlab": 7,
+    "IfcStairFlight": 34,
+    "IfcWall": 311,
+    "IfcWindow": 20
+  },
+  "global_bbox_min_mm": [
+    -520.0,
+    -870.0,
+    -1400.0
+  ],
+  "global_bbox_max_mm": [
+    12330.0,
+    18500.0,
+    12055.05
+  ],
+  "total_watertight_volume_m3": 593.4097,
+  "failed_elements": [],
+  "sample_elements": [
+    {
+      "name": "B-F3-0001",
+      "class": "IfcBeam",
+      "bbox_min_mm": [
+        120.0,
+        18260.0,
+        6600.0
+      ],
+      "bbox_max_mm": [
+        7670.0,
+        18500.0,
+        7100.0
+      ],
+      "watertight": true,
+      "volume_m3": 0.906
+    },
+    {
+      "name": "B-F3-0002",
+      "class": "IfcBeam",
+      "bbox_min_mm": [
+        -120.0,
+        1020.0,
+        6600.0
+      ],
+      "bbox_max_mm": [
+        120.0,
+        6480.0,
+        7100.0
+      ],
+      "watertight": true,
+      "volume_m3": 0.6552
+    },
+    {
+      "name": "B-F3-0003",
+      "class": "IfcBeam",
+      "bbox_min_mm": [
+        -120.0,
+        12100.0,
+        6600.0
+      ],
+      "bbox_max_mm": [
+        120.0,
+        16460.0,
+        7100.0
+      ],
+      "watertight": true,
+      "volume_m3": 0.5232
+    },
+    {
+      "name": "B-F3-0004",
+      "class": "IfcBeam",
+      "bbox_min_mm": [
+        3830.0,
+        12100.0,
+        6700.0
+      ],
+      "bbox_max_mm": [
+        4070.0,
+        16460.0,
+        7100.0
+      ],
+      "watertight": true,
+      "volume_m3": 0.41856
+    },
+    {
+      "name": "B-F3-0005",
+      "class": "IfcBeam",
+      "bbox_min_mm": [
+        11690.0,
+        12100.0,
+        6600.0
+      ],
+      "bbox_max_mm": [
+        11930.0,
+        16350.0,
+        7100.0
+      ],
+      "watertight": true,
+      "volume_m3": 0.51
+    }
+  ]
+}

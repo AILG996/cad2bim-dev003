@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>题包核对 · CAD2BIM</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#172e40;background:#f2f5f6;font:15px/1.65 "Microsoft YaHei",sans-serif}
+header{background:#112f42;color:white}nav,main{max-width:1180px;margin:auto;padding:0 28px}
+nav,.row,.bar{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+nav{height:64px;font-weight:600}nav span{font-size:13px;color:#c1d4df}svg{color:#7ee0cc}
+a{color:#09695f;text-decoration:none}a:hover{text-decoration:underline}
+.end{margin-left:auto}main{padding-block:26px 60px}h1,h2,p{margin:0}h1{font-size:29px;letter-spacing:1px}h2{font-size:18px}
+small,.sub,footer{color:#586f80;font-size:13px}button{font:inherit;cursor:pointer;background:white;color:#284354;border:1px solid #cad6da;border-radius:7px;padding:7px 14px}
+button:hover{border-color:#078278}button[aria-pressed=true]{color:white;background:#086d62;border-color:#086d62}
+.sheet{border:1px solid #d9e2e5;border-radius:12px;background:white;overflow:hidden;margin-top:18px}
+.bar{padding:16px 22px;border-bottom:1px solid #dee6e8}.bar a{font-size:14px}
+.scroll{overflow:auto}table{border-collapse:collapse;width:100%;text-align:left;font-size:14px;white-space:nowrap}
+td,th{padding:11px 22px;border-bottom:1px solid #e7edef}th{font-weight:500;font-size:13px;color:#4d6577;background:#f8fafb}
+tr:last-child td{border-bottom:0}tbody tr{cursor:pointer}tbody tr:hover{background:#f6faf9}tr.on{background:#e8f6f3;box-shadow:inset 4px 0 #078579}
+td button{padding:0;border:0;background:none;font:600 16px Consolas,monospace;color:#095e57}
+.mark,.err,.note{background:#e0f4ed;color:#096358;padding:4px 9px;border-radius:5px;font-size:13px;display:inline-block}
+.err{color:#ab3825;background:#fff0eb}.note{color:#785414;background:#fff4d9}
+.body{padding:20px 22px}.facts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px 22px}
+.fact{overflow-wrap:anywhere}.fact small{display:block;margin-bottom:2px}
+.block{border-top:1px solid #e3e9ea;margin-top:18px;padding-top:16px}.choice{display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin-top:10px;padding:12px 14px;background:#f1f7f7;border-radius:6px}
+details{margin-top:13px}summary{color:#0a7064;cursor:pointer;font-size:14px}
+blockquote{margin:8px 0;padding:10px 15px;border-left:3px solid #91b6bb;background:#f7f9fa;overflow-wrap:anywhere}
+footer{margin-top:16px}.bad{color:#aa3a20}.issue{margin:6px 0;color:#93331f;overflow-wrap:anywhere}
+@media(max-width:720px){nav,main{padding-inline:14px}nav span.end{display:none}.facts,.choice{grid-template-columns:1fr}.body,.bar{padding:14px}td,th{padding:9px 12px}.row{gap:8px}.end{margin-left:0}h1{font-size:24px}}
+@media print{button{color:black}nav,.bar a,main>.row button{display:none}body{background:white}.sheet{break-inside:avoid}}
+</style>
+<header><nav><svg width="30" height="34" viewBox="0 0 30 34" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M15 2 28 9v16l-13 7L2 25V9zM2 9l13 7 13-7M15 16v16M8 6l13 7v8l-6 3-7-4v-8"/></svg>
+CAD2BIM <span>开发003　/　P01</span><span class="end" id="pack"></span></nav></header>
+<main>
+<div class="row"><h1>题包与题意核对</h1><div class="end row"><button id="all" aria-pressed="true">全部题目</button><button id="only" aria-pressed="false">仅看拦截</button></div></div>
+<p id="summary" class="sub"></p>
+<section class="sheet"><div class="bar"><h2>输入清单</h2><a class="end" href="manifest.json">合格清单 ↗</a><a href="missing_report.json">检查记录 ↗</a></div>
+<div class="scroll"><table><thead><tr><th>题号</th><th>建筑图</th><th>结构图</th><th>题目说明</th><th>特殊许可</th><th>检查结果</th></tr></thead><tbody id="rows"></tbody></table></div></section>
+<section class="sheet" id="detail" aria-live="polite"></section>
+<footer id="foot"></footer>
+</main>
+<script id="data" type="application/json">%%REPORT%%</script>
+<script>
+const decisionsEnabled=false;
+const el=id=>document.getElementById(id), report=JSON.parse(el("data").textContent), cases=report.cases;
+const esc=v=>String(v).replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;").replaceAll('"',"&quot;");
+const tags=["arch_dxf","struct_dxf","instruction_md"];
+const ok=r=>!r.errors.length;
+const size=v=>!v?'<span class="bad">未通过</span>':v>=1e6?(v/1e6).toFixed(2)+" MB":v+" B";
+const count=cases.reduce((a,r)=>a+Object.keys(r.bytes).length,0);
+el("pack").textContent=(report.pack_id==="demo"?"错例演示 · 模拟副本":report.pack_id)+"　/　"+report.run_id.slice(0,15);
+el("summary").textContent="已读取 "+count+" / "+cases.length*3+" 份输入　·　"+(cases.length-report.blocked.length)+" 题通过　·　"+report.blocked.length+" 题拦截";
+el("foot").textContent="本页仅反映 P01 自检，尚未人工验收。参考文件只核对名称。批次 "+report.run_id+"　"+report.version;
+let only=false;
+function draw(selected){
+ const list=cases.filter(r=>!only||!ok(r));
+ const active=list.find(r=>r.case_id===selected)||list.find(r=>!ok(r))||list.find(r=>r.spec?.choices.length)||list[0];
+ el("all").setAttribute("aria-pressed",!only);el("only").setAttribute("aria-pressed",only);
+ el("rows").innerHTML=list.map(r=>'<tr class="'+(active===r?'on':'')+'"><td><button>'+esc(r.case_id)+' ↘</button></td>'+tags.map(k=>'<td>'+size(r.bytes[k])+'</td>').join("")+'<td>'+(r.spec?.choices.length?'<span class="note">'+r.spec.choices.length+' 组可选</span>':'—')+'</td><td>'+(ok(r)?'<span class="mark">✓ 通过</span>':'<span class="err">拦截 · '+r.errors.length+' 项</span>')+'</td></tr>').join("")||'<tr><td colspan="6">没有被拦截的题目。</td></tr>';
+ [...el("rows").children].forEach((tr,i)=>{if(list[i])tr.onclick=()=>draw(list[i].case_id)});
+ el("detail").hidden=!active;
+ if(active)show(active);
+}
+function opt(o){
+ return esc(o.method)+(o.width_mm!=null?' · 宽 '+Number(o.width_mm)+' mm':'')+(o.thickness_mm!=null?' · 厚 '+Number(o.thickness_mm)+' mm，板顶 '+Number(o.struct_top_z_mm)+' mm':'')
+}
+const quote=it=>'<blockquote><small>第 '+Number(it.source_line)+' 行　</small>'+esc(it.raw_text)+'</blockquote>';
+function show(r){
+ const s=r.spec,id=esc(r.case_id);
+ let html='<div class="bar"><h2>'+id+'　题面核对</h2><small>参考文件'+(r.reference_present==null?'未检查':r.reference_present?'已隔离':'未提供')+'</small>'+(ok(r)?'<a class="end" href="'+id+'/spec.json">题规数据 ↗</a>':'')+'</div><div class="body">';
+ html+=r.errors.map(e=>'<p class="issue">拦截　'+esc(e)+'</p>').join("");
+ if(r.bytes.instruction_md)html+='<p class="sub"><a href="'+id+'/source/instruction.md">打开本题说明 ↗</a>　点击上表题号可切换核对内容</p>';
+ if(s){
+ if(s.choices.length){
+ if(decisionsEnabled && ok(r))html+='<p style="margin-top:12px"><a class="mark" href="decisions/index.html#'+id+'">选择并对比方案 ↗</a></p>';
+ html+='<div class="block"><b>'+(ok(r)?'允许的做法':'题面读取值 · 未通过核对')+'</b>　<small>每组二选一，保留原条件</small>';
+ for(const c of s.choices)html+='<div class="choice"><strong>'+esc(c.object)+'</strong><span>A　'+opt(c.options[0])+'</span><span>B　'+opt(c.options[1])+'</span>'+(c.condition?'<small>'+esc(c.condition)+'</small>':'')+'</div>';
+ html+='<details><summary>对照许可原文</summary>'+s.choices.filter((v,i,a)=>a.findIndex(t=>t.source_line===v.source_line)===i).map(quote).join("")+'</details></div>';
+ }
+ const facts=[
+ ["图纸单位 · 第 "+s.unit_info.source_line+" 行",s.unit],["交付文件 · "+s.output_units.join(" 或 "),s.output_file+" · "+s.allowed_schemas.join(" / ")],
+ ["原点轴线 · 第 "+s.origin_info.source_line+" 行",s.origin_rule],["建筑图原点坐标",s.optional_origin_xy_mm?s.optional_origin_xy_mm.join(", ")+" mm":"待读图确认"],
+ ["正方向","X　"+s.pos_x_axes.join(" → ")+"　　 Y　"+s.pos_y_axes.join(" → ")],
+ ["参考轴距（mm）",s.axis_spacings_mm.map(a=>a.from_axis+"–"+a.to_axis+"　"+a.distance_mm).join(" / ")],
+ ["首层完成面",s.datum_mm+" mm"],["题面标高表（mm）",s.elevations_mm.map(a=>a.storey_name+" "+a.elevation_mm).join(" / ")||"待读图确认"],
+ ["范围限制",s.restrictions.map(x=>x.rule).join("、")||"按本题图纸核实"],
+ ["按图建模",s.required.join("、")],["排除",s.exclusions.join("、")]];
+ html+='<div class="block facts">'+facts.map(([k,v])=>'<div class="fact"><small>'+esc(k)+'</small>'+esc(v)+'</div>').join("")+'</div>';
+ const sources=[...Object.values(s.source_lines),...s.rules,...s.elevations_mm,...s.axis_spacings_mm,...s.choices,...s.restrictions];
+ html+='<details><summary>查看题面依据与建模要求</summary>'+[...new Map(sources.map(x=>[x.source_line,x])).values()].sort((a,b)=>a.source_line-b.source_line).map(quote).join("")+'</details>';
+ }
+ el("detail").innerHTML=html+'</div>';
+}
+el("only").onclick=()=>{only=true;draw()};el("all").onclick=()=>{only=false;draw()};draw();
+</script></html>

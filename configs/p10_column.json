@@ -1,0 +1,6 @@
+{
+  "unit":"mm",
+  "basis":"团队模拟柱手算，截面 400×400 mm，高 3900 mm，体积 0.4×0.4×3.9 m³",
+  "elements":[{"element_id":"C-001","ifc_class":"IfcColumn","storey_id":"F1",
+    "min_mm":[0,0,0],"max_mm":[400,400,3900],"volume_m3":0.624}]
+}

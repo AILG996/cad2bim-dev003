@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>方案决策 · CAD2BIM</title>
+<style>
+:root{--ink:#152f41;--teal:#006f61;--muted:#537083;--line:#d8e2e7;--warm:#965417}
+*{box-sizing:border-box}body{margin:0;background:#f2f5f6;font:15px/1.62 "Microsoft YaHei",sans-serif;color:var(--ink)}
+button,input,textarea{font:inherit;color:inherit}button,a{cursor:pointer}button{border:1px solid #cddae1;border-radius:7px;background:white;padding:7px 14px;font-size:14px}button:disabled{opacity:.45;cursor:default}button:not(:disabled):hover{border-color:#398b81}button:focus-visible,textarea:focus{outline:3px solid #409e9680}a{color:var(--teal);text-decoration:none}a:hover{text-decoration:underline}p,h1,h2,h3{margin:0}h1{font-size:28px;letter-spacing:1px}h2{font-size:21px}h3{font-size:16px}small,.muted{font-size:13px;color:var(--muted)}
+header{background:#102e42;color:white}nav,main{max-width:1190px;margin:auto;padding:0 24px}nav,.flex{display:flex;align-items:center;gap:12px;flex-wrap:wrap}nav{min-height:60px;padding-block:10px}nav a{color:#9ce5d6}nav span{color:#c7dce7;font-size:13px}nav svg{width:31px;height:32px}
+main{padding-block:24px 50px}.push{margin-left:auto}.mode{display:flex;gap:3px;background:#dfe8eb;padding:4px;border-radius:9px}.mode button{color:#415d70;background:none;border:0;padding:8px 17px}.mode button[aria-pressed=true]{background:white;color:var(--teal);font-weight:600;box-shadow:0 1px 5px #1334431c}
+#notice{font-size:14px;margin:6px 0 19px;color:var(--muted)}
+.layout{display:grid;grid-template-columns:270px minmax(0,1fr);align-items:start;gap:20px}
+.box{background:white;border:1px solid var(--line);border-radius:12px;overflow:hidden}
+aside h3{padding:16px 18px;border-bottom:1px solid var(--line)}.item{display:block;text-align:left;border:0;border-radius:0;width:100%;padding:14px 18px;border-bottom:1px solid #e7edef}
+.item[aria-pressed=true]{background:#e3f4f0;box-shadow:inset 4px 0 var(--teal)}.item:hover{background:#f3f9f8}
+.item b{font-size:14px;display:block;margin:3px 0}.item small{display:block;line-height:1.65}.item strong{color:var(--teal);font-size:13px}
+.group{padding:20px 24px}.row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.badge{display:inline-block;background:#e0f4ec;color:#006958;padding:3px 9px;border-radius:5px;font-size:12px;white-space:nowrap}
+.caution{background:#fff0d9;color:#8a5113}.manual{color:#345bb1;background:#e7efff}
+.compare{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin:17px 0 10px}
+.card{text-align:left;border:1px solid #cbd9e0;min-width:0;border-radius:10px;padding:13px 16px;display:flex;flex-direction:column;gap:7px;position:relative;background:white}
+.card[aria-pressed=true],.chosen{border-color:var(--teal);box-shadow:inset 0 0 0 1px var(--teal);background:#f4fcf9}
+.card .letter{font:600 15px Consolas,monospace;background:#edf2f5;border-radius:5px;padding:4px 8px}
+.card[aria-pressed=true] .letter,.chosen .letter{color:white;background:var(--teal)}
+.card svg{width:100%;height:90px;background:#eef4f7;border-radius:6px}
+.card .value{font-size:23px;font-weight:600;line-height:1.32}
+.card small{font-size:13px}.card .act{font-size:13px;font-weight:600;color:var(--teal);margin-top:auto;padding-top:3px}
+.card .row,.card .value,.card svg,.card small{width:100%}.card .method{font-size:14px;color:var(--muted)}
+.hint{font-size:13px;color:var(--muted);margin-top:4px}
+section+section{border-top:1px solid var(--line)}
+#manual{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:12px 24px;background:#f8fbfc}
+#manual textarea{min-height:39px;resize:vertical;font-size:13px;padding:8px 10px;border:1px solid var(--line);border-radius:6px;flex:1;min-width:140px}
+#manual button{font-size:13px}
+.explain{border-left:3px solid #228a79;padding:10px 14px;background:#f1f8f7;margin:12px 0 9px}.explain.warn{border-color:#d69c60;background:#fff8ee}
+.reason p{font-size:14px}.reason .muted{font-size:13px}
+details{margin-top:13px;border-top:1px solid #edf1f3;padding-top:10px}
+summary{color:#086e60;cursor:pointer;font-size:14px;font-weight:600}
+blockquote{margin:8px 0 0;padding:12px 15px;color:#334d60;font-size:14px;background:#f5f8fa;border-radius:6px;overflow-wrap:anywhere}
+table{border-collapse:collapse;width:100%;text-align:left;font-size:13px}td,th{border-bottom:1px solid #e5ecf0;padding:9px 8px}th{font-weight:500;background:#f5f8fa;color:#405e71}td{vertical-align:top;overflow-wrap:anywhere}
+.scroller{overflow:auto;margin-top:12px}.scroller table{min-width:510px}code{font:13px Consolas,monospace}
+.sideBottom{padding:14px;display:grid;gap:9px}.primary{background:var(--teal);color:white;border-color:var(--teal)}.primary:hover{background:#005b50}
+#status{font-size:12px;color:#506d7a;overflow-wrap:anywhere}.end{margin-top:20px}.end p{margin:5px 0 13px}.right{min-width:0}
+footer{font-size:12px;color:var(--muted);margin:15px 0;overflow-wrap:anywhere}
+[hidden]{display:none!important}
+@media(max-width:910px){.layout{grid-template-columns:220px minmax(0,1fr);gap:12px}.group{padding:16px}.card{padding:11px}.card .value{font-size:20px}}
+@media(max-width:750px){main,nav{padding-inline:13px}.layout{display:block}.right{margin-top:13px}#list{display:grid;grid-template-columns:1fr 1fr}.item{padding:9px 12px}.sideBottom{grid-template-columns:1fr 1fr;padding:10px}.sideBottom #status{grid-column:1/-1}.push{margin-left:0}.compare{gap:9px}.card{padding:10px}h1{font-size:24px}h2{font-size:18px}.card .value{font-size:19px}.card svg{height:73px}.group{padding:14px}.card .badge{white-space:normal}.mode button{padding:6px 12px}#manual{padding:12px}.mode{margin-left:auto}nav .push{margin-left:auto}.end{overflow:auto}.end table{min-width:560px}}
+@media print{aside,#manual,.mode,.sideBottom,button:not(.card){display:none!important}.layout{display:block}.box{border:none}body{background:white}}
+</style></head>
+<body>
+<header><nav><svg viewBox="0 0 30 34" fill="none" stroke="#8de3ce" stroke-width="1.7"><path d="M15 2 28 9v16l-13 7L2 25V9zM2 9l13 7 13-7M15 16v16M8 6l13 7v8l-6 3-7-4v-8"/></svg>
+<b>CAD2BIM</b><span>开发003　/　方案决策</span><span class="push" id="batch"></span><a id="home" href="../index.html" hidden>返回 P01 ↗</a></nav></header>
+<main>
+<div class="flex"><h1>方案选择与对比</h1><div class="mode push" id="modes"><button id="dev">开发对比</button><button id="auto">比赛预览</button></div><span id="lock" class="push badge" hidden>比赛自动 · 只读</span></div>
+<p id="notice"></p>
+<div class="layout">
+<aside class="box"><h3 id="numbers"></h3><div id="list"></div>
+<div class="sideBottom"><button id="export" class="primary">导出实验选择</button><button id="resetAll">全部恢复自动</button>
+<a href="plan.json" id="download" hidden>查看本批决策文件 ↗</a><span id="status" role="status"></span></div></aside>
+<div class="right box">
+<section class="group" id="compare"></section>
+<section id="manual"><label for="note">实验备注</label><textarea id="note" rows="1" maxlength="500" placeholder="手动选择后，可以记录原因"></textarea><button id="reset">恢复本项自动</button></section>
+<section class="group reason" id="basis"></section>
+</div></div>
+<section class="end group box"><h3>全部选择</h3><p id="scope" class="muted"></p><div id="overview"></div></section>
+<footer id="foot"></footer>
+</main>
+<script id="data" type="application/json">%%DATA%%</script>
+<script>
+"use strict";
+const $=id=>document.getElementById(id),payload=JSON.parse($("data").textContent),r=payload.report;
+const esc=x=>String(x??"").replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;").replaceAll('"',"&quot;");
+const all=r.cases.flatMap(c=>c.groups.map(g=>({...g,cid:c.case_id})));
+const locked=payload.mode==="competition",storeKey="cad2bim-experiment-"+r.batch;
+let readonly=locked,overrides={},active=Math.max(0,all.findIndex(g=>g.cid===location.hash.slice(1)));
+const mark=(txt,css="")=>'<span class="badge '+css+'">'+esc(txt)+'</span>';
+const show=x=>x.width_mm!=null?x.width_mm+" 毫米":x.method;
+const letter=g=>!readonly&&overrides[g.id]?overrides[g.id].option:g.automatic;
+const selected=g=>g.options[letter(g)==="A"?0:1];
+const basis=g=>g.rule==="first_permitted"?"按默认顺序":"图纸支持";
+const isManual=g=>!readonly&&!!overrides[g.id];
+const status=t=>$("status").textContent=t;
+function remember(){
+ if(locked)return;
+ try{localStorage.setItem(storeKey,JSON.stringify(overrides));status("实验选择已保存在本机浏览器。")}catch{status("浏览器不允许保存，请导出实验选择。")}
+}
+function restore(){
+ if(locked)return;
+ let saved=payload.initial;
+ try{if(!Object.keys(saved).length)saved=JSON.parse(localStorage.getItem(storeKey)||"{}")}catch{}
+ for(const g of all){
+  const v=saved?.[g.id];
+  if(v&&["A","B"].includes(v.option)&&typeof v.note==="string"&&v.note.length<=500)overrides[g.id]={option:v.option,note:v.note};
+ }
+}
+function illustration(o,g){
+ const open='<svg viewBox="0 0 280 90" aria-hidden="true" fill="none" stroke="#255775" stroke-width="2" stroke-linejoin="round">';
+ let p="";
+ if(o.width_mm){
+  const w=174*o.width_mm/Math.max(...g.options.map(k=>k.width_mm)),left=(280-w)/2;
+  if(g.object.includes("踏步")){
+   const dx=w/3;
+   p='<path d="M'+(left-18)+' 75 h18 v-18 h'+dx+' v-18 h'+dx+' v-18 h'+dx+' h18"/>';
+   p+='<path stroke="#009580" d="M'+left+' 57h'+dx+'" stroke-width="5"/><path stroke="#009580" d="M'+left+' 32v14m0-7h'+dx+'m0-7v14"/>';
+  }else{
+   p='<path d="M16 75H'+left+'V13H'+(left+w)+'V75H264M140 13V75"/><path stroke="#008c7a" d="M'+left+' 52H'+(left+w)+'M'+left+' 45v14M'+(left+w)+' 45v14"/>';
+  }
+ }else if(o.thickness_mm){
+  p='<path d="M18 23H75V46H205V23H262V40H222V63H58V40H18Z" fill="#cee0ea"/><path d="M100 46h80" stroke="#008c7a" stroke-width="4"/>';
+ }else if(g.object.includes("卫生间")){
+  p='<path d="M20 26H260V42H20ZM20 50H260V66H20Z" fill="#cee0ea"/><path d="M20 26H260" stroke="#008c7a" stroke-width="4"/>';
+ }else{
+  p='<path d="M24 70H256M42 70V24H238V70Z" fill="#cee0ea"/><path d="M42 24H238" stroke="#008c7a" stroke-width="4"/>';
+ }
+ return open+p+"</svg>";
+}
+function contrast(g,o){
+ const e=g.evidence[0];
+ if(!e||!o.width_mm)return "";
+ const proposed=e.intervals?o.width_mm*e.intervals:o.width_mm;
+ const observed=e.intervals?e.span_mm:e.width_mm;
+ const diff=Math.round((proposed-observed)*1000)/1000;
+ const delta=diff===0?"与图面一致":(diff>0?"多 ":"少 ")+Math.abs(diff)+" 毫米";
+ return '<small style="border-top:1px solid #dae5e8;padding-top:7px">'+esc(e.intervals?
+   e.view+" 首组 · "+e.intervals+" 个间隔共 "+proposed+" 毫米，较图面 "+observed+" 毫米"+delta:
+   "对比图面标注 "+observed+" 毫米，"+delta)+'</small>';
+}
+function card(g,o,i){
+ const id="AB"[i],chosen=id===letter(g),tag=readonly?"div":"button";
+ const attrs=readonly?"":' data-pick="'+id+'" aria-pressed="'+chosen+'"';
+ const method=o.width_mm?esc(o.method):o.thickness_mm?"板厚 "+o.thickness_mm+" 毫米，板顶 "+o.struct_top_z_mm+" 毫米":g.object.includes("卫生间")?"按建筑图各层做法":"按原图防护范围";
+ return '<'+tag+attrs+' class="card '+(chosen?'chosen':'')+'"><span class="row"><span class="letter">'+id+'</span>'+
+ (g.automatic===id?mark(g.rule==="first_permitted"?"默认选项":"自动选择",g.rule==="first_permitted"?"caution":""):"")+
+ '</span>'+illustration(o,g)+'<span class="value">'+esc(show(o))+'</span><span class="method">'+method+'</span>'+
+ '<small>'+(g.evidence.length?'图纸支持 '+g.support[i]+' / '+g.evidence.length+' 组':'题面允许，缺少区分依据')+'</small>'+
+ contrast(g,o)+'<span class="act">'+(chosen?(isManual(g)?"✓ 已手动选用":"✓ 当前采用"):readonly?"未采用":"点击试用 "+id)+'</span></'+tag+'>';
+}
+function evidence(g){
+ if(!g.evidence.length)return "";
+ const stair=g.evidence[0].intervals!=null;
+ const head=stair?["楼层","间隔数","中位数","实测跨度","跨度偏差","首末图元"]:["楼层","门号","附近标注","门号图元","标注图元","房间图元"];
+ const rows=g.evidence.map(e=>stair?[e.view,e.intervals,e.width_mm,e.span_mm,e.span_diff_mm,e.handles[0]+" / "+e.handles.at(-1)]:
+ [e.view,e.door_code,e.width_mm,e.handles[0],e.handles[1],e.room_handle]);
+ return '<details id="proof"><summary>查看 '+rows.length+' 组图纸记录与图元编号</summary><div class="scroller"><table><thead><tr>'+head.map(h=>'<th>'+h+'</th>').join("")+'</tr></thead><tbody>'+
+ rows.map(row=>'<tr>'+row.map(v=>'<td>'+esc(v)+'</td>').join("")+'</tr>').join("")+'</tbody></table></div><p class="hint">来源为本题 architecture.dxf，单位为毫米。'+
+ (stair?'跨度偏差 = 实测跨度 − 间隔数 × 中位数。负数表示实际略短。各间隔显示到 0.001 毫米。':'标注与门号通过位置配对，尚未核验门洞。')+'</p>'+
+ (stair?g.evidence.map(e=>'<p class="hint">'+esc(e.view+' · '+e.handles[0]+'　间隔 '+e.gaps_mm.map(n=>+n.toFixed(3)).join(' / '))+'</p>').join(""):"")+'</details>';
+}
+function draw(){
+ $("dev").setAttribute("aria-pressed",!readonly);$("auto").setAttribute("aria-pressed",readonly);
+ $("notice").textContent=locked?"本次由程序独立选择，未读取人工实验。下方可核对每一项依据。":readonly?"只看程序自动结果。切回开发对比可继续上次实验，预览不会改写实验。":"点击 A 或 B 试选方案。选择只影响开发实验，比赛运行会从原图重新判断。";
+ $("numbers").textContent="方案清单 · "+all.length+" 组";
+ $("list").innerHTML=all.map((g,i)=>'<button class="item" data-index="'+i+'" aria-pressed="'+(i===active)+'"><small>题目 '+esc(g.cid)+'　·　'+(isManual(g)?"手动试选":basis(g))+'</small><b>'+esc(g.object)+'</b><strong>'+letter(g)+'　'+esc(show(selected(g)))+'</strong></button>').join("");
+ $("manual").hidden=readonly||!all.length;
+ $("export").hidden=$("resetAll").hidden=readonly||!all.length;
+ $("download").hidden=!locked;
+ $("resetAll").disabled=!Object.keys(overrides).length;
+ status(readonly?(locked?"比赛模式，人工选择已禁用。":"预览不读取实验选择。"):"已手动试选 "+Object.keys(overrides).length+" 组。");
+ const g=all[active];
+ if(g){
+  const extra=g.options[0].width_mm?"两种宽度相差 "+Math.abs(g.options[0].width_mm-g.options[1].width_mm)+" 毫米。":g.object.includes("卫生间")?"降板的板厚与下沉高度是两个不同的值。":"两项表示相同防护范围，区别在于构件分类。";
+  $("compare").innerHTML='<div class="row"><h2>'+esc(g.cid+' · '+g.object)+'</h2>'+mark(isManual(g)?"开发手选 "+letter(g):"程序选择 "+letter(g),isManual(g)?"manual":"")+'</div>'+
+  '<p class="hint">'+esc(g.condition||"仅对题面指定的对象生效。")+'</p><div class="compare">'+g.options.map((o,i)=>card(g,o,i)).join("")+'</div><p class="hint">'+extra+' 图形仅示意，未生成三维模型。</p>';
+  $("note").disabled=$("reset").disabled=!isManual(g);
+  $("note").value=isManual(g)?overrides[g.id].note:"";
+  $("basis").innerHTML='<div class="row"><h3>程序为什么选 '+g.automatic+'？</h3>'+mark(basis(g),g.rule==="first_permitted"?"caution":"")+'</div>'+
+   '<div class="explain '+(g.rule==="first_permitted"?"warn":"")+'">'+esc(g.reason)+'</div>'+
+   '<p class="muted">'+esc(g.limitations)+'</p>'+evidence(g)+
+   '<details><summary>核对题目原文 · '+esc(g.cid)+'/instruction.md 第 '+g.source_line+' 行</summary><blockquote>'+esc(g.raw_text)+'</blockquote></details>';
+ }else{
+  $("compare").textContent="本批没有 P01 已登记的二选一条款，无需选择。";$("basis").hidden=true;
+ }
+ $("scope").textContent=r.cases.map(c=>c.case_id+" 题 "+c.groups.length+" 组").join("　·　");
+ $("overview").innerHTML=all.length?'<table><thead><tr><th>题号</th><th>适用范围</th><th>程序选择</th><th>当前采用</th><th>依据</th></tr></thead><tbody>'+
+ all.map(t=>'<tr><td>'+esc(t.cid)+'</td><td>'+esc(t.object)+'</td><td>'+t.automatic+'　'+esc(show(t.options[t.automatic==="A"?0:1]))+'</td><td>'+letter(t)+'　'+esc(show(selected(t)))+'</td><td>'+(isManual(t)?"开发手选":basis(t))+'</td></tr>').join("")+'</tbody></table>':"";
+}
+$("modes").hidden=locked;$("lock").hidden=!locked;
+$("home").hidden=!payload.linked;
+$("batch").textContent=r.pack_id+"　/　"+r.p01_run;
+$("foot").textContent="规则 "+r.version+"　·　宽度比对误差 ≤ "+r.tolerance_mm+" 毫米　·　图纸证据不足或支持数相同，采用题面先列的选项。";
+$("list").onclick=e=>{const btn=e.target.closest("[data-index]");if(btn){active=Number(btn.dataset.index);draw()}};
+if(!locked){
+ $("dev").onclick=()=>{readonly=false;draw()};$("auto").onclick=()=>{readonly=true;draw()};
+ $("compare").onclick=e=>{
+  const btn=e.target.closest("[data-pick]");if(readonly||!btn)return;
+  const id=all[active].id;
+  overrides[id]={option:btn.dataset.pick,note:overrides[id]?.note||""};draw();remember();
+ };
+ $("note").oninput=()=>{if(!isManual(all[active]))return;overrides[all[active].id].note=$("note").value;remember()};
+ $("reset").onclick=()=>{delete overrides[all[active].id];draw();remember()};
+ $("resetAll").onclick=()=>{overrides={};draw();remember()};
+ $("export").onclick=()=>{
+  if(readonly)return;
+  const url=URL.createObjectURL(new Blob([JSON.stringify({mode:"development",batch:r.batch,overrides},null,2)],{type:"application/json"}));
+  const a=document.createElement("a");a.href=url;a.download="experiment-"+r.pack_id+"-"+r.p01_run+".json";a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+ };
+}
+restore();draw();
+</script></body></html>

@@ -1,0 +1,118 @@
+{
+  "note": "本报告为本地 50 mm 双向表面采样近似诊断，仅用于比较版本与定位误差，不等价于官方最终评分。",
+  "pred_ifc": "showcase/case_001/001.ifc",
+  "ref_ifc": "data/sample/001/reference.ifc",
+  "approx_total_score_100": 72.5,
+  "involved_categories": 8,
+  "categories": {
+    "wall": {
+      "involved": true,
+      "precision": 0.8177,
+      "recall": 0.831,
+      "f1": 0.8243,
+      "pred_pts": 6000,
+      "ref_pts": 6000,
+      "p2r_median_mm": 0.0,
+      "r2p_median_mm": 0.0,
+      "label_cn": "墙 (Wall)",
+      "pred_count": 311,
+      "ref_count": 210
+    },
+    "slab": {
+      "involved": true,
+      "precision": 0.8343,
+      "recall": 0.7957,
+      "f1": 0.8145,
+      "pred_pts": 6000,
+      "ref_pts": 6000,
+      "p2r_median_mm": 0.5,
+      "r2p_median_mm": 20.0,
+      "label_cn": "板/基础/屋面 (Slab)",
+      "pred_count": 13,
+      "ref_count": 63
+    },
+    "column": {
+      "involved": true,
+      "precision": 0.9782,
+      "recall": 0.9707,
+      "f1": 0.9744,
+      "pred_pts": 6000,
+      "ref_pts": 6000,
+      "p2r_median_mm": 0.0,
+      "r2p_median_mm": 0.0,
+      "label_cn": "柱 (Column)",
+      "pred_count": 43,
+      "ref_count": 43
+    },
+    "beam": {
+      "involved": true,
+      "precision": 0.878,
+      "recall": 0.8193,
+      "f1": 0.8477,
+      "pred_pts": 6000,
+      "ref_pts": 6000,
+      "p2r_median_mm": 0.0,
+      "r2p_median_mm": 0.0,
+      "label_cn": "梁 (Beam)",
+      "pred_count": 120,
+      "ref_count": 107
+    },
+    "door": {
+      "involved": true,
+      "precision": 0.5342,
+      "recall": 0.6932,
+      "f1": 0.6034,
+      "pred_pts": 6000,
+      "ref_pts": 6000,
+      "p2r_median_mm": 35.1,
+      "r2p_median_mm": 24.2,
+      "label_cn": "门 (Door)",
+      "pred_count": 32,
+      "ref_count": 33
+    },
+    "window": {
+      "involved": true,
+      "precision": 0.834,
+      "recall": 0.9817,
+      "f1": 0.9018,
+      "pred_pts": 6000,
+      "ref_pts": 6000,
+      "p2r_median_mm": 20.0,
+      "r2p_median_mm": 20.0,
+      "label_cn": "窗/幕墙 (Window)",
+      "pred_count": 20,
+      "ref_count": 19
+    },
+    "stair": {
+      "involved": true,
+      "precision": 0.6345,
+      "recall": 0.5003,
+      "f1": 0.5595,
+      "pred_pts": 6000,
+      "ref_pts": 6000,
+      "p2r_median_mm": 27.4,
+      "r2p_median_mm": 49.9,
+      "label_cn": "楼梯 (Stair)",
+      "pred_count": 34,
+      "ref_count": 7
+    },
+    "railing": {
+      "involved": true,
+      "precision": 0.2948,
+      "recall": 0.2573,
+      "f1": 0.2748,
+      "pred_pts": 6000,
+      "ref_pts": 6000,
+      "p2r_median_mm": 73.7,
+      "r2p_median_mm": 1120.0,
+      "label_cn": "栏杆 (Railing)",
+      "pred_count": 38,
+      "ref_count": 17
+    }
+  },
+  "visuals": [
+    "showcase/case_001/visuals/01_f1_plan_overlay.png",
+    "showcase/case_001/visuals/02_3d_side_by_side.png",
+    "showcase/case_001/visuals/03_wall_diff_topview.png"
+  ]
+}

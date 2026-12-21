@@ -1,0 +1,6 @@
+{
+  "unit":"mm",
+  "basis":"测试层原点 3000 mm，局部柱底 0，绝对柱顶 3000+3900 mm",
+  "elements":[{"element_id":"C-001","ifc_class":"IfcColumn","storey_id":"F2",
+    "min_mm":[0,0,3000],"max_mm":[400,400,6900],"volume_m3":0.624}]
+}

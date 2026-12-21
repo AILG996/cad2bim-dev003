@@ -1,0 +1,31 @@
+# 大体积运行产物与生成目录
+artifacts/
+反重力工作成品区/
+
+# 原始题包与参考模型（不随仓库分发，仅保留目录说明）
+data/*
+!data/README.md
+
+# Python 与测试缓存 / 构建产物
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+build/
+dist/
+.venv/
+venv/
+env/
+
+# 系统与编辑器杂项
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.log
+*.tmp
+*.bak
+.vscode/
+.idea/

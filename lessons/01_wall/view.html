@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第一段墙 · 图纸与三维模型对照</title>
+<style>
+*{box-sizing:border-box}body{--ink:#142e3b;--muted:#506673;--accent:#006b61;--orange:#a94618;--rule:#d6e0e1;margin:0;background:#f4f6f5;font:15px/1.65 "Microsoft YaHei","PingFang SC",Arial,sans-serif;color:var(--ink);font-variant-numeric:tabular-nums}
+main{max-width:1290px;width:94%;margin:auto;padding:22px 0 36px}header,.bar,.options,.facts{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header,.bar{justify-content:space-between}header{border-bottom:1px solid #cad9d8;padding-bottom:13px;font-weight:700;font-size:14px}
+b{color:var(--accent)}header span{color:var(--muted);font-size:13px;font-weight:400}.k{letter-spacing:1.2px;margin-right:12px}
+h1{font-size:clamp(25px,2.45vw,36px);line-height:1.25;margin:20px 0 7px;letter-spacing:-.5px}p{margin:4px 0 12px}h2{margin:0;font-size:18px}h3{font-size:16px;margin:9px 0}
+.lead{font-size:16px;color:#405a66;margin-bottom:18px}
+.grid{display:grid;grid-template-columns:.92fr 1.03fr 1.2fr;gap:14px}
+section,details{background:white;border:1px solid var(--rule);border-radius:12px;padding:17px 19px;min-width:0}
+.index{color:var(--accent);font-weight:700;font-size:13px;margin-right:8px}
+small,.hint{font-size:13px;color:var(--muted)}
+.bar{min-height:32px;gap:5px}
+.diagram{display:block;width:100%;height:clamp(244px,21vw,300px);margin:9px 0;background:#f7faf9;border-radius:7px}
+#model{cursor:grab;touch-action:none;background:radial-gradient(ellipse at 55% 34%,#fbfdfc,#edf5f4)}
+#model:active{cursor:grabbing}svg text{font-family:"Microsoft YaHei",Arial,sans-serif}
+.caption{font-size:14px;font-weight:700;margin:9px 0 0}button,textarea{font:inherit;color:var(--ink);background:white;border:1px solid #b9cdcc;border-radius:7px;padding:6px 14px}button{cursor:pointer}button:hover,button[aria-pressed=true]{color:#006255;background:#e8f5f1;border-color:#269a86}button:focus-visible,summary:focus-visible,svg:focus-visible{outline:3px solid #47a69d}
+.bar button{padding:3px 9px;font-size:12px}.review{margin:14px 0;padding:17px 20px;border-left:4px solid var(--accent)}
+.review p{margin:3px 0 10px}.options{gap:8px}#cue{margin:8px 0 0;color:#065d55}
+details{margin-top:10px;padding:13px 19px}summary{cursor:pointer;font-weight:700}details[open] summary{margin-bottom:12px}
+textarea{margin-top:8px;width:100%;resize:vertical}#save{font-weight:bold;color:white;border-color:var(--accent);background:var(--accent)}
+.facts{gap:4px 30px;border-top:1px solid var(--rule);padding-top:9px;margin:9px 0 -3px;font-weight:bold}
+table{width:100%;border-collapse:collapse;font-size:14px}th,td{text-align:left;padding:8px 10px;border-bottom:1px solid #d5e0e0}th{color:#315566;background:#eff5f4}
+pre{font:14px/1.8 Consolas,"Microsoft YaHei",monospace;background:#102f3b;color:#ecfaf6;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;padding:14px;border-radius:7px}
+footer{padding:12px 2px;color:var(--muted);font-size:12px}.warm{color:var(--orange)}
+@media(max-width:1030px){.grid{grid-template-columns:1fr 1fr}.grid section:last-child{grid-column:1/-1}.diagram{height:274px}}
+@media(max-width:690px){.grid{display:block}.grid section{margin:12px 0}main{width:93%;padding-top:12px}section,details{padding:13px}h2{font-size:17px}.lead{font-size:14px}.review{padding:13px}.options button{padding:5px 10px}th,td{padding:6px 3px;font-size:12px}}
+</style>
+<main>
+<header><div><b class="k">CAD2BIM</b> 开发 003　/　体验 01</div><span>公开样例 001　·　首层　/　单位为毫米　·　待你判断</span></header>
+<h1>一段墙，从两条线到三维模型</h1>
+<p class="lead" id="lead"></p>
+<div class="grid">
+<section>
+<div class="bar"><h2><span class="index">01</span>在图纸上找墙</h2><button id="zoom">放大墙边</button></div>
+<svg id="drawing" class="diagram" viewBox="0 0 300 276" role="img" aria-label="建筑 DXF 首层直线选摘，橙色为选中的平行墙边"></svg>
+<div class="caption" id="handles"></div><small>橙色为两条候选墙边。灰线只显示部分图层，门窗图块还没展开。</small>
+</section>
+<section>
+<div class="bar"><h2><span class="index">02</span>看转换结果</h2><button id="reset">恢复视角</button></div>
+<svg class="diagram" viewBox="0 0 310 276" id="model" tabindex="0" aria-label="从 IFC 回读的三维墙体，用鼠标拖动或左右键旋转"></svg>
+<div class="caption" id="size"></div><small>从导出的 IFC 重新读取。拖动模型或用左右键旋转，观察墙的厚度。</small>
+</section>
+<section>
+<div class="bar"><h2><span class="index">03</span>对照墙底和墙顶</h2><button id="swap">重叠看</button></div>
+<svg class="diagram" viewBox="0 0 376 276" id="compare" role="img" aria-label="在同一标高上比较转换结果与参考墙的上下端"></svg>
+<div class="caption warm" id="gap"></div><small>两图使用同一个零点。虚线 0 是首层完成面，负数表示低于这个面。</small>
+</section>
+</div>
+<section class="review">
+<div class="bar"><h2>这一次，你想先核对哪里？</h2><small>你的判断只作记录，不会改动模型</small></div>
+<p>我们先把两层完成面之间的距离当作墙高。看第 03 幅图，试着指出这个假设漏掉了什么。</p>
+<div class="options" id="choices"></div>
+<div id="cue" aria-live="polite" hidden></div>
+<div id="note" hidden>
+<textarea rows="2" maxlength="1500" id="reason" aria-label="补充你的观察" placeholder="用自己的话写一句，例如我在图上看到……"></textarea>
+<div class="bar"><button id="save">保存我的观察</button><small>保存为本地文本，可发给队友。关闭网页前记得保存。</small></div></div>
+</section>
+<details id="evidence"><summary>查看原始数据和计算过程</summary>
+<p id="source"></p><table><thead><tr><th>对照项</th><th>本次转换</th><th>公开参考</th><th>本次减参考</th></tr></thead><tbody id="numbers"></tbody></table>
+<p id="math"></p><p class="hint" id="info"></p>
+</details>
+<details><summary>只读一个小函数，看看程序怎样量长和厚</summary>
+<p>先记住两个方向。沿墙走的距离是长度，横穿墙的距离是厚度。这里处理的是两条在平面图上竖直、相互平行的线。</p>
+<pre id="code"></pre>
+<p>动手试一试。如果左右两条线都向右移动 100 毫米，墙厚会改变吗？先猜，再点下面的按钮。</p>
+<button id="shift">模拟两条线一起右移 100 毫米</button><p id="experiment" aria-live="polite"></p>
+<small>试验只改变演示数值。实际转换代码见 read_wall.py 中的 measure_pair。</small></details>
+<footer>仅供学习　·　只转换一段直墙，未识别墙与梁、基础、洞口的关系。参考 IFC 在生成完成后由独立程序读取。本页可离线打开。</footer>
+</main>
+<script>
+const D=__DATA__;
+const $=id=>document.getElementById(id), put=(id,s)=>$(id).textContent=s;
+const m=D.mesh, r=D.reference, wall=D.wall, spec=D.spec;
+const number=n=>(Math.round(n)||0).toLocaleString('zh-CN'), unit=n=>number(n)+' 毫米', sign=n=>(Math.round(n)>0?'+':'')+number(n);
+const extent=o=>o.max_mm.map((x,i)=>x-o.min_mm[i]),[thick,len,height]=extent(m),[refT,refL,refH]=extent(r);
+const dz=[m.min_mm[2]-r.min_mm[2],m.max_mm[2]-r.max_mm[2]],teal='#00796b',orange='#b34e20',ink='#284758';
+const line=(x,y,u,v,c,w=1,extra='')=>'<line x1="'+x+'" y1="'+y+'" x2="'+u+'" y2="'+v+'" stroke="'+c+'" stroke-width="'+w+'" '+extra+'/>';
+const label=(x,y,s,c=ink,sz=13,anchor='middle')=>'<text x="'+x+'" y="'+y+'" text-anchor="'+anchor+'" fill="'+c+'" font-size="'+sz+'" font-weight="600">'+s+'</text>';
+put('lead',(r.plan_error_mm<=0.01?'两者的平面范围吻合。':'两者的平面范围不同。')+'按层高估算，这段墙高 '+unit(height)+'。参考墙高 '+unit(refH)+'。');
+put('handles','建筑图　'+wall.edges.map(e=>e.id).join('  /  '));
+put('size','长 '+number(len)+'　厚 '+number(thick)+'　高 '+number(height));
+put('gap','墙底 '+sign(dz[0])+'　·　墙顶 '+sign(dz[1])+' 毫米');
+const [x0,y0,z0]=m.min_mm,[x1,y1,z1]=m.max_mm;
+let zoom=false,overlay=false;
+function drawPlan(){
+ const cx=zoom?(x0+x1)/2:spec.width_mm/2,cy=zoom?(y0+y1)/2:spec.depth_mm/2;
+ const s=zoom?192/len:Math.min(236/spec.width_mm,245/spec.depth_mm);
+ const x=a=>150+(a-cx)*s,y=a=>138-(a-cy)*s;
+ let html=D.plan.map(([a,b,c,d])=>line(x(a),y(b),x(c),y(d),'#78929a',zoom?1.2:.88)).join('');
+ html+='<rect x="'+x(x0)+'" y="'+y(y1)+'" width="'+thick*s+'" height="'+len*s+'" fill="#f8c39d" opacity=".7"/>';
+ for(const a of [x0,x1])html+=line(x(a),y(y0),x(a),y(y1),orange,zoom?2.6:2.1);
+ if(zoom){
+  html+=line(x(x1)+3,y(y1),x(x1)+33,y(y1),orange)+line(x(x1)+3,y(y0),x(x1)+33,y(y0),orange);
+  html+=line(x(x1)+25,y(y0),x(x1)+25,y(y1),orange)+label(x(x1)+32,135,number(len),orange,14,'start');
+  html+=label(150,26,'墙厚 '+number(thick),orange);
+ }else{
+  html+='<circle cx="'+x((x0+x1)/2)+'" cy="'+y((y0+y1)/2)+'" r="29" stroke="'+orange+'" stroke-width="1.4" fill="none"/>';
+  html+=line(x(x0),y(y0)+7,31,y(y0)+35,orange,1.3)+label(30,y(y0)+53,'选段',orange);
+ }
+ $('drawing').innerHTML=html;
+}
+$('zoom').onclick=()=>{zoom=!zoom;put('zoom',zoom?'看整层':'放大墙边');drawPlan()};drawPlan();
+
+let angle=-.67,tilt=.36,drag=null;
+function renderModel(){
+ const c=Math.cos(angle),s=Math.sin(angle),a=Math.cos(tilt),b=Math.sin(tilt);
+ const points=m.vertices_mm.map(([x,y,z])=>{
+  const u=y-(y0+y1)/2,v=x-(x0+x1)/2,w=z-(z0+z1)/2;
+  const depth=(s*u+c*v);
+  return [c*u-s*v,depth*b-w*a,depth*a+w*b];
+ });
+ const max=(i)=>Math.max(...points.map(p=>Math.abs(p[i]))),k=Math.min(120/max(0),110/max(1));
+ // 用投影后的绕向剔除背面，避免旋转时把背面三角形画到前面。
+ const faces=m.faces.filter(ids=>{
+  const [p,q,t]=ids.map(i=>points[i]);
+  return (q[0]-p[0])*(t[1]-p[1])-(q[1]-p[1])*(t[0]-p[0]) < -1e-7;
+ }).map(ids=>{
+  const [p,q,t]=ids.map(i=>m.vertices_mm[i]);
+  const axis=[0,1,2].find(i=>Math.abs(p[i]-q[i])+Math.abs(q[i]-t[i])<.001);
+  return {z:ids.reduce((sum,i)=>sum+points[i][2],0),color:['#39a092','#12645f','#9edacc'][axis]||teal,
+    pts:ids.map(i=>(155+k*points[i][0])+','+(136+k*points[i][1])).join(' ')};
+ }).sort((a,b)=>a.z-b.z);
+ $('model').innerHTML='<ellipse cx="155" cy="242" rx="104" ry="13" fill="#245d51" opacity=".08"/>'+
+ faces.map(f=>'<polygon fill="'+f.color+'" stroke="'+f.color+'" stroke-width=".9" points="'+f.pts+'"/>').join('');
+}
+const model=$('model');
+model.onpointerdown=e=>{model.setPointerCapture(e.pointerId);drag=[e.clientX,e.clientY,angle,tilt]};
+model.onpointermove=e=>{if(!drag)return;angle=drag[2]+(e.clientX-drag[0])*.013;tilt=Math.min(.98,Math.max(-.7,drag[3]+(e.clientY-drag[1])*.009));renderModel()};
+model.onlostpointercapture=model.onpointerup=model.onpointercancel=()=>drag=null;
+model.onkeydown=e=>{if(['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();angle+=e.key==='ArrowRight'?.2:-.2;renderModel()}};
+$('reset').onclick=()=>{angle=-.67;tilt=.36;renderModel()};renderModel();
+function compare(){
+ const low=Math.min(0,z0,r.min_mm[2]),high=Math.max(z1,r.max_mm[2]),scale=183/(high-low),y=z=>40+(high-z)*scale;
+ let drawing='';
+ const rect=(x,w,z,h,c,opacity)=>'<rect x="'+x+'" y="'+y(z)+'" width="'+w+'" height="'+h*scale+'" fill="'+c+'" fill-opacity="'+opacity+'" stroke="'+c+'" stroke-width="1.7"/>';
+ for(const z of [z1,r.max_mm[2],z0,r.min_mm[2]]){
+   drawing+=line(62,y(z),355,y(z),z===0?'#49636a':'#c0cfd0',1,'stroke-dasharray="4 3"')+label(54,y(z)+4,number(z),'#47636d',12,'end');
+ }
+ if(overlay){
+   drawing+=rect(152,116,z1,height,teal,.28)+rect(152,116,r.max_mm[2],refH,orange,.27);
+   drawing+=label(210,(y(z1)+y(r.max_mm[2]))/2+5,'本次多出',teal,12)+label(210,(y(r.max_mm[2])+y(z0))/2+5,'重合范围',ink,13)+label(210,(y(z0)+y(r.min_mm[2]))/2+4,'本次缺少',orange,12);
+   drawing+=label(210,253,'沿同一方向看墙的高度',ink,13);
+ }else{
+   drawing+=rect(89,103,z1,height,teal,.13)+rect(230,103,r.max_mm[2],refH,orange,.13);
+   drawing+=label(140,(y(z1)+y(z0))/2+5,'高 '+number(height),teal,14)+label(282,(y(r.max_mm[2])+y(r.min_mm[2]))/2+5,'高 '+number(refH),orange,14);
+   drawing+=label(140,253,'本次转换',teal,14)+label(282,253,'公开参考',orange,14);
+ }
+ $('compare').innerHTML=drawing;
+}
+$('swap').onclick=()=>{overlay=!overlay;put('swap',overlay?'分开看':'重叠看');compare()};compare();
+const deltas=[['墙长',len,refL],['墙厚',thick,refT],['墙底标高',z0,r.min_mm[2]],['墙顶标高',z1,r.max_mm[2]],['墙体高度',height,refH]];
+$('numbers').innerHTML=deltas.map(([title,a,b])=>'<tr><td>'+title+'</td><td>'+number(a)+'</td><td>'+number(b)+'</td><td>'+sign(a-b)+'</td></tr>').join('');
+put('source','程序按说明里的首层原点平移图纸坐标，从 '+D.count+' 对上下齐平的竖直候选边中选出最长的一对。下表按毫米显示，数值取整。');
+put('math','墙长 = '+number(y1)+' − '+number(y0)+' = '+unit(len)+'。墙厚 = '+number(x1)+' − ('+number(x0)+') = '+unit(thick)+'。重读模型计算体积为 '+m.volume_m3.toFixed(5)+' 立方米。');
+put('info','参照来自 '+r.schema+' 文件中的墙 #'+r.step_id+'。通过三维包围盒重叠范围查找，共 '+r.candidate_count+' 个相交候选，平面边界最大偏差 '+r.plan_error_mm.toFixed(3)+' 毫米。当前只看这一段墙，不能据此推断整层精度。');
+put('code',D.code);
+$('shift').onclick=()=>put('experiment','右移后，两条边的横坐标变成 '+number(x0+100)+' 和 '+number(x1+100)+'。新墙厚为 '+unit((x1+100)-(x0+100))+'。位置变了，两条边的距离保持不变。');
+const suggestions={'先查墙底':'先看虚线 0 以下。参考墙为什么向下延伸？下一步可以查剖面图或基础详图。','先查墙顶':'比较两个墙顶。下一步可以查梁底或板底标高，先不要假定差值全是梁高。','上下都要查':'分别记录墙底和墙顶的原图证据。只改墙高，墙底仍可能放错。','暂时说不准':'点“重叠看”，先看绿色多出的部分，再看橙色缺少的部分。暂时不需要懂建筑术语。'};
+let choice='';
+for(const [name,hint] of Object.entries(suggestions)){
+ let el=document.createElement('button');el.textContent=name;el.setAttribute('aria-pressed','false');
+ el.onclick=()=>{choice=name;for(const b of $('choices').children)b.setAttribute('aria-pressed',b===el?'true':'false');$('cue').hidden=$('note').hidden=false;put('cue',hint)};
+ $('choices').appendChild(el);
+}
+$('save').onclick=()=>{
+ const content=['体验 01  |  公开 001 首层墙段',$('handles').textContent,'我的判断　'+choice,'理由　'+$('reason').value,'对照记录（毫米）',...deltas.map(([key,a,b])=>key+'　本次 '+number(a)+'　参考 '+number(b)),'仅为学习观察，尚未验收。'].join('\r\n');
+ const url=URL.createObjectURL(new Blob(['\ufeff'+content],{type:'text/plain;charset=utf-8'}));
+ const link=document.createElement('a');link.href=url;link.download='体验01_我的观察.txt';link.click();setTimeout(()=>URL.revokeObjectURL(url),1500)
+};
+</script></html>

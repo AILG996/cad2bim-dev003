@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cad2bim"
+version = "0.1.0"
+description = "开发003 CAD2BIM 自动化重建程序（白盒模块化工程）"
+requires-python = ">=3.10"
+dependencies = [
+    "ezdxf",
+    "matplotlib",
+    "numpy",
+    "scipy",
+    "shapely>=2",
+    "jsonschema>=4.18",
+    "pillow",
+    "networkx",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+bim = ["ifcopenshell", "trimesh"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "."]
+
+[tool.setuptools.package-data]
+cad2bim = ["p01.html", "p02.html", "decisions.html", "p03.js", "p04.html", "p05.html", "p06.html", "p07.html", "p08.html", "model.html"]
+

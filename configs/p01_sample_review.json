@@ -1,0 +1,25 @@
+{
+  "002": {
+    "choices": {
+      "北侧一至四层楼梯踏步": {
+        "condition": "栏杆随梯段布置",
+        "options": [{"method": "建筑详图", "width_mm": 280}, {"method": "结构梯板表", "width_mm": 260}]
+      },
+      "五层报告厅的两樘门": {
+        "options": [{"method": "门表", "width_mm": 1400}, {"method": "平面图", "width_mm": 1500}]
+      },
+      "五层卫生间": {
+        "options": [{"method": "建筑图分层建板"}, {"method": "结构图降板", "thickness_mm": 120, "struct_top_z_mm": 16050}]
+      }
+    }
+  },
+  "003": {
+    "exclusions": ["钢筋", "家具", "设备", "图签文字", "装饰线脚", "独立生化池", "工艺详图"],
+    "choices": {
+      "外廊临空处的实体栏板": {
+        "condition": "位置、高度、厚度和防护范围按图",
+        "options": [{"method": "墙"}, {"method": "栏杆"}]
+      }
+    }
+  }
+}

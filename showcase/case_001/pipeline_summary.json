@@ -1,0 +1,133 @@
+{
+  "case_id": "001",
+  "version": "v0.9",
+  "elapsed_seconds": 41.11,
+  "views_detected": [
+    "F1",
+    "F2",
+    "F3",
+    "RF"
+  ],
+  "storeys": [
+    {
+      "storey_id": "F1",
+      "storey_name": "首层",
+      "elevation_mm": 0.0
+    },
+    {
+      "storey_id": "F2",
+      "storey_name": "二层",
+      "elevation_mm": 3900.0
+    },
+    {
+      "storey_id": "F3",
+      "storey_name": "三层",
+      "elevation_mm": 7200.0
+    },
+    {
+      "storey_id": "ATTIC",
+      "storey_name": "闷顶层",
+      "elevation_mm": 10500.0
+    }
+  ],
+  "elevation_source": "instruction_spec",
+  "alignment_summary": {
+    "F1": {
+      "alignment_mode": "spec_direct",
+      "shared_axis_max_err_mm": 0.0,
+      "spacing_max_abs_err_mm": 0.0,
+      "spacing_all_ok_10mm": true
+    },
+    "F2": {
+      "alignment_mode": "spec_direct",
+      "shared_axis_max_err_mm": 0.0,
+      "spacing_max_abs_err_mm": 0.0,
+      "spacing_all_ok_10mm": true
+    },
+    "F3": {
+      "alignment_mode": "spec_direct",
+      "shared_axis_max_err_mm": 0.0,
+      "spacing_max_abs_err_mm": 0.0,
+      "spacing_all_ok_10mm": true
+    },
+    "RF": {
+      "alignment_mode": "spec_direct",
+      "shared_axis_max_err_mm": 0.0,
+      "spacing_max_abs_err_mm": 0.0,
+      "spacing_all_ok_10mm": true
+    }
+  },
+  "category_counts": {
+    "wall": 311,
+    "column": 43,
+    "beam": 120,
+    "slab": 11,
+    "door": 32,
+    "window": 20,
+    "stair": 36,
+    "railing": 38
+  },
+  "f1_origin_dxf_mm": [
+    582440.594,
+    245972.504
+  ],
+  "f1_spacing_checks": [
+    {
+      "pair": "1-2",
+      "expected_mm": 7790.0,
+      "measured_mm": 7790.0,
+      "error_mm": 0.0,
+      "ok_10mm": true
+    },
+    {
+      "pair": "2-3",
+      "expected_mm": 4020.0,
+      "measured_mm": 4020.0,
+      "error_mm": 0.0,
+      "ok_10mm": true
+    },
+    {
+      "pair": "A-F",
+      "expected_mm": 16580.0,
+      "measured_mm": 16580.0,
+      "error_mm": 0.0,
+      "ok_10mm": true
+    }
+  ],
+  "export_summary": {
+    "ifc_path": "showcase/case_001/001.ifc",
+    "schema": "IFC4",
+    "length_unit": "MILLIMETERS",
+    "storey_count": 4,
+    "element_count": 611,
+    "class_counts": {
+      "IfcWall": 311,
+      "IfcColumn": 43,
+      "IfcBeam": 120,
+      "IfcSlab": 7,
+      "IfcRoof": 6,
+      "IfcWindow": 20,
+      "IfcDoor": 32,
+      "IfcStairFlight": 34,
+      "IfcRailing": 38
+    },
+    "file_size_bytes": 822995
+  },
+  "verify_readback": {
+    "valid_element_count": 611,
+    "failed_element_count": 0,
+    "count_matches_expected": true,
+    "total_watertight_volume_m3": 593.4097,
+    "global_bbox_min_mm": [
+      -520.0,
+      -870.0,
+      -1400.0
+    ],
+    "global_bbox_max_mm": [
+      12330.0,
+      18500.0,
+      12055.05
+    ]
+  },
+  "ifc_path": "showcase/case_001/001.ifc"
+}

@@ -1,0 +1,14 @@
+# 核心基础依赖（阶段一及阶段二/三通用）
+ezdxf
+matplotlib
+numpy
+scipy
+shapely>=2
+jsonschema>=4.18
+pillow
+networkx
+pytest
+
+# 后续阶段核心依赖（阶段四 IFC 引擎与阶段八网格评测）
+ifcopenshell
+trimesh

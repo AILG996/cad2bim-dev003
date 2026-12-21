@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>P08 · 构件记录检查器</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f2f5f7;color:#193045;font:15px/1.6 "Microsoft YaHei",sans-serif}
+header{background:#122d41;color:white;padding:24px 5%}header small{color:#78d7c7;letter-spacing:2px}h1{margin:4px 0;font-size:26px}h2{font-size:17px;margin:0 0 14px}main{max-width:1440px;margin:auto;padding:22px 5%}section,details{background:white;border:1px solid #dbe3ea;padding:19px;border-radius:10px;min-width:0}article{display:grid;grid-template-columns:1fr 1.2fr;gap:14px;margin:14px 0}button,select{font:inherit;cursor:pointer;border:1px solid #bfcfd8;border-radius:6px;padding:7px 13px;background:white;color:#16334a;max-width:100%}button.active{background:#133f57;color:white}nav{display:flex;gap:8px;flex-wrap:wrap;align-items:center}pre{font:14px/1.6 Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;max-height:510px;overflow:auto;background:#f6f9fb;padding:14px}svg{width:100%;height:310px;background:#f6f9fb}p{overflow-wrap:anywhere;margin:6px 0}.ok{color:#006954}.bad{color:#b53323}summary{cursor:pointer}td{border-top:1px solid #e2e8ee;padding:7px;overflow-wrap:anywhere}table{table-layout:fixed;width:100%}a{color:#005e82}mark{background:#ffdfcd;color:#852813}footer{margin:16px 0} @media(max-width:740px){article{grid-template-columns:1fr}main{padding:14px}section{padding:12px}td{font-size:12px}}
+</style>
+<header><small>CAD2BIM　/　P08　　建模前检查</small><h1>构件记录检查器</h1><div id="stats"></div></header>
+<main><nav id="tabs"></nav><article>
+<section><h2 id="who"></h2><div id="issues"></div><p id="source"></p><pre id="raw"></pre></section>
+<section><h2>轮廓定位　·　全局 XY / mm</h2><svg viewBox="0 0 400 310" id="plot"></svg><p id="why"></p><p id="metrics"></p></section></article>
+<details><summary>构件字段表与必填项</summary><table id="fields"></table></details>
+<footer><a href="canonical_elements.json">合格记录</a>　<a href="errors.json">退回清单</a>　<a href="input.json">输入快照</a>　<a href="schema.json">字段约定</a></footer></main>
+<script>
+const {report:r,entries,records,schema,unit}=/*DATA*/, $=id=>document.getElementById(id);
+function add(p,t,s,c=''){let a=document.createElement(t);a.textContent=s;a.className=c;p.append(a);return a}
+$('stats').textContent=(r.demo?'模拟柱':'输入批次')+'　共 '+r.total+' 条　通过 '+r.accepted+' 条　退回 '+r.rejected+' 条　·　'+r.run_id;
+for(const [key,v] of Object.entries(schema.properties)){
+ const tr=add($('fields'),'tr','');for(const s of [key,v.title+(schema.required.includes(key)?' · 必填':' · 可选'),v.description])add(tr,'td',s)
+}
+const sel=add($('tabs'),'select','');sel.setAttribute('aria-label','选择构件');
+entries.forEach((e,i)=>add(sel,'option',(i+1)+'　'+(e.element_id||'无编号')+'　'+e.status).value=i);
+sel.onchange=()=>show(+sel.value);
+if(entries.length<=10)entries.forEach((e,i)=>add($('tabs'),'button',e.element_id||'第 '+(i+1)+' 条').onclick=()=>show(i));
+function show(i){
+ sel.value=i;document.querySelectorAll('button').forEach((b,k)=>b.className=i===k?'active':'');
+ const e=entries[i],a=records[i],m=e.metrics,hit=e.issues.find(q=>q.point_mm);
+ $('who').textContent=(e.element_id||'无编号')+'　/　'+(e.storey_id||'未标层')+'　'+e.status;
+ $('issues').replaceChildren();
+ for(const q of e.issues)add($('issues'),'p',q.field+' · '+q.reason,'bad');
+ if(!e.issues.length)add($('issues'),'p','可交 P09 · 底标高 '+a.z_bottom_mm+' mm，顶标高 '+a.z_top_mm+' mm','ok');
+ $('source').textContent=[e.provenance?.file,e.provenance?.handle,e.provenance?.view_id,a?.unit||unit].filter(Boolean).join(' / ');
+ const raw=$('raw');raw.replaceChildren();
+ for(const line of JSON.stringify(a,null,2).split('\n'))add(raw,e.issues.some(q=>line.includes('"'+q.field.split(/[.\[]/).pop()+'":'))?'mark':'span',line+'\n');
+ const svg=$('plot');svg.replaceChildren();
+ $('why').textContent=hit?'红点坐标 ('+hit.point_mm.join(', ')+') mm': '上方为 +Y，右方为 +X。虚线表示内部孔洞。';
+ $('metrics').textContent=[['area_mm2','截面 mm²'],['height_mm','高度 mm'],['volume_m3','体积 m³']].filter(([k])=>k in m).map(([k,s])=>s+'　'+m[k]).join('　');
+ const ring=a?.profile_mm,valid=p=>Array.isArray(p)&&p.length===2&&p.every(Number.isFinite);
+ if(!Array.isArray(ring)||!ring.length||!ring.every(valid)){$('why').textContent='缺少有效二维坐标，无法绘制。';return}
+ const bounds=[0,1].map(j=>ring.reduce(([lo,hi],p)=>[Math.min(lo,p[j]),Math.max(hi,p[j])],[Infinity,-Infinity]));
+ const k=240/Math.max(1,...bounds.map(([x,y])=>y-x)),pt=p=>p.map((v,j)=>(j?155:200)+(v-(bounds[j][0]+bounds[j][1])/2)*k*(j?-1:1));
+ function draw(t,attrs){let n=document.createElementNS(svg.namespaceURI,t);for(let key in attrs)n.setAttribute(key,attrs[key]);svg.append(n);return n}
+ const color=hit?'#bf4232':'#087d79';
+ draw('polygon',{points:ring.map(pt).join(' '),fill:color+'19',stroke:color,'stroke-width':3});
+ if(Array.isArray(a.holes_mm))for(let h of a.holes_mm)if(Array.isArray(h)&&h.every(valid))draw('polygon',{points:h.map(pt).join(' '),stroke:color,fill:'white','stroke-dasharray':'5 4'});
+ ring.forEach((p,j)=>{let [x,y]=pt(p);draw('circle',{cx:x,cy:y,r:4,fill:color});if(j<20&&(j===0||String(p)!==String(ring[0])))draw('text',{x:x+7,y:y-7,fill:'#152f43'}).textContent=j+1});
+ if(hit){let [cx,cy]=pt(hit.point_mm);draw('circle',{cx,cy,r:8,fill:'#e13d24',stroke:'white','stroke-width':2})}
+}
+show(0)
+</script></html>

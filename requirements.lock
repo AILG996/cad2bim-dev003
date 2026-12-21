@@ -1,0 +1,19 @@
+# 开发003 CAD2BIM 核心离线依赖锁定清单（由实际环境核验生成）
+# 生成时间：2026-12-19
+ezdxf==1.4.5
+matplotlib==3.11.2
+shapely==2.2.0
+# P08 构件字段校验，2026-12-21 核验
+jsonschema==4.26.0
+jsonschema-specifications==2025.9.1
+referencing==0.37.0
+rpds-py==2026.9.1
+attrs==26.1.0
+# P05 分框图片，2026-12-20 核验
+pillow==13.0.0
+pytest==9.2.0
+ifcopenshell==0.9.0.post1
+trimesh==5.2.5
+numpy==2.5.5
+scipy==1.18.1
+networkx==3.7

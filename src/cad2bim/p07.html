@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>P07 · 图纸对齐与楼层标高</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font:14px/1.55 "Microsoft YaHei UI","Microsoft YaHei",sans-serif;color:#183147;background:#eef3f6;--accent:#007962;--ink:#112b40;--muted:#60778a;--line:#dbe4e9}
+h1,h2,h3,p{margin:0}h1{font-size:19px;letter-spacing:.5px}h2{font-size:16px}h3{font-size:14px}
+button,select,input{font:inherit;cursor:pointer;color:inherit}button,select,.link{border:1px solid #cbd8de;border-radius:6px;background:white;padding:6px 12px;line-height:1.5}
+button:hover,.link:hover{border-color:#138773;color:var(--accent)}button:disabled{opacity:.45;cursor:default}button.active,.primary{background:var(--accent);border-color:var(--accent);color:white}
+header,nav,.flex,.layers,.metric,.controls,footer{display:flex;align-items:center;gap:10px;flex-wrap:wrap}header{background:var(--ink);color:white;padding:13px 22px;gap:14px}
+.logo{border:1px solid #54d9bc;color:#86f2d8;padding:2px 9px;border-radius:5px;font-weight:700;letter-spacing:1px}
+.grow{flex:1}.sub,small{color:var(--muted);font-size:12px}.light{color:#b6cad6;font-size:12px}
+header select,header button{background:#1c4057;border-color:#446076;color:white}header button:hover{color:#80ecd1}
+nav{background:white;padding:12px 22px;border-bottom:1px solid var(--line);gap:8px}#floors{display:flex;gap:5px;flex-wrap:wrap}
+#floors button{padding:5px 10px}#floors button.warn:not(.active){color:#ad5014;background:#fff5e7;border-color:#efccaa}
+#pair{max-width:min(430px,90vw);text-overflow:ellipsis}#message{color:#a63718;background:#fff3e6;padding:10px 20px}
+main{display:grid;grid-template-columns:minmax(0,1fr) 366px;gap:14px;margin:14px 18px 8px}
+.card{background:white;border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.left{display:flex;flex-direction:column}.layers{padding:12px 14px;gap:14px;font-size:13px}
+label{display:inline-flex;align-items:center;gap:4px;cursor:pointer}input{margin:0;accent-color:var(--accent)}i{width:11px;height:3px;display:inline-block}
+#plot{position:relative;background:#0b2133;flex:1;min-height:420px;overflow:hidden}canvas{width:100%;height:100%;position:absolute;touch-action:none;cursor:crosshair}
+.controls{position:absolute;top:12px;left:12px;gap:5px}.controls button{background:#13354bea;border-color:#426174;color:#dbedf7;font-size:12px;padding:5px 10px}
+.controls button:hover{background:#23536a}.caption,#empty{pointer-events:none;position:absolute;color:#d6ecf8}
+.caption{bottom:10px;left:12px;background:#0b2133ed;border-radius:5px;padding:5px 10px;font-size:12px}
+#empty{top:49%;left:10%;width:80%;text-align:center;color:#ffc07d}
+.testline{padding:12px 14px}.testline button{color:#974313;border-color:#f0bd92;background:#fff6ed;font-weight:600}
+.testline .active{color:white;background:#b74420;border-color:#b74420}.notice{padding:9px 14px;background:#ecf9f5;color:#08745e;border-top:1px solid #d2e8e4}
+.notice.bad{background:#fff0e5;color:#a93a1b;border-color:#f9d5b4}
+.side{display:flex;flex-direction:column;height:clamp(620px,calc(100dvh - 192px),1120px)}
+.pad{padding:14px 16px;border-bottom:1px solid var(--line)}.pill{font-size:12px;color:var(--accent);background:#def6eb;padding:3px 8px;border-radius:5px}
+.bad{color:#b63917;background:#ffefe3}.metric{align-items:stretch;gap:0;margin:9px 0}
+.metric div{flex:1;border-left:1px solid var(--line);padding-left:12px}.metric div:first-child{border:0;padding-left:0}
+.metric b,.big{display:block;font:600 19px/1.35 Consolas,monospace;font-variant-numeric:tabular-nums}
+.metric small{display:block}#details{font-size:12px;line-height:1.8;color:#415b70;overflow-wrap:anywhere}#details b{color:var(--ink)}
+#detailTitle{margin-bottom:5px}.tiny{font-size:12px;padding:4px 9px}.tab{font-size:13px;border:0;background:none;padding:4px 8px}
+.tableWrap{overflow:auto;flex:1;min-height:95px}table{border-collapse:collapse;width:100%;text-align:left;font-variant-numeric:tabular-nums}
+th,td{padding:8px 14px;border-bottom:1px solid #e5ecf0}th{background:#f2f6f8;font-size:12px;color:#51697d;position:sticky;top:0;z-index:1;font-weight:500}
+#points{font-size:13px}#points td{padding:6px 14px}tr[data-i],tr[data-z]{cursor:pointer}tr[data-i]:hover,tr[data-z]:hover{background:#eef9f5}
+tr.chosen{background:#def5ef;color:#05614f}tr.chosen td:first-child{box-shadow:inset 3px 0 #009878}
+#points td:last-child,#points th:last-child{text-align:right}#points td:last-child{font-family:Consolas,monospace}
+a{color:#0c776a;text-underline-offset:3px}footer{font-size:12px;color:var(--muted);padding:4px 20px 12px}
+dialog{width:min(1180px,96vw);max-height:92dvh;border:0;border-radius:12px;color:inherit;padding:0;box-shadow:0 20px 60px #00142640}
+dialog::backdrop{background:#00142680}dialog header{position:sticky;top:0;z-index:3}#levelBody{display:grid;grid-template-columns:1fr 1fr;gap:20px;padding:18px}
+#levelBody article{min-width:0}#levelBody th,#levelBody td{padding:10px 8px}#levelBody h3{margin:12px 0 7px}
+.proof{padding:9px 12px;border-left:3px solid #459b91;background:#f0f7f7;margin:6px 0;font-size:13px;overflow-wrap:anywhere}.proof.orange{border-color:#e3984a;background:#fff6eb}
+summary{cursor:pointer;color:#136c66;margin:8px 0}#demoNav{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+[hidden]{display:none!important}
+@media(max-width:1080px){main{grid-template-columns:minmax(0,1fr) 320px;margin:10px;gap:10px}.layers{gap:9px}#batch{display:none}}
+@media(max-width:850px){main,#levelBody{grid-template-columns:1fr}header,nav{padding:10px}h1{font-size:16px}#plot{min-height:54vh}#pair{width:100%}.caption{right:10px}.side{height:680px}#batch{display:none}}
+</style></head>
+<body>
+<header><span class="logo">P07</span><h1>图纸对齐与楼层标高</h1><span id="batch" class="light"></span><span class="grow"></span>
+<label>题号 <select id="case" aria-label="题号"></select></label><button id="demo">手算自测</button><button id="levelsBtn" class="primary">楼层标高与原文 ↗</button></header>
+<div id="message" hidden></div>
+<nav id="realNav"><b>楼层</b><div id="floors"></div><span class="grow"></span><label>图纸组合 <select id="pair"></select></label></nav>
+<nav id="demoNav" hidden><b>手算样本</b><span id="samples"></span><span class="grow"></span><small>逆时针转 90°，再平移 (4000, 500) mm</small><button id="exit">返回图纸</button></nav>
+<main hidden>
+<section class="card left">
+<div class="layers">
+<label><input type="checkbox" id="arch" checked><i style="background:#31b7fa"></i>建筑原图</label>
+<label><input type="checkbox" id="raw"><i style="background:#c998ff"></i>结构原图</label>
+<label><input type="checkbox" id="aligned" checked><i style="background:#f89942"></i>对齐后结构</label>
+<label><input type="checkbox" id="fit" checked>◆ 拟合点</label>
+<label><input type="checkbox" id="test" checked>○ 留出点</label>
+<label><input type="checkbox" id="arrow" checked>偏差箭头</label>
+</div>
+<div id="plot"><canvas id="canvas" aria-label="同层双图与轴网偏差"></canvas>
+<div class="controls"><button id="home">看交点</button><button id="both">看两张原图</button><button id="plus">＋</button><button id="minus">－</button><button id="focus">放大选点</button></div>
+<div id="empty"></div><div class="caption" id="caption"></div></div>
+<div class="flex testline"><button id="inject">向右错开 20 mm</button><button id="restore" disabled>恢复</button><small id="testHint">只移动结构留出点，固定对齐结果</small><span class="grow"></span><small>滚轮缩放 · 拖动平移</small></div>
+<div class="notice" id="notice"></div>
+</section>
+<aside class="card side">
+<div class="pad"><div class="flex"><h2 id="pairName">平面复核</h2><span class="grow"></span><span class="pill" id="status"></span></div>
+<div class="metric"><div><small>拟合点</small><b id="fc"></b></div><div><small>独立留出</small><b id="hc"></b></div><div><small>留出最大 mm</small><b id="max"></b></div></div>
+<div class="flex"><button class="tiny" id="worst">选最差点</button><small id="residual"></small></div></div>
+<div class="pad"><div class="flex"><h3 id="ztitle">楼层标高 · mm</h3><span class="grow"></span><button id="source" class="tiny">查原文</button></div>
+<div class="metric" style="margin-bottom:2px"><div><small>建筑完成面</small><b id="az"></b></div><div><small>结构板顶</small><b id="sz"></b></div></div><small id="issues"></small></div>
+<div class="pad"><div class="flex" id="detailTitle"><h3 id="selected"></h3><span class="grow"></span><button id="basis" class="tiny">对齐依据</button></div><div id="details"></div></div>
+<div class="flex" style="padding:8px 10px"><button class="tab active" id="checkTab">留出</button><button class="tab" id="fitTab">拟合</button><button class="tab" id="backTab">反向还原</button><span class="grow"></span><small>单位 mm</small></div>
+<div class="tableWrap"><table id="points"><thead></thead><tbody></tbody></table></div>
+</aside>
+</main>
+<footer><b id="summary"></b><span class="grow"></span><span id="downloads"></span><a href="report.json">批次报告</a></footer>
+<dialog id="levels"><header><h2 id="modalTitle"></h2><span class="grow"></span><button id="close">关闭 ×</button></header><div id="levelBody"></div></dialog>
+<script>
+"use strict";
+const report=/*REPORT*/, demoData=/*DEMO*/;
+const $=id=>document.getElementById(id), ctx=$("canvas").getContext("2d"), main=document.querySelector("main");
+const esc=v=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const fmt=(n,d=3)=>n==null?"—":Math.abs(n)<.5*10**(-d)?(0).toFixed(d):n.toFixed(d);
+const point=p=>p?p.map(v=>fmt(v)).join(", "):"—", exp=n=>n==null?"—":n.toExponential(2);
+const title=r=>r.labels.join(" × "), same=(r,w)=>w&&title(r)===title(w);
+const val=n=>n??"待查", floorName=s=>({ATTIC:"闷顶",RF:"屋面",M1:"M1",B1:"地下一层"}[s]||s.replace(/^F(\d+)$/,"$1 层"));
+const AZ="arch_finish_z_mm",SZ="struct_top_z_mm";
+let data,frame,q,level,sid,isDemo=false,mode,offset=0,selected,tab="留出",cam={x:0,y:0,k:1},w=1,h=1,paths={},drag=null,raf=0;
+function message(s){$("message").textContent=s;$("message").hidden=!s}
+function loadCase(){
+ if(location.hash==="#demo")history.replaceState(null,"",location.pathname);
+ isDemo=false;main.hidden=true;$("realNav").hidden=true;$("demoNav").hidden=true;data=null;
+ $("levelsBtn").disabled=true;message("正在载入图纸…");
+ const script=document.createElement("script");script.src=encodeURIComponent($("case").value)+"/drawing.js";
+ script.onerror=()=>message("图纸加载失败，请保留结果目录中的全部文件。");script.onload=()=>script.remove();document.head.appendChild(script);
+}
+function receive(d){
+ if(d.cid!==$("case").value)return;
+ data=d;$("levelsBtn").disabled=false;if(isDemo)return;
+ const row=report.cases.find(v=>v.case_id===d.cid);
+ message(report.errors.map(e=>e.case_key+" "+e.error).join(" / "));
+ $("realNav").hidden=false;$("demoNav").hidden=true;$("demo").textContent="手算自测";
+ $("summary").textContent=row.floors+" 个楼层 · "+row.aligned+" 层可定位 · "+row.levels+" 层双标高齐全 · "+row.ready+" 层两项均齐";
+ $("downloads").innerHTML=["frames","align_qc","elevations"].map((v,i)=>'<a href="'+encodeURIComponent(d.cid)+'/'+v+'.json">'+["变换矩阵","偏差明细","标高数据"][i]+'</a>').join("　");
+ selectFloor(d.frames.floors.find(f=>f.ready_3d)?.storey_id||d.frames.floors[0].storey_id);
+}
+function selectFloor(s){
+ sid=s;const f=data.frames.floors.find(v=>v.storey_id===sid);level=data.levels.floors.find(v=>v.storey_id===s);
+ $("floors").replaceChildren(...data.frames.floors.map(v=>{
+ const b=document.createElement("button");b.textContent=floorName(v.storey_id)+(v.ready_3d?"":" ·");
+ b.title=(v.selected?"平面可用":"平面暂缓")+(v.ready_3d?"":"，请查依据或标高");b.className=v.storey_id===sid?"active":v.ready_3d?"":"warn";b.onclick=()=>selectFloor(v.storey_id);return b}));
+ const pairs=data.frames.pairs.filter(p=>p.storey_id===sid),views=data.frames.views;
+ $("pair").replaceChildren(...pairs.map(p=>new Option((f.selected===p.pair_id?"推荐 · ":p.xy_status+" · ")+views[p.architecture].sheet_number+" ↔ "+views[p.structure].sheet_number+" "+views[p.structure].title,p.pair_id)));
+ if(!pairs.length)$("pair").add(new Option(f.reason,""));
+ $("pair").disabled=!pairs.length;if(f.selected)$("pair").value=f.selected;selectPair();
+}
+function selectPair(){
+ frame=data.frames.pairs.find(p=>p.pair_id===$("pair").value);q=data.qc.pairs.find(p=>p.pair_id===frame?.pair_id);
+ paths={};
+ if(frame)for(const key of ["architecture","structure"]){
+ const v=data.frames.views[frame[key]], [l,b,r,t]=v.bbox_mm, path=new Path2D();
+ for(const p of data.paths[key]){
+ let inside=false;for(let i=0;i<p.length;i+=2)if(p[i]>=l&&p[i]<=r&&p[i+1]>=b&&p[i+1]<=t){inside=true;break}
+ if(inside){path.moveTo(p[0],p[1]);for(let i=2;i<p.length;i+=2)path.lineTo(p[i],p[i+1])}
+ }
+ paths[key]={path,bounds:[l,b,r,t]};
+ }
+ reset();
+}
+function sample(m){
+ isDemo=true;mode=m;message("");$("demo").textContent="返回图纸";$("realNav").hidden=true;$("demoNav").hidden=false;
+ $("samples").replaceChildren(...Object.keys(demoData.align).map(v=>{const b=document.createElement("button");b.textContent=v;b.className=v===m?"active":"";b.onclick=()=>sample(v);return b}));
+ $("summary").textContent="手算副本 · 与真实题目分开";$("downloads").innerHTML='<a href="demo.json">查看手算数据</a>';
+ paths={};frame=null;q=demoData.align[m];level=demoData.levels["原始双值"];sid="F2";reset();
+}
+function reset(){
+ main.hidden=false;offset=0;$("raw").checked=false;$("aligned").checked=!!q?.matrix;$("aligned").disabled=!q?.matrix;
+ for(const k of ["arch","fit","test","arrow"])$(k).checked=true;
+ $("both").disabled=!q?.rows.length&&!frame;
+ selected=q?.rows.find(r=>same(r,q.worst))||q?.rows[0];tab="留出";
+ refresh();resize();home();
+}
+function check(){return offset?q.injected:q}
+function delta(r){return r.delta_mm?[r.delta_mm[0]+(r.role==="留出"?offset:0),r.delta_mm[1]]:null}
+function error(r){return delta(r)?Math.hypot(...delta(r)):null}
+function refresh(){
+ const state=check(),worst=state?.worst,ok=(isDemo?q.status:frame?.xy_status)==="通过"&&!state?.alarm;
+ $("pairName").textContent=isDemo?mode:frame?data.frames.views[frame.architecture].sheet_number+" ↔ "+data.frames.views[frame.structure].sheet_number:"缺同层双图";
+ $("status").textContent=ok?"平面通过":state?.alarm?"偏差超限":"平面暂缓";$("status").className="pill"+(ok?"":" bad");
+ $("fc").textContent=q?.fit_count??0;$("hc").textContent=q?.holdout_count??0;$("max").textContent=fmt(worst?.error_mm);
+ $("worst").disabled=!worst;$("residual").textContent=worst?title(worst)+" · 上限 10 mm":"独立检查不可用";
+ $("az").textContent=val(level[AZ]);$("sz").textContent=val(level[SZ]);$("ztitle").textContent=(isDemo?"自测":floorName(sid))+"标高 · mm";
+ $("issues").textContent=level.issues.join(" · ")||((!isDemo&&data.levels.local_options.length)?"另有局部做法，点查原文":"");
+ $("source").textContent=isDemo?"删值自测":"查原文";
+ $("inject").className=offset?"active":"";$("inject").disabled=!worst||!!offset;$("restore").disabled=!offset;
+ $("testHint").textContent=offset?"结构留出点 ΔX +20 mm · 未重新拟合":"只移动结构留出点，固定对齐结果";
+ let notes=isDemo?q.reasons:frame?.reasons||["P05 缺同层配对，仍可查看标高与来源"];
+ $("notice").textContent=(offset?"已注入 +20 mm · ":"")+(state?.alarm?"留出点超限 · "+title(worst)+" · ΔX "+fmt(worst.delta_mm[0])+"，ΔY "+fmt(worst.delta_mm[1])+" mm":notes.join(" · ")||"留出点最大偏差 "+fmt(worst?.error_mm)+" mm，未超过 10 mm。正逆还原最大误差 "+exp(q?.roundtrip_mm)+" mm。");
+ $("notice").className="notice"+(ok?"":" bad");
+ $("empty").textContent=(!q?.rows.length?notes.join(" · "):"");table();draw();
+}
+function select(r){selected=r;tab=r.role;table();draw()}
+function table(){
+ $("focus").disabled=!selected;
+ $("selected").textContent=selected?title(selected)+" · "+selected.role:"无可核对交点";
+ const r=selected;
+ $("details").innerHTML=r?"建筑目标　"+point(r.target_mm)+"<br>结构原坐标　"+point(r.source_mm)+"<br>对齐结构　"+point(r.transformed_mm?.map((v,i)=>v+(i===0&&r.role==="留出"?offset:0)))+"<br>"+(tab==="还原"?"还原坐标　"+point(r.restored_mm):"<b>ΔX / ΔY　"+point(delta(r))+"</b>"):"查看上游暂缓原因或切换图纸组合";
+ $("points").querySelector("thead").innerHTML="<tr>"+(tab==="还原"?["轴号","用途","往返误差"]:["轴号","ΔX","ΔY","偏差"]).map(t=>"<th>"+t+"</th>").join("")+"</tr>";
+ for(const [key,t] of [["checkTab","留出"],["fitTab","拟合"],["backTab","还原"]])$(key).classList.toggle("active",tab===t);
+ const body=$("points").querySelector("tbody");body.innerHTML=(q?.rows||[]).map((v,i)=>{
+ if(tab!=="还原"&&v.role!==tab)return "";
+ const d=delta(v);return '<tr data-i="'+i+'" class="'+(r===v?"chosen":error(v)>10?"bad":"")+'"><td>'+esc(title(v))+'</td>'+(tab==="还原"?"<td>"+v.role+"</td><td>"+exp(v.roundtrip_mm):"<td>"+fmt(d?.[0],2)+"</td><td>"+fmt(d?.[1],2)+"</td><td>"+fmt(error(v)))+"</td></tr>"}).join("");
+ if(!body.children.length)body.innerHTML='<tr><td colspan="4">没有可用检查点</td></tr>';
+ for(const tr of body.querySelectorAll("tr[data-i]"))tr.onclick=()=>{selected=q.rows[+tr.dataset.i];table();draw()};
+ const hit=body.querySelector(".chosen");if(hit)hit.parentElement.closest(".tableWrap").scrollTop=Math.max(0,hit.offsetTop-80);
+}
+
+function resize(){
+ const box=$("plot").getBoundingClientRect();w=box.width;h=box.height;
+ if(!w||!h)return;const d=devicePixelRatio;$("canvas").width=w*d;$("canvas").height=h*d;draw();
+}
+function fitScreen(pts){
+ const x=pts.map(p=>p[0]),y=pts.map(p=>p[1]),l=Math.min(...x),r=Math.max(...x),b=Math.min(...y),t=Math.max(...y);
+ cam={x:(l+r)/2,y:(b+t)/2,k:Math.max(.000001,Math.min(w/Math.max(r-l,1),h/Math.max(t-b,1))*.7)};draw();
+}
+function home(){
+ const pts=q?.rows.map(r=>r.target_mm)||[];
+ if(!pts.length&&paths.architecture){const b=paths.architecture.bounds;pts.push(b.slice(0,2),b.slice(2))}
+ fitScreen(pts.length?pts:[[-100,-100],[100,100]]);
+}
+const screen=p=>[w/2+(p[0]-cam.x)*cam.k,h/2-(p[1]-cam.y)*cam.k];
+function zoom(f,x=w/2,y=h/2){
+ const k=Math.max(.00001,Math.min(200,cam.k*f));cam.x+=(x-w/2)*(1/cam.k-1/k);cam.y-=(y-h/2)*(1/cam.k-1/k);cam.k=k;draw();
+}
+function stroke(key,color,M){
+ const item=paths[key];if(!item)return;
+ const [l,b,r,t]=item.bounds;ctx.save();ctx.translate(w/2,h/2);ctx.scale(cam.k,-cam.k);ctx.translate(-cam.x,-cam.y);
+ if(M)ctx.transform(M[0][0],M[1][0],M[0][1],M[1][1],M[0][2],M[1][2]);
+ ctx.beginPath();ctx.rect(l,b,r-l,t-b);ctx.clip();ctx.lineWidth=.85/cam.k;ctx.strokeStyle=color;ctx.stroke(item.path);ctx.restore();
+}
+function dot(p,color,kind,size){
+ const [x,y]=screen(p);ctx.beginPath();ctx.lineWidth=1.7;ctx.strokeStyle=color;ctx.fillStyle="#0b2133";
+ if(kind==="拟合"){ctx.moveTo(x-size,y);ctx.lineTo(x,y+size);ctx.lineTo(x+size,y);ctx.lineTo(x,y-size);ctx.closePath()}
+ else ctx.arc(x,y,size,0,Math.PI*2);if(size<9)ctx.fill();ctx.stroke();
+}
+function vector(p,d,color){
+ if(!d||Math.hypot(...d)<1e-6)return;
+ const [x,y]=screen(p),n=Math.hypot(...d);ctx.save();ctx.translate(x,y);ctx.rotate(Math.atan2(-d[1],d[0]));
+ const len=Math.max(36,n*cam.k);ctx.strokeStyle=color;ctx.fillStyle=color;ctx.lineWidth=2.3;ctx.beginPath();ctx.moveTo(0,0);ctx.lineTo(len,0);ctx.stroke();
+ ctx.beginPath();ctx.moveTo(len+2,0);ctx.lineTo(len-8,-5);ctx.lineTo(len-8,5);ctx.fill();ctx.restore();
+}
+function badge(p,s,color){
+ let [x,y]=screen(p);ctx.font="bold 12px Microsoft YaHei";const width=ctx.measureText(s).width+16;
+ x=Math.min(w-width-3,Math.max(3,x+11));y=Math.max(28,Math.min(h-5,y-10));ctx.fillStyle="#0b2133f5";ctx.fillRect(x,y-22,width,24);
+ ctx.strokeStyle=color;ctx.lineWidth=1;ctx.strokeRect(x,y-22,width,24);ctx.fillStyle=color;ctx.fillText(s,x+8,y-6);
+}
+function badgeError(r){
+ const [x,y]=screen(r.transformed_mm);ctx.font="11px Consolas";ctx.fillStyle="#fff0ad";
+ ctx.fillText(exp(r.roundtrip_mm),x+7,y-6);
+}
+function draw(){
+ if(!raf)raf=requestAnimationFrame(()=>{
+ raf=0;const d=devicePixelRatio;ctx.setTransform(d,0,0,d,0,0);ctx.clearRect(0,0,w,h);
+ const raw=$("raw").checked,aligned=$("aligned").checked,arch=$("arch").checked;
+ if(arch)stroke("architecture","#57c5ff9c");if(raw)stroke("structure","#d0a5ffd9");if(aligned&&q?.matrix)stroke("structure","#ffab5ebd",q.matrix);
+ const list=q?.rows||[],back=tab==="还原",labels=new Set(),worst=check()?.worst;
+ for(const r of list){
+ if(!$(r.role==="拟合"?"fit":"test").checked)continue;
+ const color=r.role==="拟合"?"#ffe17e":"#69f5d4";
+ if(raw)dot(r.source_mm,"#d8b5ff",r.role,5);
+ if(arch)dot(r.target_mm,color,r.role,5);
+ if(aligned&&r.transformed_mm){
+ const dd=delta(r);
+ const mapped=back?q.matrix.slice(0,2).map(([a,b,c])=>a*r.restored_mm[0]+b*r.restored_mm[1]+c):r.target_mm.map((v,i)=>v+dd[i]);
+ dot(mapped,"#ffb773",r.role,2);
+ if(back&&r.roundtrip_mm>0)badgeError(r);
+ if($("arrow").checked&&!back)vector(r.target_mm,dd,"#ff705e");
+ }
+ if(!back&&aligned&&same(r,worst)&&worst.error_mm>10)labels.add(r);
+ if(r===selected)labels.add(r);
+ }
+ for(const r of labels){
+ const s=title(r)+(back?" · 往返 "+exp(r.roundtrip_mm):" · "+fmt(error(r)))+" mm";
+ if(arch||aligned){dot(r.target_mm,"#fff",r.role,9);badge(r.target_mm,s,!back&&error(r)>10?"#ff9982":"#fff")}
+ if(raw)badge(r.source_mm,"原图 "+title(r),"#dcbaff");
+ }
+ if(list.length&&arch&&cam.k>0){
+ ctx.font="12px Microsoft YaHei";ctx.fillStyle="#a2e5ff";
+ for(let j=0;j<2;j++){
+ const ticks=new Map();for(const r of list)ticks.set(r.labels[j],screen(r.target_mm)[j]);
+ const groups=[];for(const [key,pos] of [...ticks].sort((a,b)=>a[1]-b[1])){
+ const prior=groups.at(-1);if(prior&&pos-prior.pos<(j===0?26:17))prior.labels.push(key);
+ else groups.push({pos,labels:[key]});
+ }
+ for(const g of groups){
+ const pos=g.pos,label=g.labels.length>2?g.labels[0]+"…"+g.labels.at(-1):g.labels.join("/");
+ if(j===0&&pos>10&&pos<w-10)ctx.fillText(label,pos-ctx.measureText(label).width/2,h-51);
+ if(j===1&&pos>48&&pos<h-45)ctx.fillText(label,14,pos+4);
+ }
+ }
+ }
+ const unit=10**Math.floor(Math.log10(125/cam.k));ctx.fillStyle="#d5edfc";ctx.fillRect(w-unit*cam.k-17,28,unit*cam.k,2);
+ ctx.textAlign="right";ctx.fillText(Number(unit.toPrecision(5))+" mm",w-17,22);ctx.textAlign="left";
+ $("caption").textContent=back?"还原偏差图 · 黄色读数为往返误差 mm · 不含注入偏移":raw?"紫色为原始位置，超出画面可点「看两张原图」":"◆ 拟合　○ 留出　箭头由建筑指向结构，短箭头放大示向";
+ });
+}
+$("canvas").onwheel=e=>{e.preventDefault();zoom(e.deltaY<0?1.22:1/1.22,e.offsetX,e.offsetY)};
+$("canvas").onpointerdown=e=>{drag={x:e.offsetX,y:e.offsetY,cam:{...cam}};$("canvas").setPointerCapture(e.pointerId)};
+$("canvas").onpointermove=e=>{if(drag){cam.x=drag.cam.x-(e.offsetX-drag.x)/cam.k;cam.y=drag.cam.y+(e.offsetY-drag.y)/cam.k;draw()}};
+$("canvas").onpointerup=e=>{
+ if(drag&&Math.hypot(e.offsetX-drag.x,e.offsetY-drag.y)<5){
+ let nearest=null,min=16;
+ for(const r of q?.rows||[]){
+ for(const p of [$("arch").checked||$("aligned").checked?r.target_mm:null,$("raw").checked?r.source_mm:null]){
+ if(!p)continue;const [x,y]=screen(p);const n=Math.hypot(x-e.offsetX,y-e.offsetY);if(n<min){nearest=r;min=n}}}
+ if(nearest)select(nearest)}
+ drag=null;
+};
+$("canvas").onpointercancel=()=>drag=null;
+$("both").onclick=()=>{
+ $("raw").checked=true;$("arch").checked=true;
+ const pts=q?.rows.flatMap(r=>[r.source_mm,r.target_mm])||[];
+ for(const v of Object.values(paths))pts.push(v.bounds.slice(0,2),v.bounds.slice(2));
+ if(pts.length)fitScreen(pts);
+};
+$("focus").onclick=()=>{cam.x=selected.target_mm[0];cam.y=selected.target_mm[1];cam.k=Math.max(cam.k,Math.min(w,h)/600);draw()};
+$("home").onclick=home;$("plus").onclick=()=>zoom(1.4);$("minus").onclick=()=>zoom(1/1.4);
+for(const el of document.querySelectorAll(".layers input"))el.onchange=draw;
+for(const [key,t] of [["checkTab","留出"],["fitTab","拟合"],["backTab","还原"]])$(key).onclick=()=>{
+ tab=t;if(t!=="还原"&&selected?.role!==t)selected=q?.rows.find(r=>r.role===t);
+ table();draw();
+};
+function simulate(n){offset=n;tab="留出";selected=q.rows.find(r=>same(r,check().worst));$("test").checked=$("arrow").checked=$("aligned").checked=true;refresh()}
+$("inject").onclick=()=>simulate(20);$("restore").onclick=()=>simulate(0);
+$("worst").onclick=()=>select(q.rows.find(r=>same(r,check().worst)));
+function modal(name,html){
+ $("modalTitle").textContent=name;$("levelBody").innerHTML=html;
+ if(!$("levels").open)$("levels").showModal();$("levels").scrollTop=0;
+}
+function sourceText(src){
+ return esc(src.source_line?"题面第 "+src.source_line+" 行":(src.sheet_number+" 图 · "+src.kind+" · "+src.id))+
+ (src.title?"　"+esc(src.title):"")+"<br>"+esc(src.text)+(src.corroboration?"<br>同高梁图　"+esc(src.corroboration.sheet_number+" · "+src.corroboration.title):"");
+}
+function proof(e,cls=""){
+ return '<div class="proof '+cls+'"><b>'+esc(e.mm)+' mm</b>　'+sourceText(e.source)+'</div>';
+}
+function showLevels(s=sid){
+ if(isDemo){
+ const z=demoData.levels;modal("手算副本 · 缺值和冲突",'<article><h2>保留完成面 3900 mm</h2><p>原结构板顶为 3800 mm。在副本中分别删除结构值、增加另一个 3850 mm 的结构值。</p></article><article>'+
+ Object.entries(z).map(([name,v])=>'<div class="proof '+(v.issues.length?"orange":"")+'"><b>'+name+'</b><br>建筑 '+v[AZ]+' mm　结构 '+val(v[SZ])+'<br>'+v.issues.join(" · ")+'</div>').join("")+"</article>");return}
+ const rows=data.levels.floors,f=rows.find(v=>v.storey_id===s);
+ const options=data.levels.local_options.map(o=>'<div class="proof orange"><b>'+esc(o.scope+" · "+o.method+" · 板顶 "+o[SZ]+" mm")+'</b><br>仅该局部方案，未启用，不能覆盖整层。<br>'+sourceText(o.source)+'</div>').join("");
+ const notes=data.levels.notes,unique=Array.from(new Map(notes.map(e=>[e.reason+e.mm,e])).values());
+ const left='<article><table id="heightTable"><thead><tr><th>楼层</th><th>建筑完成面</th><th>结构板顶</th><th>状态</th></tr></thead><tbody>'+
+ rows.map((v,i)=>'<tr data-z="'+i+'" class="'+(f===v?"chosen":"")+'"><td>'+esc(floorName(v.storey_id))+'</td><td>'+val(v[AZ])+'</td><td>'+val(v[SZ])+'</td><td>'+esc(v.issues.join(" · ")||"双值齐全")+'</td></tr>').join("")+
+ '</tbody></table><p class="sub">点击楼层查看取值依据。首层完成面为零，负值在基准以下。</p>'+
+ (options?"<h3>局部做法</h3>"+options:"")+(notes.length?"<h3>其他标高与疑点</h3>"+unique.map(e=>'<div class="proof orange">'+esc(e.reason)+'<br>'+esc(e.mm)+' mm · '+sourceText(e.source)+'</div>').join(""):"")+"</article>";
+ const right="<article><h2>"+esc(floorName(s))+" · 取值依据</h2>"+[AZ,SZ].map(k=>{
+ const hits=f.sources[k],list=Array.from(new Map(hits.map(e=>[(e.source.source_line||e.source.sheet_number)+"-"+e.mm,e])).values());
+ return "<h3>"+(k===AZ?"建筑完成面":"结构板顶")+"　"+val(f[k])+"　·　"+hits.length+" 条记录</h3>"+(hits.length?list.slice(0,2).map(e=>proof(e)).join("")+(list.length>2?'<details><summary>更多图号与原文</summary>'+list.slice(2).map(e=>proof(e)).join("")+"</details>":""):'<div class="proof orange">缺少可确认的整层高度，保留空值。</div>')}).join("")+"<p class='sub'>同一图号同值合并显示，完整文字位置和编号见标高数据。</p></article>";
+ modal(data.cid+" · 楼层标高与原文　/　mm",left+right);
+ for(const el of document.querySelectorAll("[data-z]"))el.onclick=()=>showLevels(rows[+el.dataset.z].storey_id);
+}
+$("basis").onclick=()=>{
+ const a=frame?data.frames.views[frame.architecture]:null,b=frame?data.frames.views[frame.structure]:null;
+ const origin=isDemo?null:data.frames.origin;
+ const left="<article><h2>同名交点如何分组</h2><p>三点计算旋转与平移，其余交点只做检查。留出点至少三个且不共线，最差点不得超过 10 mm。遇到镜像或超差，停止传递。</p>"+
+ (frame?'<div class="proof">建筑　'+esc(a.sheet_number+" "+a.title)+'<br>结构　'+esc(b.sheet_number+" "+b.title)+'<br>'+esc(frame.basis)+'<br>'+esc(data.frames.floors.find(f=>f.storey_id===sid).reason)+'</div>':"")+
+ (q?.matrix?'<h3>结构图 → 建筑图</h3><div class="proof">旋转　'+fmt(q.angle_deg,6)+'°<br>平移　'+point([q.matrix[0][2],q.matrix[1][2]])+' mm<br>拟合最大偏差　'+fmt(q.fit_max_mm)+' mm<br>还原最大误差　'+exp(q.roundtrip_mm)+' mm</div>':"")+"</article>";
+ const right="<article><h2>核对结果</h2><p>"+esc($("notice").textContent)+"</p>"+(origin?'<h3>题面坐标 · '+esc(origin.status)+'</h3><div class="proof">'+esc(origin.basis?.raw_text)+"<br>"+esc(origin.notes.join(" · "))+"</div>":"")+
+ '<p>偏差按对齐后结构点减建筑目标点计算，向右、向上为正。图纸开关保持相机位置。错位测试只移动结构留出点，底图和拟合点固定。</p></article>';
+ modal("对齐依据与坐标方向",left+right)
+};
+$("close").onclick=()=>$("levels").close();$("source").onclick=$("levelsBtn").onclick=()=>showLevels();
+$("case").onchange=loadCase;$("pair").onchange=selectPair;$("demo").onclick=()=>isDemo?$("exit").click():sample("已知旋转");$("exit").onclick=()=>{if(report.cases.length)loadCase();else location.href="index.html"};
+new ResizeObserver(resize).observe($("plot"));
+$("batch").textContent="二维刚体对齐　/　毫米";$("case").replaceChildren(...report.cases.map(c=>new Option(c.case_id,c.case_id)));
+if(location.hash==="#demo"){$("levelsBtn").disabled=false;sample("已知旋转")}
+else if(report.cases.length)loadCase();
+else{message("本批无可用题目。"+report.errors.map(v=>v.error).join("　"));$("levelsBtn").disabled=true}
+</script></body></html>

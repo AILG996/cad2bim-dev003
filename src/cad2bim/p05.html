@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>P05 · 图纸分区与楼层目录</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f0f4f7;color:#183042;font:14px/1.6 "Microsoft YaHei UI",sans-serif;--teal:#00796f;--border:#d5dfe6;--muted:#546d80}
+header,.row,nav,.toolbar{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header{background:#122c40;color:white;padding:16px 2.5%;gap:18px}header strong{font-size:20px;font-weight:600}header b{background:#17b19d;color:#082e3b;padding:4px 10px;border-radius:6px;font:700 18px monospace}
+header small{color:#bed0dd}header label{margin-left:auto}header select{margin-left:10px;background:#234359;color:white;border-color:#547182}
+nav{background:white;padding:0 2.5%;border-bottom:1px solid var(--border);gap:20px}nav button{padding:13px 4px;border:none;border-bottom:3px solid transparent;border-radius:0;font-weight:600}nav .active{color:var(--teal);border-color:var(--teal)}a{color:#006c89;text-decoration:none}a:hover{text-decoration:underline}
+button,select,input{color:inherit;font:inherit;padding:6px 12px;border:1px solid #cddae3;border-radius:6px;background:#fff;max-width:100%}button,select{cursor:pointer}button:hover{background:#eff9f8;border-color:#73b2af}button:focus-visible,a:focus-visible{outline:3px solid #dd912c}
+main{max-width:1900px;margin:auto;padding:18px 2.5%}h2,h3,p{margin:0}h2{font-size:19px}h3{font-size:16px}small,.muted{color:var(--muted);font-size:13px}small{display:block}
+section,aside,article{border-radius:10px;background:white;border:1px solid var(--border);min-width:0;overflow:hidden}
+aside{padding:14px;align-self:start}.layout{display:grid;grid-template-columns:205px 1fr;gap:16px}.wide{grid-template-columns:282px 1fr}.work{min-width:0}
+.toolbar{justify-content:space-between;margin-bottom:12px}.pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.list{margin:12px 0 0;display:grid;gap:5px;max-height:66vh;overflow:auto;align-content:start}
+.list button{text-align:left;padding:9px;border-color:transparent;background:#f6f8fa;line-height:1.6}
+.list button:hover,.list .chosen,button.chosen{background:#e2f4f0;border-color:#6fb6aa;color:#00665e}.list button strong{font-size:16px}.list small{overflow-wrap:anywhere}
+.pad{padding:13px 16px}.sheet select{width:100%;margin-top:9px}.sheet>.pad:first-child{min-height:105px}.sheet h3{display:inline}.sheet small{overflow-wrap:anywhere}
+.stage{position:relative;background:#102638;overflow:hidden}.stage canvas{display:block;width:100%;height:clamp(270px,40vh,640px);touch-action:none;cursor:grab}.stage canvas:active{cursor:grabbing}.tools{position:absolute;top:8px;right:8px;display:flex;gap:4px}
+.tools button{font-size:13px;padding:3px 9px;background:#16364ceb;color:white;border-color:#557489}
+#full{height:clamp(370px,59vh,870px)}
+.tag{display:inline-block;font-size:12px;padding:2px 8px;border-radius:4px;color:white;background:var(--teal)}
+.note{margin-top:12px;padding:13px 16px}.note p{margin:6px 0}.warn,.warn small{color:#a44c19}.warnbox{background:#fff5e9;border-color:#f1cfaa;color:#934212}.blank{padding:40px 16px;background:#f8fafb;color:var(--muted)}
+.ref{margin-top:10px;border-left:4px solid var(--teal);padding:12px 16px;overflow-wrap:anywhere}.ref.pending{border-left-color:#d88d39}.ref p{margin:6px 0}.right{margin-left:auto}.labels{display:flex;gap:6px;flex-wrap:wrap}.labels button{font-size:13px}.evidence{margin-top:12px;overflow-wrap:anywhere}
+#search{width:100%;margin-top:12px}.danger{color:#b63c32;border-color:#dc8b7d}.primary,.primary:hover{background:var(--teal);border-color:var(--teal);color:white}
+footer{padding:4px 2.5% 18px}summary{cursor:pointer;color:#00665e}.demoGrid{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:16px 0}.demoGrid button{padding:18px;min-height:100px}
+svg{max-width:100%;background:#102638;border-radius:8px}code{overflow-wrap:anywhere}
+@media(max-width:1000px){.layout{grid-template-columns:170px minmax(0,1fr)}.wide{grid-template-columns:225px minmax(0,1fr)}.pair{grid-template-columns:1fr}nav{gap:10px}header small{display:none}}
+@media(max-width:700px){.layout,.wide{display:block}aside{margin-bottom:12px}.list{grid-template-columns:repeat(2,minmax(0,1fr));max-height:180px}nav{gap:6px;font-size:13px}nav a{display:none}header{gap:8px}header strong{font-size:17px}.demoGrid{grid-template-columns:repeat(2,1fr)}header label{margin:0}#full{height:390px}}
+</style></head><body>
+<header><b>P05</b><strong>图纸分区与楼层目录</strong><small>CAD2BIM　/　公开题核对</small><label>选择题目<select id="cases"></select></label></header>
+<nav id="tabs"><button data-mode="pair">楼层对照</button><button data-mode="map">分框总览</button><button data-mode="refs">详图索引</button><button data-mode="demo">断链自测</button><a id="out" class="right" target="_blank">打开楼层数据 ↗</a></nav>
+<main id="app"></main><footer><small id="foot"></small></footer>
+<script>
+const report=/*REPORT*/,demo=/*DEMO*/;
+const $=s=>document.querySelector(s), app=$("#app"), names={architecture:"建筑",structure:"结构"};
+const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const label=s=>({ATTIC:"闷顶层",RF:"屋顶层",M1:"机房层"}[s]|| (s[0]==="B"?"地下":"第")+s.slice(1)+" 层");
+let cid,idx,docs,frames,views,floor,choice,mode="pair",disc="architecture",selected=null,focus=null,query="",removed=false,sample=0,filter="pending",loading=0;
+let observers=[],geometry={},catalogs={},cache={};
+function registerGeometry(id,d,paths,texts=[]){if(id===cid)geometry[d]={paths,texts}}
+function registerCatalog(id,data){catalogs[id]=data}
+function script(src){return new Promise((resolve,reject)=>{let el=document.createElement("script");el.onload=()=>{el.remove();resolve()};el.onerror=()=>reject(Error("数据未读到，请保留完整批次文件夹。"));el.src=src;document.body.append(el)})}
+async function openCase(id){
+ const token=++loading;cid=id;geometry={};cache={};docs=null;idx=null;clear();
+ app.innerHTML='<section class="pad">正在读取本地建筑图和结构图…</section>';$("#cases").value=id;
+ try{
+ await Promise.all([script(id+"/catalog.js"),...Object.keys(names).map(d=>script(id+"/"+d+"/geometry.js"))]);
+ if(token!==loading)return;
+ ({docs,index:idx}=catalogs[id]);frames=Object.values(docs).flatMap(d=>d.frames);views=Object.values(docs).flatMap(d=>d.views);
+ floor=idx.floors.find(f=>f.storey_id==="F2"&&f.pairs.length)||idx.floors.find(f=>f.pairs.length)||idx.floors[0];
+ choice=0;disc="architecture";selected=focus=null;query="";filter="pending";
+ $("#out").href=id+"/view_index.json";$("#foot").textContent="批次 "+report.run_id+"　·　P04 世界坐标，毫米　·　预览简化了填充、尺寸和文字排版。滚轮缩放，拖动平移，双击复位。";
+ render();
+ }catch(e){if(token===loading)app.textContent="读取失败。"+e.message}
+}
+function clear(){observers.forEach(o=>o.disconnect());observers=[]}
+function frame(id){return frames.find(f=>f.frame_id===id)}
+function view(id){return views.find(v=>v.view_id===id)}
+function sheet(f){return f.sheet_number||"图号待核"}
+function badge(f){return '<span class="tag" style="background:'+report.colors[f.kind]+'">'+esc(f.kind)+'</span>'}
+function gotoButton(id,text){return '<button data-goto="'+esc(id)+'">'+esc(text)+'</button>'}
+function stage(id){return '<div class="stage"><canvas id="'+id+'" aria-label="可缩放的图纸"></canvas><div class="tools"><button data-zoom="1.4">＋</button><button data-zoom=".714">－</button><button data-zoom="0">复位</button></div></div>'}
+function totalBounds(fs){let b=fs.map(f=>f.bbox_mm);return [Math.min(...b.map(a=>a[0])),Math.min(...b.map(a=>a[1])),Math.max(...b.map(a=>a[2])),Math.max(...b.map(a=>a[3]))]}
+function draw(id,d,bounds,boxes,mark,onPick){
+ const el=$("#"+id),ctx=el.getContext("2d"),data=geometry[d];
+ let w,h,cx,cy,k,start,raf=0;
+ if(!cache[d]){
+  const path=new Path2D();
+  for(const p of data.paths){path.moveTo(p[0],p[1]);for(let i=2;i<p.length;i+=2)path.lineTo(p[i],p[i+1])}
+  cache[d]=path;
+ }
+ function reset(){
+  w=el.clientWidth;h=el.clientHeight;const [x,y,r,t]=bounds;
+  cx=(x+r)/2;cy=(y+t)/2;k=Math.min((w-34)/(r-x),(h-54)/(t-y));paint()
+ }
+ function paint(){if(!raf)raf=requestAnimationFrame(()=>{raf=0;if(!el.isConnected)return;
+  const z=Math.min(devicePixelRatio||1,2);el.width=w*z;el.height=h*z;
+  const X=x=>w/2+(x-cx)*k,Y=y=>h/2-(y-cy)*k;
+  ctx.setTransform(z,0,0,z,0,0);ctx.save();
+  if(!onPick){const [a,b,c,t]=bounds;ctx.beginPath();ctx.rect(X(a),Y(t),(c-a)*k,(t-b)*k);ctx.clip()}
+  ctx.save();ctx.translate(X(0),Y(0));ctx.scale(k,-k);
+  ctx.strokeStyle="#c2d6e2";ctx.lineWidth=.8/k;ctx.stroke(cache[d]);ctx.restore();
+  ctx.fillStyle="#c4dfec";
+  for(const [x,y,size,s] of data.texts){
+   const px=size*k;if(px<7||px>140||X(x)<-80||X(x)>w||Y(y)<0||Y(y)>h+15)continue;
+   ctx.font=px+"px Microsoft YaHei";ctx.fillText(s,X(x),Y(y))
+  }
+  ctx.restore();
+  for(const f of boxes){
+   const [x,y,r,t]=f.bbox_mm,L=X(x),T=Y(t),W=(r-x)*k,H=(t-y)*k;
+   if(L> w||T>h||L+W<0||T+H<0)continue;
+   const color=f.exclusion?"#ff695c":f.frame_id===selected||!onPick?"#ffca63":({平面:"#38debd",详图:"#66b6ff",目录:"#dfa3ff"}[f.kind]||"#91aaba");
+   if(f.exclusion){ctx.fillStyle="#ec544344";ctx.fillRect(L,T,W,H)}
+   ctx.strokeStyle=color;ctx.lineWidth=f.frame_id===selected?3:1.6;ctx.strokeRect(L,T,W,H);
+   if(W>25){
+    const s=f.frame_id+(W>105?"  "+sheet(f):"")+(W>210?"  "+f.title:"");
+    ctx.font="bold 12px Microsoft YaHei";ctx.fillStyle=color;
+    const ty=onPick&&W<42?T-18:T;ctx.fillRect(L,ty,Math.min(W,ctx.measureText(s).width+12),18);ctx.fillStyle="#092333";ctx.fillText(s,L+4,ty+13,W-7)
+   }
+   if(onPick&&f.view_ids.length>1){for(const vi of f.view_ids){
+    let [a,b,c,e]=view(vi).bbox_mm;ctx.strokeStyle="#f8bc55";ctx.setLineDash([6,5]);ctx.strokeRect(X(a),Y(e),(c-a)*k,(e-b)*k);ctx.setLineDash([])
+   }}
+  }
+  if(mark){
+   const x=X(mark.x),y=Y(mark.y);ctx.strokeStyle="#ffb743";ctx.lineWidth=2.5;ctx.beginPath();ctx.arc(x,y,9,0,Math.PI*2);ctx.stroke();
+   ctx.fillStyle="#ffce77";ctx.font="bold 13px Microsoft YaHei";ctx.fillText(mark.id,Math.min(w-75,x+13),Math.max(20,y-5))
+  }
+ })}
+ function zoom(f,x=w/2,y=h/2){if(!f)return reset();const old=k;k=Math.max(.00001,Math.min(2,k*f));cx+=(x-w/2)*(1/old-1/k);cy-=(y-h/2)*(1/old-1/k);paint()}
+ el.parentElement.querySelectorAll("[data-zoom]").forEach(b=>b.onclick=()=>zoom(+b.dataset.zoom));
+ el.onwheel=e=>{e.preventDefault();zoom(e.deltaY<0?1.25:.8,e.offsetX,e.offsetY)};el.ondblclick=reset;
+ el.onpointerdown=e=>{start=[e.clientX,e.clientY,cx,cy];el.setPointerCapture(e.pointerId)};
+ el.onpointermove=e=>{if(start){cx=start[2]-(e.clientX-start[0])/k;cy=start[3]+(e.clientY-start[1])/k;paint()}};
+ el.onpointerup=e=>{if(!start)return;const move=Math.hypot(e.clientX-start[0],e.clientY-start[1]);start=null;
+ if(onPick&&move<4){const x=cx+(e.offsetX-w/2)/k,y=cy-(e.offsetY-h/2)/k;const f=boxes.find(f=>{let [a,b,c,d]=f.bbox_mm;return x>=a&&x<=c&&y>=b&&y<=d});if(f)onPick(f)}};
+ el.onpointercancel=()=>start=null;
+ const ob=new ResizeObserver(reset);ob.observe(el);observers.push(ob);reset()
+}
+function refsHTML(indices){
+ return indices.map(i=>{const r=idx.references[i],t=frame(r.target);return '<article class="ref '+(t?'':'pending')+'"><div class="row"><strong>'+esc(r.reference)+'</strong><span class="'+(t?'muted':'warn')+'">'+esc(r.reason)+'</span><small>'+esc(r.source_frame+" · "+(r.source_sheet||"图号待核")+" · "+r.source.id)+'</small></div><p>'+esc(r.source.text)+'</p><div class="row"><button data-origin="'+i+'">定位引用原文</button>'+(t?gotoButton(t.frame_id,"打开 "+sheet(t)+" "+t.title):'<b class="warn">待查，未跳转</b>')+'</div></article>'}).join("")||'<section class="blank">这个范围内没有识别到相应的文字索引。</section>'
+}
+function pairPage(){
+ if(!floor){app.innerHTML='<section class="blank">暂未找到有楼层依据的平面图，请打开分框总览。</section>';return}
+ const manual=typeof choice==="string"?view(choice):null;
+ const p=manual?null:floor.pairs[choice],a=manual?.discipline==="architecture"?manual:view(p?.architecture||floor.architecture[0]),b=manual?.discipline==="structure"?manual:view(p?.structure||floor.structure[0]);
+ const conflict=manual&&!manual.storey_ids.includes(floor.storey_id);
+ const warning=conflict?"错层 · 当前是"+label(floor.storey_id)+"，所选图覆盖"+manual.storey_ids.map(label).join("、")+"。仅作人工对比。":manual?"所选图未通过该层的自动配对检查":floor.status+"，未自动配对";
+ const matched=floor.pairs.map((p,i)=>{const v=view(p.structure);return '<option value="'+i+'" '+(choice===i?'selected':'')+'>'+esc(sheet(v)+" · "+v.title+(floor.architecture.length>1?"　配 "+view(p.architecture).frame_id:""))+'</option>'}).join("");
+ const options=matched?'<optgroup label="同层配对">'+matched+'</optgroup><optgroup label="人工对比其他楼层，选择后会提示错层">'+views.filter(v=>v.discipline==="structure"&&!v.exclusion&&v.storey_ids.length&&!v.storey_ids.includes(floor.storey_id)).map(v=>'<option value="'+esc(v.view_id)+'" '+(manual===v?'selected':'')+'>'+esc(sheet(v)+" · "+v.title)+'</option>').join("")+'</optgroup>':"";
+ function pane(v,d){
+  const title=names[d]+"图";
+  if(!v)return '<section class="sheet"><div class="pad"><h3>'+title+'</h3></div><div class="blank">没有找到该层的'+title+'，保留空位。可在分框总览核查。</div></section>';
+  return '<section class="sheet"><div class="pad"><div class="row"><h3>'+title+'</h3><small>'+esc(v.frame_id)+'</small><div class="right">'+gotoButton(v.frame_id,"回到图框 ↗")+'</div></div>'+
+  (d==="structure"&&options?'<select id="choice" aria-label="切换结构图">'+options+'</select>':'<div style="padding:8px 0 4px;font-weight:600">'+esc(sheet(v)+" · "+v.title)+'</div>')+'</div>'+
+   stage(d)+'<div class="pad"><small>标题位置 '+esc(v.source.id)+'　·　覆盖 '+esc(v.storey_ids.map(label).join("、"))+'</small></div></section>'
+ }
+ const count=floor.references.filter(i=>!idx.references[i].target).length;
+ app.innerHTML='<div class="layout"><aside><h3>楼层目录</h3><small>已配对 '+idx.floors.filter(f=>f.pairs.length).length+' / '+idx.floors.length+' 层</small><div class="list">'+idx.floors.map((f,i)=>'<button data-floor="'+i+'" class="'+(f===floor?'chosen ':'')+(!f.pairs.length?'warn':'')+'"><strong>'+label(f.storey_id)+'</strong>　'+esc(f.storey_id)+'<small>'+(f.pairs.length?f.pairs.length+' 组可对照':esc(f.status))+'</small></button>').join("")+'</div></aside><div class="work"><div class="toolbar"><h2>'+cid+'　/　'+label(floor.storey_id)+'</h2><span class="muted">滚轮缩放 · 拖动平移 · 黄圈标出题名</span></div><div class="pair">'+pane(a,"architecture")+pane(b,"structure")+'</div>'+
+ '<section class="note '+(p?'':'warnbox')+'"><div class="row"><h3>配对依据</h3>'+(p?'<span class="tag">双向轴距通过</span>':'<strong>'+esc(warning)+'</strong>'+(manual?'<button id="auto">恢复同层配对</button>':''))+'</div>'+
+ (p?'<p>'+esc(p.reason)+'。'+Object.entries(p.grid).map(([axis,g])=>axis+' 向有 '+g.count+' 条轴线可对齐，首尾间距 '+g.arch_span_mm+' / '+g.struct_span_mm+' mm').join('。')+'。</p><small>按同题、同层和两个方向的轴距筛选。优先显示结构平面，梁板和柱墙图可在上方切换。</small>':'')+'</section>'+
+ '<div class="row" style="margin-top:16px"><h3>目录所选楼层的详图　'+floor.references.length+' 条引用</h3><span class="warn">'+count+' 条待查</span><button class="right" data-mode="refs">全部索引 ↗</button></div>'+refsHTML(floor.references)+'</div></div>';
+ for(const v of [a,b])if(v)draw(v.discipline,v.discipline,v.bbox_mm,[v],v.source,null);
+ if($("#auto"))$("#auto").onclick=()=>{choice=0;render()};
+ if($("#choice"))$("#choice").onchange=e=>{choice=/^\d+$/.test(e.target.value)?+e.target.value:e.target.value;render()}
+}
+
+function go(id,mark=null){
+ selected=id;focus=mark;disc=frame(id).discipline;mode="map";query="";render();window.scrollTo(0,0)
+}
+function mapPage(){
+ const f=frame(selected),fs=docs[disc].frames;
+ let evidence="";
+ if(f){
+ const vlist=f.view_ids.map(view),items=f.title_evidence;
+ const [x,y,r,t]=f.bbox_mm.map(Math.round);
+ evidence='<section class="note"><div class="row">'+badge(f)+'<h3>'+esc(f.frame_id+"　"+sheet(f)+"　"+f.title)+'</h3></div><p>左 '+x+'　右 '+r+'　下 '+y+'　上 '+t+' mm　·　原图框 '+esc(f.source.id)+'</p>'+
+ (f.exclusion?'<p class="warn">排除依据　题规第 '+f.exclusion.line+' 行　'+esc(f.exclusion.raw_text)+'</p>':'')+
+ (focus?'<p class="warn">黄圈 '+esc(focus.id)+'　'+esc(focus.text)+'</p>':'')+
+ vlist.map(v=>'<div class="row">'+v.storey_ids.map(s=>'<button data-visit="'+esc(v.view_id)+'" data-sid="'+s+'">'+label(s)+' 对照 ↗</button>').join("")+(v.review||v.unmatched_mm?'<b class="warn">'+esc(v.review||"标高没有唯一对应楼层")+'</b>':'')+'</div>').join("")+
+ '<div class="evidence"><strong>标题出处</strong>　<small style="display:inline">点击文字，在图上看黄圈</small><div class="labels">'+items.map((a,i)=>'<button data-evidence="'+i+'">'+esc(a.role+" · "+a.text+" / "+a.id)+'</button>').join("")+'</div></div>'+
+ (focus?'<details><summary>原始文字与位置</summary><code>'+esc(focus.raw_text)+'</code>　'+esc(focus.anchor_mm.map(Math.round).join(", "))+' mm</details>':'')+'</section>';
+ }
+ app.innerHTML='<div class="layout wide"><aside><div class="row">'+Object.keys(names).map(d=>'<button data-disc="'+d+'" class="'+(d===disc?'chosen':'')+'">'+names[d]+'图</button>').join("")+'</div><input aria-label="查框号、图号或标题" placeholder="查框号、图号、标题或原文编号" id="search" value="'+esc(query)+'"><div class="list" id="results"></div></aside><div class="work"><div class="toolbar"><h2>'+names[disc]+'图　/　'+fs.length+' 框</h2><div class="row"><button id="resetMap">看全图</button><a target="_blank" href="'+cid+'/'+disc+'/view_boxes.png">分框图片 ↗</a><a target="_blank" href="'+cid+'/'+disc+'/views.json">目录数据 ↗</a></div></div><section>'+stage("full")+'<div class="row pad">'+Object.keys(report.colors).map(kind=>badge({kind})).join("")+'<small>点击框号放大，橙色虚线分隔同纸视图</small></div></section>'+evidence+'</div></div>';
+ function fill(){
+  const q=query.trim().toLowerCase();
+  const matches=(q?frames:fs).filter(f=>[f.frame_id,f.sheet_number,f.title,f.kind,...f.title_evidence.flatMap(a=>[a.id,a.text])].some(s=>s?.toLowerCase().includes(q)));
+  $("#results").innerHTML=matches.map(f=>'<button data-hit="'+f.frame_id+'" class="'+(f.frame_id===selected?'chosen':'')+'">'+badge(f)+'　<b>'+f.frame_id+'</b>　'+esc(sheet(f))+'<small>'+esc(f.title)+'</small></button>').join("")||'<p>未找到相关图框</p>';
+ }
+ fill();$("#search").oninput=e=>{query=e.target.value;fill()};
+ $("#search").onkeydown=e=>{if(e.key==="Enter")$("#results button")?.click()};
+ $("#resetMap").onclick=()=>{query="";focus=selected=null;render()};
+ draw("full",disc,f?.bbox_mm||totalBounds(fs),fs,focus||f?.title_evidence.find(a=>a.role==="主标题"),target=>go(target.frame_id));
+ if(selected&&!query)$("#results .chosen")?.scrollIntoView({block:"nearest"})
+}
+function refPage(){
+ let which=idx.references.map((r,i)=>i).filter(i=>filter==="all"||(filter==="pending"?!idx.references[i].target:idx.references[i].target));
+ app.innerHTML='<div class="toolbar"><h2>详图索引　/　'+cid+'</h2><div class="row">'+[["pending","待查 "+idx.unresolved.length],["ok","已关联 "+(idx.references.length-idx.unresolved.length)],["all","全部 "+idx.references.length]].map(([v,l])=>'<button data-filter="'+v+'" class="'+(v===filter?'chosen':'')+'">'+l+'</button>').join("")+'</div></div><small>只关联本题中专业、图号或完整题名能唯一核对的详图。可点下方按钮回到引用位置。</small>'+refsHTML(which)+
+ (idx.review.length?'<section class="note"><h3>分界或标高待核</h3><div class="labels">'+idx.review.map(view).map(v=>gotoButton(v.frame_id,v.frame_id+" "+v.title)).join("")+'</div></section>':'')
+}
+function demoPage(){
+ const r=(removed?demo.removed:demo.original)[0],v=demo.views[sample];
+ const [x,y,u,t]=v.bbox_mm;
+ app.innerHTML='<section class="pad"><div class="toolbar"><h2>同名与断链自测</h2><button id="remove" class="'+(removed?'primary':'danger')+'">'+(removed?'恢复 A-03':'移除测试详图 A-03')+'</button></div><p>这是独立测试副本。点前两张同名图核对层号和位置。再移除 A-03，检查引用是否仍然指向 A-01 的原文。</p>'+
+ '<div class="demoGrid">'+demo.views.map((a,i)=>removed&&i===2?'<section class="pad warn">A-03 已移除</section>':'<button data-sample="'+i+'" class="'+(i===sample?'chosen':'')+'"><strong>'+a.title+'</strong><small>'+a.sheet_number+' · '+(a.storey_ids[0]?label(a.storey_ids[0]):'详图')+'</small></button>').join("")+'</div>'+
+ '<svg viewBox="0 0 1080 210" aria-label="测试副本四张图">'+demo.views.map((a,i)=>removed&&i===2?"":'<g transform="translate('+(20+i*268)+' 18)" data-sample="'+i+'" style="cursor:pointer"><rect width="235" height="170" fill="#18384d" stroke="'+(sample===i?'#ffcc77':'#8ca5b6')+'" stroke-width="'+(sample===i?4:1)+'"/><path d="M24 42H210V125H24Z M100 42V125 M100 90H210" fill="none" stroke="#89c9cb"/><text x="24" y="28" fill="white">'+a.sheet_number+'　'+a.title+'</text><text x="30" y="80" fill="#ffcc77">'+(a.storey_ids[0]||"详图")+'</text><text x="24" y="150" fill="white">'+(i===0?'T0 · 详见 A-03':"X = "+a.bbox_mm[0]+' mm')+'</text></g>').join("")+'</svg><p>选中 '+v.sheet_number+'　'+(v.storey_ids[0]||"详图")+'　原图范围 ['+[x,y,u,t].join(", ")+'] mm</p></section>'+
+ '<section id="demoResult" class="note '+(removed?'warnbox':'')+'"><h3>'+(removed?'待查详图 1 条 · '+r.reason:'索引正常 · 已关联 A-03')+'</h3><p>出处 '+r.source_sheet+'　文字编号 '+r.source.id+'　原文「'+r.source.raw_text+'」</p><button data-sample="0">定位引用原文</button> '+(r.target?'<button data-sample="2">打开 A-03</button>':'未改连同名的 A-04')+'</section>';
+ $("#remove").onclick=()=>{removed=!removed;sample=0;render()}
+}
+function render(){
+ clear();document.querySelectorAll("nav button").forEach(el=>el.classList.toggle("active",el.dataset.mode===mode));
+ if(!idx&&mode!=="demo")return;
+ ({pair:pairPage,map:mapPage,refs:refPage,demo:demoPage})[mode]()
+}
+document.addEventListener("click",e=>{
+ const el=e.target.closest("button,[data-sample]");if(!el)return;
+ const d=el.dataset;
+ if(d.mode){mode=d.mode;render();window.scrollTo(0,0)}
+ else if(d.floor!==undefined){floor=idx.floors[+d.floor];choice=0;render()}
+ else if(d.goto)go(d.goto);
+ else if(d.hit){selected=d.hit;disc=frame(selected).discipline;focus=null;render()}
+ else if(d.disc){disc=d.disc;query="";selected=focus=null;render()}
+ else if(d.evidence!==undefined){focus=frame(selected).title_evidence[+d.evidence];render()}
+ else if(d.visit){floor=idx.floors.find(f=>f.storey_id===d.sid);choice=floor.pairs.findIndex(p=>p.architecture===d.visit||p.structure===d.visit);if(choice<0)choice=d.visit;mode="pair";render();window.scrollTo(0,0)}
+ else if(d.origin!==undefined){const a=idx.references[+d.origin];go(a.source_frame,a.source)}
+ else if(d.filter){filter=d.filter;render()}
+ else if(d.sample!==undefined){sample=+d.sample;demoPage()}
+});
+$("#cases").innerHTML=report.cases.map(c=>'<option value="'+esc(c.case_id)+'">'+esc(c.case_id)+'　'+c.frames+' 框</option>').join("");
+$("#cases").onchange=e=>openCase(e.target.value);
+if(report.errors.length){let err=document.createElement("div");err.className="pad warnbox";err.textContent=report.errors.map(e=>e.case_key+" 已拦截　"+e.error).join("　");app.before(err)}
+if(location.hash==="#demo")mode="demo";
+if(report.cases.length)openCase(report.cases[0].case_id);else app.textContent="没有通过检查的双图。";
+</script></body></html>
