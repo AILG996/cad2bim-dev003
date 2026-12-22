@@ -1,11 +1,15 @@
 # CAD2BIM（开发003）
 
+> **[查看 P01–P14 任务交接表](PROGRESS.md)** · [离线导航文件](开发003_任务导航.html)
+>
+> 本分支同步截至 2026-12-22 的开发记录。仓库代码基线为 P10，P11–P14 仅附验收文档。导航可下载后离线搜索，原图、模型和历史批次需在本地完整工程中查看。
+
 基于 **2D CAD 建筑 / 结构双专业 DXF 施工图**，全自动重建标准 **IFC4** 三维闭合实体 BIM 模型的模块化工程。
 
 - **八类等权构件**：墙、板/基础/屋面、柱、梁、门、窗/幕墙、楼梯、栏杆
 - **精度与几何要求**：统一毫米坐标，位置容许误差 50 mm，全部构件采用闭合三维实体（`Body`：`IfcExtrudedAreaSolid` / `IfcTriangulatedFaceSet`）
 - **完全离线 & 合规隔离**：零外网依赖、零题号硬编码；建模主链路**严禁读取 `reference.ifc`**，评测与可视化严格隔离在 `cad2bim.eval`
-- **双核并行架构**：端到端全自动建模主链路（Antigravity 线）+ 白盒审计高精度底座（Codex / GPT 线 `P01`–`P10`），通过薄适配桥逐步合流
+- **双核并行架构**：端到端全自动建模主链路（Antigravity 线）+ 白盒审计高精度底座（Codex / GPT 线 `P01`–`P14`），通过薄适配桥逐步合流
 
 > **免下载原图直看效果**：仓库内置轻量化示例 [`showcase/case_001/`](showcase/README.md)——双击离线 WebGL2 查看器 [3d_viewer.html](showcase/case_001/3d_viewer.html) 即可旋转/剖切三维模型，或用 Blender / BIMvision / Revit 直接打开 [001.ifc](showcase/case_001/001.ifc)。
 
@@ -46,17 +50,17 @@
 
 > *说明：`002` 参考模型将部分装配式空心板导为 `IfcSlab → IfcBuildingElementPart` 子构件，当前本地评测器尚未递归归桶，导致该项表显偏低。*
 >
-> **最新开发态进展**：接入 `codex_bridge.py` 适配桥并强化栏杆与 `005` 门去重后，五题本地均分已提升至 **`67.25`**（栏杆均值 `28.3% → 41.3%`，`005` 门 `60.5% → 71.8%`）。当前重点优化方向为：修正评测聚合口径、修复 `002` 屋面图归属与 `004` 门召回回归、将门厚同步为宿主墙厚、校正 `003` 门高与 `005` 楼梯/梁误差。
+> **历史开发快照**　接入 `codex_bridge.py` 适配桥并强化栏杆与 `005` 门去重后，五题本地均分已提升至 **`67.25`**（栏杆均值 `28.3% → 41.3%`，`005` 门 `60.5% → 71.8%`）。当时的优化计划包括修正评测聚合口径、修复 `002` 屋面图归属与 `004` 门召回回归、将门厚同步为宿主墙厚、校正 `003` 门高与 `005` 楼梯/梁误差。
 
 ### 2. 双线并行模块进度
 
 | 工作线 | 定位与职责 | 当前状态 |
 | :--- | :--- | :--- |
 | **Antigravity 线** | 端到端全自动建模主链路（`pipeline_v01.py`、`batch_v01.py`、`elements/*`、`ifc_engine/builder.py`、`eval/*`） | **`v0.9.3` 5/5 跑通**，21,253 有效 / 0 失败；持续攻关门、栏杆、楼梯与评测校准 |
-| **Codex / GPT 线** | 白盒审计与高精度底座（`P01`–`P10` + 方案决策模块），逐模块配独立复算与离线核对页 | **`P01`–`P10` 全部 `[已自检]`**（完成题包隔离、DXF/量距/块展开/分幅/轴网/对齐标高/构件校验/IFC 导出与回读闭环），待人工验收；下一棒 `P11` 真实柱 |
+| **Codex / GPT 线** | 白盒审计与高精度底座，另有公共方案决策模块 | **`P01`–`P14` 共 14/22 项 `[已自检]`**，待人工验收。P11–P14 覆盖局部结构与墙边样本。下一项是 P15 墙段连接与缺口检查 |
 | **合流适配层** | `src/cad2bim/adapters/codex_bridge.py` | 已实现无盘方案决策、双轨标高提取与 P08 前置体检只读桥接 |
 
-详见 [PROGRESS.md](PROGRESS.md)（P01–P10 工程里程碑）与 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)（模块与契约全景）。
+[进度与交接](PROGRESS.md) · [模块与数据契约](docs/ARCHITECTURE.md) · [离线任务导航](开发003_任务导航.html)。本机双击导航页即可查看各模块的验收说明与已有成果。成果链接依赖本机 `artifacts/` 目录。
 
 ---
 
@@ -109,7 +113,7 @@ python -m cad2bim.pipeline_v01 --case-dir data/sample/001 --out-dir artifacts/sa
 # 五题批量转换 + 隔离评测
 python -m cad2bim.batch_v01 --pack-dir data/sample --out-root artifacts/sample --eval
 
-# 运行白盒底座模块（P01–P10 均提供根目录 .cmd 双击启动器，也支持命令行）
+# 运行白盒底座模块（此分支 P01–P10 均提供根目录 .cmd 双击启动器，也支持命令行）
 python -m cad2bim.p01 --help
 python -m cad2bim.p08 --help
 python -m cad2bim.p09 --help
@@ -124,8 +128,8 @@ python -m cad2bim.p10 --help
 .
 ├── README.md                    # 项目总览与快速开始
 ├── CONTRIBUTING.md              # 协作规范与合规铁律
-├── PROGRESS.md                  # Codex / GPT 线里程碑进度表（P01–P10）
-├── P01_*.md ~ P10_*.md          # 各模块使用与验收说明
+├── PROGRESS.md                  # Codex / GPT 线里程碑进度表（P01–P14）
+├── P01_*.md ~ P14_*.md          # 各模块使用与验收说明
 ├── P01_*.cmd ~ P10_*.cmd        # Windows 一键启动脚本
 ├── 方案决策_使用与验收.md / .cmd  # 二选一题面条款自动决策与开发对比入口
 ├── pyproject.toml               # 包配置与 pytest 设置
