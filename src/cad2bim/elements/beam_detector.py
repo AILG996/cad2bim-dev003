@@ -57,8 +57,12 @@ def _extract_beam_segments_global(all_beam_ents: list, bbox_mm: list[float], mat
             ga, gb = apply_transform_2d(pa, mat), apply_transform_2d(pb, mat)
             if math.hypot(gb[0] - ga[0], gb[1] - ga[1]) < 200.0:
                 continue
+            raw_h = ent.dxf.get("handle", None)
+            clean_h = str(raw_h).strip() if (raw_h is not None and str(raw_h).strip()) else None
+            ins_path = list(getattr(ent, "_cad2bim_insert_path", []) or [])
             segs.append({
-                "handle": ent.dxf.handle,
+                "handle": clean_h,
+                "insert_path": ins_path,
                 "layer": ent.dxf.layer,
                 "seg_mm": (ga, gb),
                 "geom": LineString([ga, gb]),
@@ -181,6 +185,246 @@ def _match_beam_height(
     return float(best[1]), best[2]
 
 
+_CENTRAL_LABEL_RE = re.compile(
+    r"((?:W?K?L|LL|XL|JZL|DL|JL|TL|BKL|KZL|JKL|L-)\d*[A-Za-z]?)(\([^)]*\))?\s*(\d{3})\s*[xX×\*]\s*(\d{3,4})"
+)
+_MARK_ONLY_RE = re.compile(
+    r"^\s*((?:W?K?L|LL|XL|JZL|DL|JL|TL|BKL|KZL|JKL|L-)\d+[A-Za-z]?)(\([^)]*\))?\s*$"
+)
+_BARE_SECTION_RE = re.compile(r"^\s*(\d{3})\s*[xX×\*]\s*(\d{3,4})\s*$")
+
+# 严格匹配容差（P1 反幻觉：收紧旧版 ±80 mm 宽差 / 1800 mm 垂距）
+BEAM_LABEL_WIDTH_TOL_MM = 30.0
+BEAM_LABEL_PERP_TOL_MM = 600.0
+BEAM_LABEL_ALONG_MARGIN_MM = 300.0
+
+
+def _norm_mark(mark: str, spans: str | None, with_spans: bool = True) -> str:
+    m = re.sub(r"\s+", "", mark.upper())
+    if with_spans and spans:
+        return m + re.sub(r"\s+", "", spans.upper())
+    return m
+
+
+def extract_beam_annotations(
+    doc,
+    bbox_mm: list[float],
+    mat: list[list[float]],
+    precollected_text_ents: list | None = None,
+) -> dict[str, list[dict]]:
+    """
+    一次性抽取三类梁标注（均已变换到对齐坐标系）：
+    - `central`：集中标注 `KL1(3) 250x600`（含编号 + 截面）；
+    - `marks`：仅编号 `KL1(3)`（用于同编号梁集中标注回查）；
+    - `bare`：跨内原位截面 `250x500`（无编号，仅作原位变截面，不得替代集中标注）。
+    """
+    x0, y0, x1, y1 = bbox_mm
+    source = precollected_text_ents if precollected_text_ents is not None else _collect_all_beam_label_entities(doc)
+    out: dict[str, list[dict]] = {"central": [], "marks": [], "bare": []}
+    for ent in source:
+        tx, ty = get_text_anchor_xy(ent)
+        if not (x0 <= tx <= x1 and y0 <= ty <= y1):
+            continue
+        txt = get_text_content(ent).replace("\n", " ").strip()
+        if not txt or len(txt) > 60:
+            continue
+        gx, gy = apply_transform_2d((tx, ty), mat)
+        rec = {"x": gx, "y": gy, "raw_text": txt[:40]}
+        m = _CENTRAL_LABEL_RE.search(txt)
+        if m:
+            b_mm, h_mm = float(m.group(3)), float(m.group(4))
+            if 120.0 <= b_mm <= 1000.0 and 200.0 <= h_mm <= 2000.0:
+                out["central"].append({
+                    **rec,
+                    "mark_key": _norm_mark(m.group(1), m.group(2)),
+                    "mark_base": _norm_mark(m.group(1), None, with_spans=False),
+                    "b_mm": b_mm,
+                    "h_mm": h_mm,
+                })
+            continue
+        mm = _MARK_ONLY_RE.match(txt)
+        if mm:
+            out["marks"].append({
+                **rec,
+                "mark_key": _norm_mark(mm.group(1), mm.group(2)),
+                "mark_base": _norm_mark(mm.group(1), None, with_spans=False),
+            })
+            continue
+        mb = _BARE_SECTION_RE.match(txt)
+        if mb:
+            b_mm, h_mm = float(mb.group(1)), float(mb.group(2))
+            if 120.0 <= b_mm <= 1000.0 and 200.0 <= h_mm <= 2000.0 and h_mm > b_mm:
+                out["bare"].append({**rec, "b_mm": b_mm, "h_mm": h_mm})
+    return out
+
+
+BEAM_LABEL_OWNER_MAX_MM = 1800.0
+BEAM_LABEL_OWNER_AMBIGUITY_MM = 150.0
+
+
+def assign_label_owners(ann: dict[str, list[dict]], centerlines: list[list[list[float]]]) -> None:
+    """
+    标注归属唯一化（P1 反幻觉）：每条集中标注 / 编号文字只归属“距离最近”的那根梁（含任意宽度的邻梁），
+    若最近两根梁距离差 < 150 mm（标注位于两梁正中、归属二义）则不归属任何梁，杜绝跨跨乱配。
+    结果写入标注的 `owner`（梁序号，无归属为 None）。
+    """
+    if not centerlines:
+        return
+    segs = [LineString([tuple(c[0]), tuple(c[1])]) for c in centerlines]
+    tree = STRtree(segs)
+    from shapely.geometry import Point
+
+    for kind in ("central", "marks"):
+        for lb in ann.get(kind, []):
+            pt = Point(lb["x"], lb["y"])
+            idxs = [int(i) for i in tree.query(pt.buffer(BEAM_LABEL_OWNER_MAX_MM))]
+            ds = sorted((segs[i].distance(pt), i) for i in idxs)
+            ds = [d for d in ds if d[0] <= BEAM_LABEL_OWNER_MAX_MM]
+            if not ds:
+                lb["owner"] = None
+            elif len(ds) >= 2 and ds[1][0] - ds[0][0] < BEAM_LABEL_OWNER_AMBIGUITY_MM:
+                lb["owner"] = None
+            else:
+                lb["owner"] = ds[0][1]
+
+
+def _label_geometry(centerline, lb: dict) -> tuple[float, float, float]:
+    (ax, ay), (bx, by) = centerline
+    ln = math.hypot(bx - ax, by - ay)
+    ux, uy = (bx - ax) / ln, (by - ay) / ln
+    t = (lb["x"] - ax) * ux + (lb["y"] - ay) * uy
+    perp = abs(-(lb["x"] - ax) * uy + (lb["y"] - ay) * ux)
+    return t, perp, ln
+
+
+def build_mark_section_table(central: list[dict]) -> dict[str, dict[str, set]]:
+    """同编号梁集中标注表：`mark_key -> {sections}`；跨跨数同编号作为 base 级别表。"""
+    by_key: dict[str, set] = {}
+    by_base: dict[str, set] = {}
+    for c in central:
+        sec = (c["b_mm"], c["h_mm"])
+        by_key.setdefault(c["mark_key"], set()).add(sec)
+        by_base.setdefault(c["mark_base"], set()).add(sec)
+    return {"by_key": by_key, "by_base": by_base}
+
+
+def _label_belongs(lb: dict, perp: float, beam_idx: int | None) -> bool:
+    """已做归属唯一化时：必须是该梁的唯一最近归属（垂距 <= 1800 mm）；否则退回紧垂距 600 mm。"""
+    if beam_idx is not None and "owner" in lb:
+        return lb["owner"] == beam_idx and perp <= BEAM_LABEL_OWNER_MAX_MM
+    return perp <= BEAM_LABEL_PERP_TOL_MM
+
+
+def match_beam_section(
+    centerline: list[list[float]],
+    width_mm: float,
+    ann: dict[str, list[dict]],
+    mark_table: dict[str, dict[str, set]] | None = None,
+    beam_idx: int | None = None,
+) -> dict | None:
+    """
+    严格匹配梁截面标注，返回 `{h_mm, b_mm, label, source}` 或 `None`（=> 调用方记 `beam_height_fallback`）。
+    优先级：跨内原位截面 `local_span_section` > 邻近集中标注 `direct_label` > 同编号回查 `same_mark_lookup`。
+    """
+    (ax, ay), (bx, by) = centerline
+    if math.hypot(bx - ax, by - ay) < 1.0:
+        return None
+    tol_w = BEAM_LABEL_WIDTH_TOL_MM
+
+    # 1) 原位变截面（无编号，位于跨内、紧贴梁中线）
+    best = None
+    for lb in ann.get("bare", []):
+        if abs(lb["b_mm"] - width_mm) > tol_w:
+            continue
+        t, perp, ln = _label_geometry(centerline, lb)
+        if not (0.05 * ln <= t <= 0.95 * ln):
+            continue
+        if perp > 0.5 * width_mm + 300.0:
+            continue
+        if best is None or perp < best[0]:
+            best = (perp, lb)
+    if best is not None:
+        lb = best[1]
+        return {"h_mm": lb["h_mm"], "b_mm": lb["b_mm"], "label": lb["raw_text"], "source": "local_span_section"}
+
+    # 2) 邻近集中标注（编号 + 截面）
+    best = None
+    for lb in ann.get("central", []):
+        if abs(lb["b_mm"] - width_mm) > tol_w:
+            continue
+        t, perp, ln = _label_geometry(centerline, lb)
+        if t < -BEAM_LABEL_ALONG_MARGIN_MM or t > ln + BEAM_LABEL_ALONG_MARGIN_MM:
+            continue
+        if not _label_belongs(lb, perp, beam_idx):
+            continue
+        if best is None or perp < best[0]:
+            best = (perp, lb)
+    if best is not None:
+        lb = best[1]
+        return {"h_mm": lb["h_mm"], "b_mm": lb["b_mm"], "label": lb["raw_text"], "source": "direct_label"}
+
+    # 3) 同编号梁集中标注回查：附近仅有编号文字，查同编号（唯一截面且宽度吻合）
+    if mark_table:
+        best = None
+        for mk in ann.get("marks", []):
+            t, perp, ln = _label_geometry(centerline, mk)
+            if t < -BEAM_LABEL_ALONG_MARGIN_MM or t > ln + BEAM_LABEL_ALONG_MARGIN_MM:
+                continue
+            if not _label_belongs(mk, perp, beam_idx):
+                continue
+            secs = mark_table["by_key"].get(mk["mark_key"]) or mark_table["by_base"].get(mk["mark_base"])
+            if not secs or len(secs) != 1:
+                continue
+            b_mm, h_mm = next(iter(secs))
+            if abs(b_mm - width_mm) > tol_w:
+                continue
+            if best is None or perp < best[0]:
+                best = (perp, mk, b_mm, h_mm)
+        if best is not None:
+            _, mk, b_mm, h_mm = best
+            return {
+                "h_mm": h_mm,
+                "b_mm": b_mm,
+                "label": f"{mk['raw_text']} {int(b_mm)}x{int(h_mm)}",
+                "source": "same_mark_lookup",
+            }
+    return None
+
+
+def _seg_proj_interval(seg_mm: tuple[tuple[float, float], tuple[float, float]], res: dict) -> tuple[float, float]:
+    """计算配对梁中心线在原始线段方向上的 1D 投影区间（毫米），用于防止已配对边二次跨空隙配对。"""
+    (sx1, sy1), (sx2, sy2) = seg_mm
+    sdx, sdy = sx2 - sx1, sy2 - sy1
+    slen = math.hypot(sdx, sdy)
+    if slen < 1e-6:
+        return (0.0, 0.0)
+    ux, uy = sdx / slen, sdy / slen
+    (cx1, cy1), (cx2, cy2) = res["centerline_mm"]
+    t1 = (cx1 - sx1) * ux + (cy1 - sy1) * uy
+    t2 = (cx2 - sx1) * ux + (cy2 - sy1) * uy
+    lo, hi = (t1, t2) if t1 <= t2 else (t2, t1)
+    return (max(0.0, lo), min(slen, hi))
+
+
+def _interval_covered_ratio(intervals: list[tuple[float, float]], t0: float, t1: float) -> float:
+    span = t1 - t0
+    if span <= 1e-6 or not intervals:
+        return 0.0
+    clips = sorted((max(a, t0), min(b, t1)) for a, b in intervals if min(b, t1) > max(a, t0))
+    if not clips:
+        return 0.0
+    covered = 0.0
+    cur_a, cur_b = clips[0]
+    for a, b in clips[1:]:
+        if a <= cur_b:
+            cur_b = max(cur_b, b)
+        else:
+            covered += cur_b - cur_a
+            cur_a, cur_b = a, b
+    covered += cur_b - cur_a
+    return covered / span
+
+
 def _pair_beams_in_plan(segs: list[dict], min_b_mm: float = 150.0, max_b_mm: float = 800.0, min_overlap_mm: float = 350.0) -> list[dict]:
     if len(segs) < 2:
         return []
@@ -206,18 +450,41 @@ def _pair_beams_in_plan(segs: list[dict], min_b_mm: float = 150.0, max_b_mm: flo
             poly = Polygon(res["profile_mm"])
             if not poly.is_valid or poly.area < 50000.0:
                 continue
+            cand_handles = [
+                h for h in (sa["handle"], segs[j]["handle"])
+                if h is not None and str(h).strip().lower() not in ("", "none", "null")
+            ]
+            cand_ins_path = list(dict.fromkeys([
+                *(sa.get("insert_path") or []),
+                *(segs[j].get("insert_path") or []),
+            ]))
             candidates.append({
+                "i": i,
+                "j": j,
+                "ti": _seg_proj_interval(sa["seg_mm"], res),
+                "tj": _seg_proj_interval(segs[j]["seg_mm"], res),
                 "res": res,
                 "poly": poly,
-                "handles": [sa["handle"], segs[j]["handle"]],
+                "handles": cand_handles,
+                "insert_path": cand_ins_path,
             })
 
     candidates.sort(key=lambda c: (round(c["res"]["thickness_mm"] / 10.0), -c["res"]["overlap_length_mm"]))
     kept: list[dict] = []
+    consumed: dict[int, list[tuple[float, float]]] = {}
     indexed_polys: list[Polygon] = []
     pending_polys: list[Polygon] = []
     acc_tree = None
     for cand in candidates:
+        ci, cj = cand["i"], cand["j"]
+        t0_i, t1_i = cand["ti"]
+        t0_j, t1_j = cand["tj"]
+        # 已配对给更窄真实梁的边区间（≥55% 已被占用），禁止再与邻梁边跨空隙配出假宽梁
+        if (
+            _interval_covered_ratio(consumed.get(ci, ()), t0_i, t1_i) >= 0.55
+            or _interval_covered_ratio(consumed.get(cj, ()), t0_j, t1_j) >= 0.55
+        ):
+            continue
         poly = cand["poly"]
         skip = False
         if acc_tree is not None:
@@ -234,6 +501,8 @@ def _pair_beams_in_plan(segs: list[dict], min_b_mm: float = 150.0, max_b_mm: flo
         if skip:
             continue
         kept.append(cand)
+        consumed.setdefault(ci, []).append((t0_i, t1_i))
+        consumed.setdefault(cj, []).append((t0_j, t1_j))
         pending_polys.append(poly)
         if len(pending_polys) >= 50:
             indexed_polys.extend(pending_polys)
@@ -301,31 +570,41 @@ def detect_beams_from_struct(
         paired = _pair_beams_in_plan(segs)
         if not paired:
             continue
-        labels = _extract_beam_labels_global(doc_struct, plan["bbox_mm"], mat, precollected_text_ents=all_text_ents)
+        ann = extract_beam_annotations(doc_struct, plan["bbox_mm"], mat, precollected_text_ents=all_text_ents)
+        labels = ann["central"]
+        mark_table = build_mark_section_table(labels)
+        assign_label_owners(ann, [c["res"]["centerline_mm"] for c in paired])
+        paired_idx = {id(c): i for i, c in enumerate(paired)}
         default_h = float(Counter(int(lb["h_mm"]) for lb in labels).most_common(1)[0][0]) if labels else 550.0
 
         beam_drop = float(struct_info.get("beam_struct_drop_mm", 0.0))
-        targets: list[tuple[str, str, float]] = []
+        targets: list[tuple[str, str, float, list[str]]] = []
         if target_sids:
             for sid in target_sids:
                 elev = storey_elev_map[sid]
-                raw_z = float(elev["z_bottom_mm"])
-                # 若结构图显式声明“结构基准楼面标高”且存在统一 -100 mm 降标高，则在室内标准层扣减
-                z_top = (
-                    raw_z - beam_drop
-                    if (beam_drop > 0.0 and not sid.startswith("B") and sid not in ("F1", "RF", "ATTIC"))
-                    else raw_z
-                )
-                targets.append((sid, elev["storey_name"], z_top))
+                t_fb: list[str] = []
+                if elev.get("struct_top_z_mm") is not None and not elev.get("struct_level_fallback"):
+                    z_top = float(elev["struct_top_z_mm"])
+                else:
+                    raw_z = float(elev["z_bottom_mm"])
+                    # 若结构图显式声明“结构基准楼面标高”且存在统一 -100 mm 降标高，则在室内标准层扣减
+                    z_top = (
+                        raw_z - beam_drop
+                        if (beam_drop > 0.0 and not sid.startswith("B") and sid not in ("F1", "RF", "ATTIC"))
+                        else raw_z
+                    )
+                    if elev.get("struct_level_fallback"):
+                        t_fb.append("level_fallback:struct_from_arch")
+                targets.append((sid, elev["storey_name"], z_top, t_fb))
         elif explicit_z is not None:
             ez_f = float(explicit_z)
             fallback_sid = min(
                 storey_elev_map.keys(),
                 key=lambda s: abs(float(storey_elev_map[s]["z_bottom_mm"]) - ez_f),
             )
-            targets.append((fallback_sid, storey_elev_map[fallback_sid]["storey_name"], ez_f))
+            targets.append((fallback_sid, storey_elev_map[fallback_sid]["storey_name"], ez_f, []))
 
-        for sid, sname, z_top in targets:
+        for sid, sname, z_top, t_fb in targets:
             z_key = int(round(z_top / 50.0)) * 50
             exist_polys = accepted_polys_by_z.setdefault(z_key, [])
             exist_tree = STRtree(exist_polys) if exist_polys else None
@@ -344,10 +623,36 @@ def detect_beams_from_struct(
                     continue
 
                 res = cand["res"]
-                h_mm, lbl_text = _match_beam_height(res["centerline_mm"], res["thickness_mm"], labels, default_h)
+                msec = match_beam_section(
+                    res["centerline_mm"], res["thickness_mm"], ann, mark_table, beam_idx=paired_idx[id(cand)],
+                )
+                if msec is not None:
+                    h_mm, lbl_text, lbl_source = msec["h_mm"], msec["label"], msec["source"]
+                else:
+                    h_mm, lbl_text, lbl_source = default_h, None, None
                 z_bot = z_top - h_mm
                 exist_polys.append(poly)
                 added_this_target += 1
+                beam_fb = list(t_fb)
+                if lbl_text is None:
+                    beam_fb.append("beam_height_fallback")
+                beam_handles = [
+                    str(h).strip()
+                    for h in (cand.get("handles") or [])
+                    if h is not None and str(h).strip().lower() not in ("", "none", "null")
+                ]
+                prov = {
+                    "file": "structure.dxf",
+                    "view_id": plan["view_id"],
+                    "handles": beam_handles,
+                    "label": lbl_text,
+                    "label_source": lbl_source,
+                    "source_type": "struct_double_line_beam",
+                }
+                if cand.get("insert_path"):
+                    prov["insert_path"] = list(cand["insert_path"])
+                if beam_fb:
+                    prov["fallback_reasons"] = list(beam_fb)
                 all_beams.append({
                     "element_id": f"B-{sid}-{len(all_beams) + 1:04d}",
                     "category": "beam",
@@ -364,14 +669,9 @@ def detect_beams_from_struct(
                     "z_top_mm": round(z_top, 2),
                     "host_id": None,
                     "parent_id": None,
-                    "provenance": {
-                        "file": "structure.dxf",
-                        "view_id": plan["view_id"],
-                        "handles": cand["handles"],
-                        "label": lbl_text,
-                        "source_type": "struct_double_line_beam",
-                    },
-                    "confidence": 0.72 if lbl_text else 0.55,
+                    "provenance": prov,
+                    "fallback_reasons": beam_fb,
+                    "confidence": (0.55 if not lbl_text else (0.66 if lbl_source == "same_mark_lookup" else 0.72)),
                     "warnings": [],
                 })
             if is_dedicated and added_this_target > 0:

@@ -25,8 +25,16 @@ from shapely.geometry import Polygon, box
 from shapely.ops import unary_union
 from shapely.strtree import STRtree
 
+from collections import Counter
+
 from cad2bim.adapters.codex_bridge import (
+    EVIDENCE_POLICIES,
+    EVIDENCE_TIER_T1,
+    EVIDENCE_TIER_T2,
+    EVIDENCE_TIER_T3,
+    apply_evidence_policy,
     audit_batch_with_p08,
+    extract_codex_levels_and_exclusions,
     normalize_provenance_for_p08,
     run_case_decisions,
 )
@@ -54,7 +62,7 @@ from cad2bim.ifc_engine.verifier import verify_ifc_independent
 from cad2bim.io.spec_parser import parse_instruction
 from cad2bim.views.dxf_utils import get_text_anchor_xy, get_text_content, is_grid_bubble_layer, iter_grid_entities
 from cad2bim.views.plan_splitter import detect_floor_plan_views
-from cad2bim.views.struct_splitter import detect_and_align_struct_views
+from cad2bim.views.struct_splitter import detect_and_align_struct_views, has_struct_fill_to_arch_note
 
 ROOF_SPOT_Z_RE = re.compile(r"^(?:%%[pP]|±|\+)?(\d+\.\d{2,3})$")
 ROOF_SLOPE_PCT_RE = re.compile(r"(\d{2}(?:\.\d+)?)\s*%")
@@ -156,8 +164,256 @@ def _check_dxf_unit_compat(doc, spec_unit: str, label: str) -> dict:
     }
 
 
-def _resolve_storey_elevations(views: list[dict], elevations: list[dict]) -> tuple[list[dict], dict[str, dict]]:
-    """根据完整完成面标高表（题规或自动提取）为各楼层视图建立底/顶标高映射。"""
+def _extract_sheet_exclusion_keywords(exclusions: list[str]) -> list[str]:
+    """从题面 exclusions 提取用于整幅图框过滤的关键词（跳过钢筋/家具等通用构件排除词）。"""
+    generic_parts = {"钢筋", "家具", "设备", "图签文字", "装饰线脚", "标注", "文字"}
+    kws: list[str] = []
+    seen: set[str] = set()
+    for raw in exclusions or []:
+        term = str(raw).strip()
+        if not term or term in generic_parts:
+            continue
+        if term.startswith("独立") or term.endswith(("工艺详图", "池", "构筑物")):
+            kw = term.removeprefix("独立").strip()
+            if kw and kw not in seen:
+                seen.add(kw)
+                kws.append(kw)
+    return kws
+
+
+_CN_STOREY_MAP = {
+    "首": 1, "一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
+    "六": 6, "七": 7, "八": 8, "九": 9, "十": 10,
+}
+
+
+def _parse_storeys_from_decision_text(text: str) -> list[str]:
+    """从题面条款对象描述中通用解析楼层编号（如 '一至四层'、'五层'、'负一层'）。"""
+    if not text:
+        return []
+    m_rng = re.search(r"([首一二三四五六七八九十\d]+)\s*[至~～\-—到]\s*([一二三四五六七八九十\d]+)\s*层", text)
+    if m_rng:
+        a_tok, b_tok = m_rng.group(1), m_rng.group(2)
+        n1 = _CN_STOREY_MAP.get(a_tok, int(a_tok) if a_tok.isdigit() else None)
+        n2 = _CN_STOREY_MAP.get(b_tok, int(b_tok) if b_tok.isdigit() else None)
+        if n1 is not None and n2 is not None and 1 <= n1 <= n2 <= 20:
+            return [f"F{k}" for k in range(n1, n2 + 1)]
+    m_b = re.search(r"(?:负|地下)\s*([一二三\d]+)\s*层", text)
+    if m_b:
+        tok = m_b.group(1)
+        nb = _CN_STOREY_MAP.get(tok, int(tok) if tok.isdigit() else None)
+        if nb is not None:
+            return [f"B{nb}"]
+    m_s = re.search(r"([首一二三四五六七八九十\d]+)\s*层", text)
+    if m_s:
+        tok = m_s.group(1)
+        ns = _CN_STOREY_MAP.get(tok, int(tok) if tok.isdigit() else None)
+        if ns is not None:
+            return [f"F{ns}"]
+    return []
+
+
+def _rect_profile_from_center(cx: float, cy: float, ang_rad: float, width_mm: float, thick_mm: float) -> list[list[float]]:
+    ux, uy = math.cos(ang_rad), math.sin(ang_rad)
+    nx, ny = -uy, ux
+    hw, ht = width_mm * 0.5, thick_mm * 0.5
+    return [
+        [round(cx - ux * hw - nx * ht, 2), round(cy - uy * hw - ny * ht, 2)],
+        [round(cx + ux * hw - nx * ht, 2), round(cy + uy * hw - ny * ht, 2)],
+        [round(cx + ux * hw + nx * ht, 2), round(cy + uy * hw + ny * ht, 2)],
+        [round(cx - ux * hw + nx * ht, 2), round(cy - uy * hw + ny * ht, 2)],
+    ]
+
+
+def _build_column_negative_zones(
+    stairwells_by_storey: dict[str, list],
+    beams_by_storey: dict[str, list[dict]],
+    storey_elev_map: dict[str, dict],
+) -> dict[str, list[tuple[Polygon, str]]]:
+    """
+    柱竖向补缺的负证据区：楼梯井（stairwell）与转换梁区（深梁 h >= 900 mm 的跨中段，两端各留 800 mm 柱位）。
+    转换梁取“本层与上一层”两张梁图（深梁位于柱顶）。
+    """
+    from shapely.geometry import LineString
+
+    sorted_sids = sorted(storey_elev_map, key=lambda s: float(storey_elev_map[s]["z_bottom_mm"]))
+    out: dict[str, list[tuple[Polygon, str]]] = {}
+    for i, sid in enumerate(sorted_sids):
+        zones: list[tuple[Polygon, str]] = []
+        for w in stairwells_by_storey.get(sid, []) or []:
+            if w is not None and getattr(w, "is_valid", False) and w.area > 0:
+                zones.append((w, "stairwell"))
+        near_sids = [sid] + ([sorted_sids[i + 1]] if i + 1 < len(sorted_sids) else [])
+        for ns in near_sids:
+            for b in beams_by_storey.get(ns, []) or []:
+                if float(b.get("height_mm") or 0.0) < 900.0 or not b.get("centerline_mm"):
+                    continue
+                (ax, ay), (bx, by) = b["centerline_mm"]
+                ln = math.hypot(bx - ax, by - ay)
+                if ln <= 2000.0:
+                    continue
+                ux, uy = (bx - ax) / ln, (by - ay) / ln
+                core = LineString([(ax + ux * 800.0, ay + uy * 800.0), (bx - ux * 800.0, by - uy * 800.0)])
+                zones.append((core.buffer(0.4 * float(b.get("width_mm") or 300.0), cap_style=2), "transfer_beam"))
+        if zones:
+            out[sid] = zones
+    return out
+
+
+def _apply_case_decisions(
+    decisions_res: dict,
+    all_walls: list[dict],
+    all_openings: list[dict],
+    all_stairs: list[dict],
+    all_railings: list[dict],
+    all_slabs: list[dict],
+    held_items: list[dict],
+) -> list[dict]:
+    """
+    将 Codex `run_case_decisions()` 的选中分支真正落实到下游构件集合：
+    - 门宽二选一：仅按选中宽度执行，将命中未选宽度的对应楼层门规整到选中宽并标注 `decision_id`；
+    - 楼梯踏步二选一：将目标楼层梯段（及随梯布置栏杆）标注选中分支 `decision_id`；
+    - 卫生间降板二选一：标注目标楼层楼板的 `decision_id` 与选中方案；
+    - 实体栏板（墙 vs 栏杆）二选一：选中“墙”时，将与墙体高度重叠的非梯段栏杆转入 `held.json`，严禁双建。
+    """
+    applied_log: list[dict] = []
+    choices = decisions_res.get("choices") or []
+    if not choices:
+        return applied_log
+    spec_choices = (decisions_res.get("spec") or {}).get("choices") or []
+
+    for idx, ch in enumerate(choices):
+        cid = ch.get("id")
+        obj = str(ch.get("object") or "")
+        opt = ch.get("option") or {}
+        method = str(opt.get("method") or "")
+        target_sids = set(_parse_storeys_from_decision_text(obj))
+        entry = {
+            "id": cid,
+            "object": obj,
+            "selected": ch.get("selected"),
+            "method": method,
+            "target_storeys": sorted(target_sids),
+            "affected_count": 0,
+            "held_count": 0,
+        }
+
+        if method in ("门表", "平面图") and opt.get("width_mm"):
+            sel_w = float(opt["width_mm"])
+            competing_w: list[float] = []
+            if idx < len(spec_choices):
+                for raw_opt in spec_choices[idx].get("options") or []:
+                    if raw_opt.get("width_mm") and abs(float(raw_opt["width_mm"]) - sel_w) > 1.0:
+                        competing_w.append(float(raw_opt["width_mm"]))
+            for op in all_openings:
+                if op.get("category") != "door":
+                    continue
+                if target_sids and op.get("storey_id") not in target_sids:
+                    continue
+                cur_w = float(op.get("width_mm") or 0.0)
+                matches_sel = abs(cur_w - sel_w) <= 60.0
+                matches_alt = any(abs(cur_w - aw) <= 60.0 for aw in competing_w)
+                if matches_sel or matches_alt:
+                    if matches_alt and not matches_sel and op.get("center_mm") and op.get("angle_rad") is not None:
+                        cx, cy = float(op["center_mm"][0]), float(op["center_mm"][1])
+                        ang = float(op["angle_rad"])
+                        body_t = float(op.get("thickness_mm") or 60.0)
+                        host_t = float(op.get("host_thickness_mm") or 200.0)
+                        op["width_mm"] = round(sel_w, 2)
+                        op["profile_mm"] = _rect_profile_from_center(cx, cy, ang, sel_w, body_t)
+                        op["void_profile_mm"] = _rect_profile_from_center(cx, cy, ang, sel_w, host_t)
+                        op.setdefault("provenance", {})["decision_adjusted_from_mm"] = round(cur_w, 2)
+                    op.setdefault("provenance", {})["decision_id"] = cid
+                    op["provenance"]["decision_method"] = method
+                    entry["affected_count"] += 1
+
+        elif method in ("建筑详图", "结构梯板表"):
+            for st in all_stairs:
+                if target_sids and st.get("storey_id") not in target_sids:
+                    continue
+                st.setdefault("provenance", {})["decision_id"] = cid
+                st["provenance"]["decision_method"] = method
+                if opt.get("width_mm"):
+                    st["provenance"]["decision_selected_width_mm"] = opt["width_mm"]
+                entry["affected_count"] += 1
+            if "栏杆" in str(ch.get("condition") or ""):
+                for rl in all_railings:
+                    if target_sids and rl.get("storey_id") not in target_sids:
+                        continue
+                    src_d = str((rl.get("provenance") or {}).get("source_type") or "")
+                    if "stair" in src_d:
+                        rl.setdefault("provenance", {})["decision_id"] = cid
+                        rl["provenance"]["decision_method"] = method
+                        entry["affected_count"] += 1
+
+        elif method in ("建筑图分层建板", "结构图降板"):
+            for sl in all_slabs:
+                if target_sids and sl.get("storey_id") not in target_sids:
+                    continue
+                if sl.get("predefined_type") == "FLOOR":
+                    sl.setdefault("provenance", {})["decision_id"] = cid
+                    sl["provenance"]["decision_method"] = method
+                    if method == "结构图降板" and opt.get("struct_top_z_mm") is not None:
+                        sl["provenance"]["decision_local_struct_top_z_mm"] = float(opt["struct_top_z_mm"])
+                    entry["affected_count"] += 1
+
+        elif method == "墙":
+            walls_by_sid: dict[str, list[Polygon]] = {}
+            for w in all_walls:
+                wp = Polygon(w["profile_mm"]) if w.get("profile_mm") and len(w["profile_mm"]) >= 3 else None
+                if wp is not None and wp.is_valid and wp.area > 0:
+                    walls_by_sid.setdefault(str(w.get("storey_id") or ""), []).append(wp)
+            kept_rails: list[dict] = []
+            for rl in all_railings:
+                src_d = str((rl.get("provenance") or {}).get("source_type") or "")
+                sid = str(rl.get("storey_id") or "")
+                if src_d == "railing_layer_line" and rl.get("profile_mm") and sid in walls_by_sid:
+                    rp = Polygon(rl["profile_mm"])
+                    if rp.is_valid and rp.area > 0 and any(
+                        rp.intersects(wp) and (rp.intersection(wp).area / rp.area) > 0.50
+                        for wp in walls_by_sid[sid]
+                    ):
+                        held_items.append({
+                            "element_id": rl.get("element_id"),
+                            "category": "railing",
+                            "storey_id": sid,
+                            "reason_code": "suppressed_by_decision_branch",
+                            "evidence_summary": {
+                                "decision_id": cid,
+                                "selected_method": method,
+                                "source_type": src_d,
+                            },
+                        })
+                        entry["held_count"] += 1
+                        continue
+                kept_rails.append(rl)
+            all_railings[:] = kept_rails
+            entry["affected_count"] = entry["held_count"]
+
+        elif method == "栏杆":
+            for rl in all_railings:
+                rl.setdefault("provenance", {})["decision_id"] = cid
+                rl["provenance"]["decision_method"] = method
+                entry["affected_count"] += 1
+
+        applied_log.append(entry)
+    return applied_log
+
+
+def _resolve_storey_elevations(
+    views: list[dict],
+    elevations: list[dict],
+    dual_levels: dict[str, dict] | None = None,
+    *,
+    struct_fill_to_arch: bool = False,
+) -> tuple[list[dict], dict[str, dict]]:
+    """
+    根据完整完成面标高表与 Codex 双轨标高建立 `arch_finish_z_mm` / `struct_top_z_mm` 双轨映射。
+    - 缺值层显式标记 `struct_level_fallback=True` / `arch_level_fallback=True`，严禁静默混用；
+    - 当结构总说明显式声明“结构标高与建筑不符”（轻质填料填至建筑标高）且 Codex 给出低于完成面的结构标高时，
+      仍保留 `raw_struct_top_z_mm` 供审计，并将有效 `struct_top_z_mm` 抬平至 `arch_finish_z_mm`（标注 `struct_fill_to_arch_applied=True`）。
+    """
+    dual = dual_levels or {}
     finish_elevs = [e for e in elevations if e.get("kind", "arch_finish") == "arch_finish"]
     finish_elevs.sort(key=lambda e: e["elevation_mm"])
     elev_by_id = {e["storey_id"]: e for e in finish_elevs}
@@ -167,26 +423,77 @@ def _resolve_storey_elevations(views: list[dict], elevations: list[dict]) -> tup
         for e in finish_elevs
     ]
 
+    def _resolve_one(sid: str, fallback_arch_z: float) -> tuple[float, float, float | None, bool, bool, bool, str]:
+        d_row = dual.get(sid) or {}
+        d_arch = d_row.get("arch_finish_z_mm")
+        d_struct = d_row.get("struct_top_z_mm")
+        raw_struct_z = float(d_struct) if d_struct is not None else None
+        if d_arch is not None:
+            arch_z = float(d_arch)
+            arch_fb = False
+        else:
+            arch_z = float(fallback_arch_z)
+            arch_fb = sid in dual  # Codex 返回了该层但缺值
+        fill_applied = False
+        if raw_struct_z is not None:
+            if struct_fill_to_arch and raw_struct_z < arch_z:
+                struct_z = arch_z
+                fill_applied = True
+            else:
+                struct_z = raw_struct_z
+            struct_fb = False
+        else:
+            struct_z = arch_z
+            struct_fb = True
+        status = str(d_row.get("status") or ("缺双轨记录" if not dual else "缺值回退"))
+        return arch_z, struct_z, raw_struct_z, arch_fb, struct_fb, fill_applied, status
+
     storey_elev_map: dict[str, dict] = {}
     for i, e in enumerate(finish_elevs):
         sid = e["storey_id"]
-        zb = float(e["elevation_mm"])
+        zb_arch, zb_struct, raw_zb_struct, arch_fb, struct_fb, fill_applied, d_status = _resolve_one(
+            sid, float(e["elevation_mm"])
+        )
         if i + 1 < len(finish_elevs):
             nxt = finish_elevs[i + 1]
-            zt = float(nxt["elevation_mm"])
+            zt_arch, zt_struct, _, _, nxt_struct_fb, _, _ = _resolve_one(
+                nxt["storey_id"], float(nxt["elevation_mm"])
+            )
             storey_elev_map[sid] = {
                 "storey_name": e["storey_name"],
-                "z_bottom_mm": zb,
-                "z_top_mm": zt,
+                "z_bottom_mm": zb_arch,
+                "z_top_mm": zt_arch,
+                "arch_finish_z_mm": zb_arch,
+                "struct_top_z_mm": zb_struct,
+                "raw_struct_top_z_mm": raw_zb_struct,
+                "struct_fill_to_arch_applied": fill_applied,
+                "struct_next_top_z_mm": zt_struct,
+                "arch_level_fallback": arch_fb,
+                "struct_level_fallback": struct_fb,
+                "struct_next_level_fallback": nxt_struct_fb,
+                "level_drop_mm": round(zb_arch - zb_struct, 2),
+                "dual_level_status": d_status,
                 "add_top_cap_slab": (i + 1 == len(finish_elevs) - 1),
                 "cap_storey_id": nxt["storey_id"],
                 "cap_storey_name": nxt["storey_name"],
+                "cap_struct_top_z_mm": zt_struct,
+                "cap_struct_level_fallback": nxt_struct_fb,
             }
         else:
             storey_elev_map[sid] = {
                 "storey_name": e["storey_name"],
-                "z_bottom_mm": zb,
-                "z_top_mm": zb + 1500.0,
+                "z_bottom_mm": zb_arch,
+                "z_top_mm": zb_arch + 1500.0,
+                "arch_finish_z_mm": zb_arch,
+                "struct_top_z_mm": zb_struct,
+                "raw_struct_top_z_mm": raw_zb_struct,
+                "struct_fill_to_arch_applied": fill_applied,
+                "struct_next_top_z_mm": zb_struct + 1500.0,
+                "arch_level_fallback": arch_fb,
+                "struct_level_fallback": struct_fb,
+                "struct_next_level_fallback": True,
+                "level_drop_mm": round(zb_arch - zb_struct, 2),
+                "dual_level_status": d_status,
                 "add_top_cap_slab": False,
             }
 
@@ -194,10 +501,23 @@ def _resolve_storey_elevations(views: list[dict], elevations: list[dict]) -> tup
         vid = v["view_id"]
         if vid not in elev_by_id and v.get("is_roof") and finish_elevs:
             top_e = finish_elevs[-1]
+            top_map = storey_elev_map.get(top_e["storey_id"], {})
+            zb_arch = float(top_map.get("arch_finish_z_mm", top_e["elevation_mm"]))
+            zb_struct = float(top_map.get("struct_top_z_mm", zb_arch))
             storey_elev_map[vid] = {
                 "storey_name": top_e["storey_name"],
-                "z_bottom_mm": float(top_e["elevation_mm"]),
-                "z_top_mm": float(top_e["elevation_mm"]) + 1500.0,
+                "z_bottom_mm": zb_arch,
+                "z_top_mm": zb_arch + 1500.0,
+                "arch_finish_z_mm": zb_arch,
+                "struct_top_z_mm": zb_struct,
+                "raw_struct_top_z_mm": top_map.get("raw_struct_top_z_mm"),
+                "struct_fill_to_arch_applied": bool(top_map.get("struct_fill_to_arch_applied", False)),
+                "struct_next_top_z_mm": zb_struct + 1500.0,
+                "arch_level_fallback": bool(top_map.get("arch_level_fallback", False)),
+                "struct_level_fallback": bool(top_map.get("struct_level_fallback", True)),
+                "struct_next_level_fallback": True,
+                "level_drop_mm": round(zb_arch - zb_struct, 2),
+                "dual_level_status": str(top_map.get("dual_level_status", "缺值回退")),
                 "add_top_cap_slab": False,
             }
     return storeys, storey_elev_map
@@ -341,20 +661,34 @@ def _extract_roof_spot_elevations(
     return spot_pts
 
 
-def _filter_elements_by_envelope(elems: list[dict], env_poly: Polygon | None) -> list[dict]:
-    """仅保留平面质心落在主楼有效包络内的构件。"""
+def _partition_elements_by_envelope(
+    elems: list[dict],
+    env_poly: Polygon | None,
+) -> tuple[list[dict], list[dict]]:
+    """划分主楼包络内保留构件与包络外暂缓构件（严禁静默丢弃）。"""
     if env_poly is None or not elems:
-        return elems
+        return elems, []
     kept: list[dict] = []
+    dropped: list[dict] = []
     for el in elems:
         prof = el.get("profile_mm")
         if not prof or len(prof) < 3:
+            dropped.append(el)
             continue
         p = Polygon(prof)
         if not p.is_valid:
+            dropped.append(el)
             continue
         if env_poly.contains(p.centroid):
             kept.append(el)
+        else:
+            dropped.append(el)
+    return kept, dropped
+
+
+def _filter_elements_by_envelope(elems: list[dict], env_poly: Polygon | None) -> list[dict]:
+    """仅保留平面质心落在主楼有效包络内的构件（兼容既有调用方）。"""
+    kept, _ = _partition_elements_by_envelope(elems, env_poly)
     return kept
 
 
@@ -452,15 +786,25 @@ def _clone_to_storey(
     return cloned
 
 
-def run_pipeline_v01(case_dir: str | Path, out_dir: str | Path) -> dict:
+def run_pipeline_v01(
+    case_dir: str | Path,
+    out_dir: str | Path,
+    *,
+    evidence_policy: str = "balanced",
+    allow_heuristic_footing: bool = False,
+) -> dict:
     """
-    执行 v0.2 八类全构件端到端转化闭环，输出中间 JSON、<case_id>.ifc 与独立回读报告。
+    执行八类全构件端到端转化闭环（含 P0 证据分级、双轨标高、决策落地与 P07 对齐门禁），
+    输出中间 JSON、`held.json`、`anti_hallucination_report.json`、`<case_id>.ifc` 与独立回读报告。
     """
+    if evidence_policy not in EVIDENCE_POLICIES:
+        raise ValueError(f"不支持的证据策略: {evidence_policy!r}，仅允许 {EVIDENCE_POLICIES}")
     t0 = time.perf_counter()
     cdir = Path(case_dir).resolve()
     odir = Path(out_dir).resolve()
     odir.mkdir(parents=True, exist_ok=True)
     case_id = cdir.name
+    held_items: list[dict] = []
 
     # 1. 白名单输入检查（绝不触碰 reference.ifc）
     inputs = _check_required_inputs(cdir)
@@ -469,13 +813,10 @@ def run_pipeline_v01(case_dir: str | Path, out_dir: str | Path) -> dict:
     spec = parse_instruction(inputs["instruction_md"])
     _write_json(odir / "spec.json", spec)
     decisions_res = run_case_decisions(cdir)
-    _write_json(odir / "decisions_summary.json", {
-        "status": decisions_res["status"],
-        "choices": decisions_res["choices"],
-        "exclusions": decisions_res["exclusions"],
-        "restrictions": decisions_res["restrictions"],
-        "errors": decisions_res["errors"],
-    })
+    exclusion_keywords = _extract_sheet_exclusion_keywords(decisions_res.get("exclusions") or [])
+    has_main_building_only = any(
+        "主体建筑" in str(r.get("rule", "")) for r in (decisions_res.get("restrictions") or [])
+    )
 
     # 3. 读取建筑与结构 DXF 并核对单位
     doc_arch = ezdxf.readfile(str(inputs["arch_dxf"]))
@@ -486,18 +827,59 @@ def run_pipeline_v01(case_dir: str | Path, out_dir: str | Path) -> dict:
     ]
     _write_json(odir / "unit_audit.json", unit_audit)
 
-    # 4. 建筑图自动分幅
-    views = detect_floor_plan_views(doc_arch, discipline="arch")
+    # 3.5 只读调用 Codex 提取双轨标高（建筑完成面 / 结构板顶）与排除图框
+    codex_ctx = extract_codex_levels_and_exclusions(
+        doc_arch, doc_struct, decisions_res.get("spec"), case_key=case_id
+    )
+    _write_json(odir / "dual_levels.json", {
+        "status": codex_ctx["status"],
+        "error": codex_ctx["error"],
+        "dual_levels": codex_ctx["dual_levels"],
+        "excluded_frames": codex_ctx["excluded_frames"],
+    })
+    for disc, ef_list in (codex_ctx.get("excluded_frames") or {}).items():
+        for ef in ef_list:
+            held_items.append({
+                "element_id": None,
+                "category": "view",
+                "storey_id": "EXCLUDED",
+                "reason_code": "excluded_by_spec",
+                "evidence_summary": {
+                    "source": "codex_catalog",
+                    "discipline": disc,
+                    "frame_id": ef.get("frame_id"),
+                    "title": ef.get("title"),
+                    "exclusion": ef.get("exclusion"),
+                },
+            })
+
+    # 4. 建筑图自动分幅（应用题面排除词）
+    arch_excluded: list[dict] = []
+    views = detect_floor_plan_views(
+        doc_arch,
+        discipline="arch",
+        exclusion_keywords=exclusion_keywords,
+        excluded_out=arch_excluded,
+    )
+    held_items.extend(arch_excluded)
     _write_json(odir / "views.json", views)
 
-    # 5. 建筑图轴网识别与多层对齐（首层优先）
-    frames = align_all_floor_views(doc_arch, views, spec)
+    # 5. 建筑图轴网识别与多层对齐（首层优先 + P07 对齐硬门禁）
+    arch_held_views: list[dict] = []
+    frames = align_all_floor_views(doc_arch, views, spec, held_views=arch_held_views)
+    held_items.extend(arch_held_views)
     _write_json(odir / "frames.json", frames)
 
-    # 6. 自动提取/复用楼层标高表
+    # 6. 自动提取/复用楼层标高表 + 融合 Codex 双轨标高映射（尊重“结构标高与建筑不符”轻质回填说明）
+    struct_fill_to_arch = has_struct_fill_to_arch_note(doc_struct)
     elevations = extract_storey_elevations(doc_arch, views, spec, doc_struct=doc_struct)
     _write_json(odir / "elevations.json", elevations)
-    storeys, storey_elev_map = _resolve_storey_elevations(views, elevations)
+    storeys, storey_elev_map = _resolve_storey_elevations(
+        views,
+        elevations,
+        dual_levels=codex_ctx["dual_levels"],
+        struct_fill_to_arch=struct_fill_to_arch,
+    )
 
     # 7. 解析建筑图门窗表
     opening_schedule = parse_opening_schedule(doc_arch)
@@ -519,9 +901,11 @@ def run_pipeline_v01(case_dir: str | Path, out_dir: str | Path) -> dict:
 
     for v in views:
         vid = v["view_id"]
+        if vid not in frames:
+            continue
         if v.get("is_roof") or vid == "RF":
             rf_elev = storey_elev_map.get("RF")
-            if rf_elev is not None and vid in frames:
+            if rf_elev is not None:
                 rf_z = float(rf_elev["z_bottom_mm"])
                 rw, _ = detect_walls_in_view(doc_arch, v, frames[vid], z_bottom_mm=rf_z, z_top_mm=rf_z + 1100.0)
                 for idx_rw, w in enumerate(rw, start=1):
@@ -592,9 +976,12 @@ def run_pipeline_v01(case_dir: str | Path, out_dir: str | Path) -> dict:
     all_stairs = [e for lst in stairs_by_storey.values() for e in lst]
     all_railings = [e for lst in railings_by_storey.values() for e in lst]
 
-    # 9. 结构图分幅对齐 -> 补齐柱 + 识别平法梁 + 默认板厚
+    # 9. 结构图分幅对齐（含排除词与 P07 对齐硬门禁）-> 补齐柱 + 识别平法梁 + 默认板厚
     f1_frame = frames.get("F1")
-    struct_info = detect_and_align_struct_views(doc_struct, f1_frame, storeys, spec)
+    struct_info = detect_and_align_struct_views(
+        doc_struct, f1_frame, storeys, spec, exclusion_keywords=exclusion_keywords
+    )
+    held_items.extend(struct_info.get("held_views") or [])
     _write_json(odir / "struct_views.json", {
         "beam_plans": [
             {"view_id": p["view_id"], "target_storey_ids": p["target_storey_ids"], "titles": p["titles"][:3]}
@@ -613,11 +1000,22 @@ def run_pipeline_v01(case_dir: str | Path, out_dir: str | Path) -> dict:
         "is_raft_foundation": struct_info.get("is_raft_foundation", False),
         "raft_thickness_mm": struct_info.get("raft_thickness_mm", 600.0),
         "beam_struct_drop_mm": struct_info.get("beam_struct_drop_mm", 0.0),
+        "held_views": struct_info.get("held_views", []),
         "warnings": struct_info["warnings"],
     })
 
+    # 先识别结构梁（供柱竖向补缺的“转换梁区”负证据使用）
+    all_beams = detect_beams_from_struct(doc_struct, struct_info, storey_elev_map)
+    beams_by_storey: dict[str, list[dict]] = {}
+    for b in all_beams:
+        beams_by_storey.setdefault(b["storey_id"], []).append(b)
+    col_neg_zones = _build_column_negative_zones(stairwells_by_storey, beams_by_storey, storey_elev_map)
+
     # 结构柱优先：若某楼层从已对齐的结构柱图检出 ≥4 根柱，直接采用结构柱（精度最高且无墙体填充误采）
-    struct_cols_by_storey = detect_columns_from_struct(doc_struct, struct_info, storey_elev_map, columns_by_storey)
+    struct_cols_by_storey = detect_columns_from_struct(
+        doc_struct, struct_info, storey_elev_map, columns_by_storey,
+        negative_zones_by_storey=col_neg_zones, held_out=held_items,
+    )
     final_columns_by_storey: dict[str, list[dict]] = {}
     all_sids_cols = set(columns_by_storey) | set(struct_cols_by_storey)
     for sid in sorted(all_sids_cols):
@@ -627,34 +1025,57 @@ def run_pipeline_v01(case_dir: str | Path, out_dir: str | Path) -> dict:
     all_columns = [c for lst in final_columns_by_storey.values() for c in lst]
     columns_by_storey = final_columns_by_storey
 
-    all_beams = detect_beams_from_struct(doc_struct, struct_info, storey_elev_map)
-    beams_by_storey: dict[str, list[dict]] = {}
-    for b in all_beams:
-        beams_by_storey.setdefault(b["storey_id"], []).append(b)
-
-    # 10. 通用建筑主包络过滤（清零飘出主楼外的大样杂墙/杂柱/杂梁/杂梯/杂栏杆）
+    # 10. 通用建筑主包络过滤（暂缓飘出主楼外的大样杂构件，严禁静默丢弃）
     rebound_hosts = 0
     rebound_rail_hosts = 0
+    env_reason_code = "outside_main_building_restriction" if has_main_building_only else "outside_main_building_envelope"
+
+    def _hold_dropped(dropped: list[dict]) -> None:
+        for d in dropped:
+            held_items.append({
+                "element_id": d.get("element_id"),
+                "category": str(d.get("category") or "unknown"),
+                "storey_id": str(d.get("storey_id") or "UNK"),
+                "reason_code": env_reason_code,
+                "evidence_summary": {
+                    "source_type": (d.get("provenance") or {}).get("source_type"),
+                    "handles": (d.get("provenance") or {}).get("handles", []),
+                },
+            })
+
     main_env = _build_main_building_envelope(f1_frame, walls_by_storey)
     if main_env is not None:
-        walls_by_storey = {
-            sid: _filter_elements_by_envelope(lst, main_env)
-            for sid, lst in walls_by_storey.items()
-        }
+        new_wbs: dict[str, list[dict]] = {}
+        for sid, lst in walls_by_storey.items():
+            kw, dw = _partition_elements_by_envelope(lst, main_env)
+            new_wbs[sid] = kw
+            _hold_dropped(dw)
+        walls_by_storey = new_wbs
         all_walls = [w for lst in walls_by_storey.values() for w in lst]
-        columns_by_storey = {
-            sid: _filter_elements_by_envelope(lst, main_env)
-            for sid, lst in columns_by_storey.items()
-        }
-        all_beams = _filter_elements_by_envelope(all_beams, main_env)
+
+        new_cbs: dict[str, list[dict]] = {}
+        for sid, lst in columns_by_storey.items():
+            kc, dc = _partition_elements_by_envelope(lst, main_env)
+            new_cbs[sid] = kc
+            _hold_dropped(dc)
+        columns_by_storey = new_cbs
+
+        all_beams, dropped_beams = _partition_elements_by_envelope(all_beams, main_env)
+        _hold_dropped(dropped_beams)
         beams_by_storey = {}
         for b in all_beams:
             beams_by_storey.setdefault(b["storey_id"], []).append(b)
-        all_stairs = _filter_elements_by_envelope(all_stairs, main_env)
-        all_railings = _filter_elements_by_envelope(all_railings, main_env)
-        all_openings = _filter_elements_by_envelope(all_openings, main_env)
-        all_curtains = _filter_elements_by_envelope(all_curtains, main_env)
-        roof_parapet_walls = _filter_elements_by_envelope(roof_parapet_walls, main_env)
+
+        all_stairs, dropped_stairs = _partition_elements_by_envelope(all_stairs, main_env)
+        _hold_dropped(dropped_stairs)
+        all_railings, dropped_railings = _partition_elements_by_envelope(all_railings, main_env)
+        _hold_dropped(dropped_railings)
+        all_openings, dropped_openings = _partition_elements_by_envelope(all_openings, main_env)
+        _hold_dropped(dropped_openings)
+        all_curtains, dropped_curtains = _partition_elements_by_envelope(all_curtains, main_env)
+        _hold_dropped(dropped_curtains)
+        roof_parapet_walls, dropped_pp = _partition_elements_by_envelope(roof_parapet_walls, main_env)
+        _hold_dropped(dropped_pp)
         stairwells_by_storey = {
             sid: [w for w in ws if w.is_valid and main_env.contains(w.centroid)]
             for sid, ws in stairwells_by_storey.items()
@@ -720,7 +1141,24 @@ def run_pipeline_v01(case_dir: str | Path, out_dir: str | Path) -> dict:
         is_pitched_roof=is_pitched_roof,
         top_eave_z_mm=top_eave_z,
         roof_lines_mm=(roof_lines if is_pitched_roof else []),
+        allow_auto_pad_footing=allow_heuristic_footing,
+        allow_delaunay_fallback=False,
+        strict_pitched_roof=True,
+        held_out=held_items,
     )
+
+    # 10.7 落实 Codex 方案决策选中分支（禁止未选分支并存）
+    decisions_applied = _apply_case_decisions(
+        decisions_res, all_walls, all_openings, all_stairs, all_railings, all_slabs, held_items
+    )
+    _write_json(odir / "decisions_summary.json", {
+        "status": decisions_res["status"],
+        "choices": decisions_res["choices"],
+        "exclusions": decisions_res["exclusions"],
+        "restrictions": decisions_res["restrictions"],
+        "decisions_applied": decisions_applied,
+        "errors": decisions_res["errors"],
+    })
 
     all_elements = (
         all_walls
@@ -732,33 +1170,26 @@ def run_pipeline_v01(case_dir: str | Path, out_dir: str | Path) -> dict:
         + all_stairs
         + all_railings
     )
-    # 统一补齐 P08 溯源字段并执行只读前置体检
+    # 11.5 严格溯源标准化（严禁洗白）+ P08 真实体检 + 双策略证据门禁
     normalize_provenance_for_p08(all_elements)
-    p08_audit = audit_batch_with_p08(all_elements, storeys)
+    candidate_audit = audit_batch_with_p08(all_elements, storeys)
+    exported_elements, policy_held = apply_evidence_policy(all_elements, policy=evidence_policy)
+    held_items.extend(policy_held)
+    p08_audit = audit_batch_with_p08(exported_elements, storeys)
     p08_audit["rebound_opening_hosts"] = rebound_hosts
     p08_audit["rebound_railing_hosts"] = rebound_rail_hosts
 
-    _write_json(odir / "parts_v01.json", {
+    _write_json(odir / "held.json", {
         "case_id": case_id,
-        "version": "v1.0",
-        "elements": all_elements,
+        "evidence_policy": evidence_policy,
+        "held_count": len(held_items),
+        "items": held_items,
     })
-    _write_json(odir / "debug_f1_raw_wall_segs.json", raw_wall_segs_f1)
 
-    # 11. 导出合规 IFC4（毫米单位，闭合 Body 几何）
-    ifc_path = odir / f"{case_id}.ifc"
-    export_summary = export_elements_to_ifc(
-        elements=all_elements,
-        storeys=storeys,
-        out_ifc_path=ifc_path,
-        project_name=f"CAD2BIM_v09_{case_id}",
-    )
-
-    # 12. 独立几何回读校验
-    verify_report = verify_ifc_independent(ifc_path, expected_count=len(all_elements))
-    _write_json(odir / "verify_readback.json", verify_report)
-
-    elapsed_s = round(time.perf_counter() - t0, 2)
+    total_exp = len(exported_elements)
+    t_counts = p08_audit["tier_counts"]
+    held_by_reason = Counter(str(it.get("reason_code") or "unknown") for it in held_items)
+    held_by_cat = Counter(str(it.get("category") or "unknown") for it in held_items)
     alignment_summary = {
         vid: {
             "alignment_mode": fr.get("alignment_mode", "spec_direct"),
@@ -768,33 +1199,122 @@ def run_pipeline_v01(case_dir: str | Path, out_dir: str | Path) -> dict:
                 default=0.0,
             ),
             "spacing_all_ok_10mm": all(sc["ok_10mm"] for sc in fr.get("spacing_checks", [])),
+            "det_r": (fr.get("p07_qc") or {}).get("det_r"),
+            "p07_passed": (fr.get("p07_qc") or {}).get("passed", True),
+            "holdout_count": (fr.get("p07_qc") or {}).get("holdout_count", 0),
+            "holdout_max_residual_mm": (fr.get("p07_qc") or {}).get("holdout_max_residual_mm"),
+            "outlier_axes": (fr.get("p07_qc") or {}).get("outlier_axes", {"x": [], "y": []}),
         }
         for vid, fr in frames.items()
     }
+    dual_levels_summary = {
+        sid: {
+            "arch_finish_z_mm": em.get("arch_finish_z_mm"),
+            "struct_top_z_mm": em.get("struct_top_z_mm"),
+            "raw_struct_top_z_mm": em.get("raw_struct_top_z_mm"),
+            "struct_fill_to_arch_applied": em.get("struct_fill_to_arch_applied", False),
+            "level_drop_mm": em.get("level_drop_mm"),
+            "arch_level_fallback": em.get("arch_level_fallback", False),
+            "struct_level_fallback": em.get("struct_level_fallback", False),
+            "status": em.get("dual_level_status"),
+        }
+        for sid, em in storey_elev_map.items()
+    }
+    anti_hallucination_report = {
+        "case_id": case_id,
+        "evidence_policy": evidence_policy,
+        "total": total_exp,
+        "candidate_total": len(all_elements),
+        "t1_count": t_counts[EVIDENCE_TIER_T1],
+        "t2_count": t_counts[EVIDENCE_TIER_T2],
+        "t3_count": t_counts[EVIDENCE_TIER_T3],
+        "t1_ratio": round(t_counts[EVIDENCE_TIER_T1] / total_exp, 4) if total_exp else 0.0,
+        "t2_ratio": round(t_counts[EVIDENCE_TIER_T2] / total_exp, 4) if total_exp else 0.0,
+        "t3_ratio": round(t_counts[EVIDENCE_TIER_T3] / total_exp, 4) if total_exp else 0.0,
+        "tier_counts": t_counts,
+        "tier_counts_by_category": p08_audit["tier_counts_by_category"],
+        "missing_handle_count": p08_audit["missing_handle_count"],
+        "candidate_missing_handle_count": candidate_audit["missing_handle_count"],
+        "missing_file_count": p08_audit["missing_file_count"],
+        "missing_confidence_count": p08_audit["missing_confidence_count"],
+        "fallback_counts": p08_audit["fallback_reason_counts"],
+        "candidate_fallback_counts": candidate_audit["fallback_reason_counts"],
+        "p08_rejected_count": p08_audit["rejected_count"],
+        "p08_issue_counts": p08_audit["issue_counts"],
+        "p08_rejected_by_category": p08_audit["rejected_by_category"],
+        "held_count": len(held_items),
+        "held_by_reason_code": dict(held_by_reason),
+        "held_by_category": dict(held_by_cat),
+        "dual_levels_status": codex_ctx["status"],
+        "dual_levels_summary": dual_levels_summary,
+        "alignment_gate_summary": alignment_summary,
+        "decisions_applied": decisions_applied,
+    }
+    _write_json(odir / "anti_hallucination_report.json", anti_hallucination_report)
+
+    _write_json(odir / "parts_v01.json", {
+        "case_id": case_id,
+        "version": "v1.0-p0",
+        "evidence_policy": evidence_policy,
+        "elements": exported_elements,
+    })
+    _write_json(odir / "debug_f1_raw_wall_segs.json", raw_wall_segs_f1)
+
+    # 12. 导出合规 IFC4（毫米单位，闭合 Body 几何）
+    ifc_path = odir / f"{case_id}.ifc"
+    export_summary = export_elements_to_ifc(
+        elements=exported_elements,
+        storeys=storeys,
+        out_ifc_path=ifc_path,
+        project_name=f"CAD2BIM_p0_{case_id}",
+    )
+
+    # 13. 独立几何回读校验
+    verify_report = verify_ifc_independent(ifc_path, expected_count=len(exported_elements))
+    _write_json(odir / "verify_readback.json", verify_report)
+
+    elapsed_s = round(time.perf_counter() - t0, 2)
     category_counts = {
-        "wall": len(all_walls),
-        "column": len(all_columns),
-        "beam": len(all_beams),
-        "slab": len(all_slabs),
-        "door": sum(1 for e in all_openings if e["category"] == "door"),
-        "window": sum(1 for e in all_openings if e["category"] == "window") + len(all_curtains),
-        "stair": len(all_stairs),
-        "railing": len(all_railings),
+        "wall": sum(1 for e in exported_elements if e["category"] == "wall"),
+        "column": sum(1 for e in exported_elements if e["category"] == "column"),
+        "beam": sum(1 for e in exported_elements if e["category"] == "beam"),
+        "slab": sum(1 for e in exported_elements if e["category"] == "slab"),
+        "door": sum(1 for e in exported_elements if e["category"] == "door"),
+        "window": sum(1 for e in exported_elements if e["category"] == "window"),
+        "stair": sum(1 for e in exported_elements if e["category"] == "stair"),
+        "railing": sum(1 for e in exported_elements if e["category"] == "railing"),
     }
     elevation_source = elevations[0].get("source_type", "unknown") if elevations else "none"
     summary = {
         "case_id": case_id,
-        "version": "v0.9",
+        "version": "v1.0-p0",
+        "evidence_policy": evidence_policy,
         "elapsed_seconds": elapsed_s,
         "views_detected": [v["view_id"] for v in views],
         "storeys": storeys,
         "elevation_source": elevation_source,
+        "dual_levels_status": codex_ctx["status"],
         "alignment_summary": alignment_summary,
         "category_counts": category_counts,
         "f1_origin_dxf_mm": frames.get("F1", {}).get("origin_dxf_mm"),
         "f1_spacing_checks": frames.get("F1", {}).get("spacing_checks", []),
         "export_summary": export_summary,
         "p08_audit": p08_audit,
+        "anti_hallucination": {
+            "total": anti_hallucination_report["total"],
+            "candidate_total": anti_hallucination_report["candidate_total"],
+            "t1_count": anti_hallucination_report["t1_count"],
+            "t2_count": anti_hallucination_report["t2_count"],
+            "t3_count": anti_hallucination_report["t3_count"],
+            "t1_ratio": anti_hallucination_report["t1_ratio"],
+            "t2_ratio": anti_hallucination_report["t2_ratio"],
+            "t3_ratio": anti_hallucination_report["t3_ratio"],
+            "missing_handle_count": anti_hallucination_report["missing_handle_count"],
+            "p08_rejected_count": anti_hallucination_report["p08_rejected_count"],
+            "held_count": anti_hallucination_report["held_count"],
+            "fallback_counts": anti_hallucination_report["fallback_counts"],
+        },
+        "held_count": len(held_items),
         "decisions_status": decisions_res["status"],
         "decisions_choices_count": len(decisions_res["choices"]),
         "verify_readback": {
@@ -812,11 +1332,26 @@ def run_pipeline_v01(case_dir: str | Path, out_dir: str | Path) -> dict:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="CAD2BIM v0.5 八类全构件端到端程序（严禁读取 reference.ifc）")
+    parser = argparse.ArgumentParser(description="CAD2BIM 八类全构件端到端程序（严禁读取 reference.ifc）")
     parser.add_argument("--case-dir", required=True, help="单题目录（含 input/ 和 instruction.md）")
     parser.add_argument("--out-dir", required=True, help="中间产物与输出 IFC 目录")
+    parser.add_argument(
+        "--evidence-policy",
+        choices=list(EVIDENCE_POLICIES),
+        default="balanced",
+        help="证据门禁策略：strict 仅导出 T1+T2，balanced 允许高置信 T1+T2 与带告警的必要 T3",
+    )
+    parser.add_argument(
+        "--allow-heuristic-footing",
+        action="store_true",
+        help="显式开启（默认关闭）：无真实基础图元时按柱外扩 1.15x/750 mm 合成独基（T3，高幻觉风险）",
+    )
     args = parser.parse_args()
-    summary = run_pipeline_v01(args.case_dir, args.out_dir)
+    summary = run_pipeline_v01(
+        args.case_dir, args.out_dir,
+        evidence_policy=args.evidence_policy,
+        allow_heuristic_footing=args.allow_heuristic_footing,
+    )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
 
 

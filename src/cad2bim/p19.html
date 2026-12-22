@@ -1,0 +1,116 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>P19 · 整楼合并去重</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#19383f;background:#eef3f3;font:14px/1.6 "Microsoft YaHei",sans-serif}main{max-width:1520px;margin:auto;padding:22px}
+h1,h2,p{margin:0}h1{font-size:25px}h2{font-size:17px}.row,header,nav,footer,.tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap}header,.row{justify-content:space-between}small,.sub{color:#516d75;font-size:13px}
+header span{background:#d1e9e3;color:#125951;padding:5px 12px;border-radius:20px}nav,footer{margin:14px 0}
+button,input,select,a{font:inherit;color:inherit;border:1px solid #c9d7d9;background:white;padding:6px 11px;border-radius:6px;text-decoration:none;cursor:pointer}
+button:hover,a:hover,button:focus-visible{border-color:#128477}button[aria-pressed=true]{background:#105b58;color:#fff;border-color:#105b58}
+article{display:grid;grid-template-columns:minmax(0,1fr) 420px;gap:14px}section,aside{background:white;border:1px solid #d4e0e0;border-radius:10px;min-width:0;padding:15px}
+#map{width:100%;height:clamp(470px,68vh,830px);display:block;margin:12px 0;background:#fafcfc;border:1px solid #dae5e5;cursor:grab;touch-action:none}
+#map:active{cursor:grabbing}path{vector-effect:non-scaling-stroke;fill:none}svg text{paint-order:stroke;stroke:white;stroke-width:4px;stroke-linejoin:round;font:600 13px Consolas,monospace}
+#layers{display:flex;gap:8px 12px;flex-wrap:wrap;margin-top:8px}label{cursor:pointer;white-space:nowrap}input[type=checkbox]{vertical-align:middle;accent-color:#116862;margin:0 4px 0 0}
+.swatch{display:inline-block;vertical-align:middle;width:16px;border-bottom:3px solid;margin-right:4px}
+#detail{border-top:1px solid #dee7e7;margin-top:10px;padding-top:10px}
+#nums{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:10px 0}#nums div{padding:9px;background:#eff6f5;border-radius:6px}b{font:600 19px Consolas,monospace;display:block;margin-top:5px}#source,#hint{overflow-wrap:anywhere;white-space:pre-line}#hint{background:#fff5e7;border-left:3px solid #c97a31;padding:9px 11px;margin:10px 0}
+#list{max-height:265px;overflow:auto;margin-top:8px;border-top:1px solid #dce5e5}
+#list button{display:flex;justify-content:space-between;text-align:left;width:100%;gap:5px;border:none;border-radius:0;border-bottom:1px solid #e0e9e9;padding:8px 5px;font-size:13px;overflow-wrap:anywhere}
+#list button span{color:#4d6c74;text-align:right}#list button:hover,#list button.mark{background:#e3f4ef;color:#065b51}
+#query{width:100%;cursor:text}#reason{width:100%;margin-bottom:7px}#name{overflow-wrap:anywhere}#prev,#next{font-size:17px;padding:1px 11px}.pick{cursor:pointer}
+@media(max-width:980px){article{grid-template-columns:1fr}main{padding:10px}section,aside{padding:11px}#map{height:55vh;min-height:330px}nav{gap:5px}button,a{padding:5px 8px}#list{max-height:215px}}
+</style>
+<main>
+<header><div><small id="head"></small><h1>整楼合并去重</h1></div><span>已自检 · 待人工验收</span></header>
+<nav id="tabs"></nav>
+<section>
+<div class="row"><div class="tools"><button id="fit">全图</button><button id="focus">聚焦</button><button id="raw">仅看墙</button><button id="plus">＋</button><button id="minus">－</button></div><small id="title">整楼平面 · 全局 mm</small></div>
+<div id="layers"></div>
+<svg id="map" role="img" aria-label="整楼合并平面" xmlns="http://www.w3.org/2000/svg"><g id="world"><g id="base"></g><g id="overlay"></g></g><g id="labels" pointer-events="none"></g></svg>
+<p id="caption" class="sub"></p>
+</section>
+<aside><div class="row"><h2 id="name"></h2><div class="tools"><button id="prev" aria-label="上一条">‹</button><button id="next" aria-label="下一条">›</button></div></div>
+<div id="detail"><div id="nums"></div><p id="source"></p><p id="hint"></p></div>
+<select id="reason" aria-label="按类别筛选"></select><input type="search" id="query" placeholder="查墙跑、构件、编号或尺寸" aria-label="查墙跑、构件、编号或尺寸">
+<div id="list"></div><small id="count"></small>
+</aside></article>
+<footer><a href="model.json">合并模型</a><a href="dedupe.json">去重决定</a><a href="report.json">批次记录</a><a href="demo.json">手算用例</a></footer>
+<p id="note" class="sub"></p></main>
+<script>
+const data=/*DATA*/, $=s=>document.querySelector(s), map=$('#map'), rpt=data.report, MODEL=data.model;
+const COMPS=MODEL.components, RUNS=MODEL.wall_runs, DEC=data.decisions, BYID=Object.fromEntries(COMPS.map(c=>[c.component_id,c]));
+const catName={wall_segment:'墙段',wall_lintel:'过梁',wall_sill:'窗下墙',door:'门',window:'窗',curtain_wall:'幕墙带',curtain_panel:'幕墙分格',stair:'楼梯',stair_flight:'梯段',stair_landing:'平台',railing:'栏杆'};
+const catColor={wall_segment:'#6da79a',wall_lintel:'#9ec9b8',wall_sill:'#b8d8cb',door:'#c96b16',window:'#0c7484',curtain_wall:'#116862',curtain_panel:'#4fa79d',stair:'#8a5a1f',stair_flight:'#e0a05a',stair_landing:'#2b8fa3',railing:'#7a4a12'};
+const groups={runs:RUNS,components:COMPS,dedupe:DEC,demo:data.demo};
+const labels={runs:'墙跑',components:'构件',dedupe:'去重',demo:'手算'};
+const layers={wall:['墙段','#6da79a'],fill:['补洞','#9ec9b8'],open:['门窗','#c96b16'],curtain:['幕墙','#116862'],stair:['楼梯','#e0a05a'],rail:['栏杆','#7a4a12'],id:['编号','#264e61']};
+let mode='components',chosen,filtered=[],raw=false,scale=1,cx=0,cy=0,grip,dragged=false;
+const fmt=n=>Number(Number(n).toFixed(3));
+$('#head').textContent='CAD2BIM　/　P19　·　'+rpt.case_key+'　'+rpt.storey_id+' 围护 + F1–F3 楼梯';
+$('#note').textContent='只读 P18/P17/P16/P15；墙段+过梁+窗下墙围合门窗洞，O002 并入幕墙不再单独生成，5 扇带内门保留，6 个未决洞口不补。未生成 IFC，未读参考模型。';
+const line=p=>'M'+p.map(([x,y])=>x+' '+(-y)).join(' L');
+function draw(paths,color,width=1,dash='',fill='none',attr=''){if(!paths||!paths.length)return '';return '<path d="'+paths.map(line).join(' ')+'" stroke="'+color+'" stroke-width="'+width+'" stroke-dasharray="'+(dash||'none')+'" style="fill:'+fill+'" '+attr+'/>'}
+const box=p=>[[p[0],p[1]],[p[2],p[1]],[p[2],p[3]],[p[0],p[3]],[p[0],p[1]]];
+const on=k=>$('#l_'+k).checked;
+Object.entries(layers).forEach(([k,[name,color]])=>{const l=document.createElement('label');l.innerHTML='<input type="checkbox" id="l_'+k+'" checked><i class="swatch" style="border-color:'+color+';border-bottom-style:'+(k==='rail'?'dashed':'solid')+'"></i>'+name;$('#layers').append(l);l.onchange=renderMap});
+Object.entries(labels).forEach(([key,name])=>{const btn=document.createElement('button');btn.id=key;btn.textContent=name+' '+groups[key].length;btn.onclick=()=>switchTo(key);$('#tabs').append(btn)});
+function bandRect(b){const d=b.thickness_mm/2;return b.vertical?[[b.plane_mm-d,b.u0_mm],[b.plane_mm+d,b.u0_mm],[b.plane_mm+d,b.u1_mm],[b.plane_mm-d,b.u1_mm],[b.plane_mm-d,b.u0_mm]]:[[b.u0_mm,b.plane_mm-d],[b.u1_mm,b.plane_mm-d],[b.u1_mm,b.plane_mm+d],[b.u0_mm,b.plane_mm+d],[b.u0_mm,b.plane_mm-d]]}
+function panelRect(p,b){const d=b.thickness_mm/2;return b.vertical?[[b.plane_mm-d,p.u0_mm],[b.plane_mm+d,p.u0_mm],[b.plane_mm+d,p.u1_mm],[b.plane_mm-d,p.u1_mm],[b.plane_mm-d,p.u0_mm]]:[[p.u0_mm,b.plane_mm-d],[p.u1_mm,b.plane_mm-d],[p.u1_mm,b.plane_mm+d],[p.u0_mm,b.plane_mm+d],[p.u0_mm,b.plane_mm-d]]}
+function flightRect(c){return [[c.start_mm[0],c.y0_mm],[c.end_mm[0],c.y0_mm],[c.end_mm[0],c.y1_mm],[c.start_mm[0],c.y1_mm],[c.start_mm[0],c.y0_mm]]}
+function compMark(c,big){
+ if(c.category==='wall_segment')return draw([c.profile_mm],'#6da79a',big?2.6:1.1,'','#e4f2ee','class="pick" data-c="'+c.component_id+'"');
+ if(c.category==='wall_lintel'||c.category==='wall_sill')return draw([c.profile_mm],'#5d9d86',big?2.4:1.1,'','#d9efe6','class="pick" data-c="'+c.component_id+'"');
+ if(c.category==='door')return draw([c.profile_mm],'#a9530b',big?2.6:1.6,'','#f3d3b0','class="pick" data-c="'+c.component_id+'"');
+ if(c.category==='window')return draw([c.profile_mm],'#0c7484',big?2.6:1.6,'','#bfe3e8','class="pick" data-c="'+c.component_id+'"');
+ if(c.category==='curtain_wall')return draw([bandRect(c)],'#0b4f4a',big?3:2,'','#dff1ea88','class="pick" data-c="'+c.component_id+'"');
+ if(c.category==='curtain_panel'){const b=BYID[c.parent_id];return b?draw([panelRect(c,b)],c.role==='door_glass'?'#c98a3c':c.role==='window_glass'?'#2b8fa3':'#4fa79d',1.4,'','none','class="pick" data-c="'+c.component_id+'"'):''}
+ if(c.category==='stair_flight')return draw([flightRect(c)],'#c96b16',big?2.6:1.8,'','#f7e2c988','class="pick" data-c="'+c.component_id+'"');
+ if(c.category==='stair_landing')return draw([box([c.x0_mm,c.y0_mm,c.x1_mm,c.y1_mm])],'#0c7484',big?2.6:1.6,'','#d6eef288','class="pick" data-c="'+c.component_id+'"');
+ if(c.category==='railing')return draw([c.path.map(p=>[p[0],p[1]])],c.kind==='terrace_guard'?'#7a4a12':'#2f6f7e',big?3:2,'4 3','none','class="pick" data-c="'+c.component_id+'"');
+ return ''}
+function baseMap(){return COMPS.filter(c=>c.category==='wall_segment').map(c=>draw([c.profile_mm],'#b9d4cb',1,'','#eef6f2')).join('')}
+function overlay(){if(raw)return '';let s='';
+ if(on('wall'))s+=COMPS.filter(c=>c.category==='wall_segment').map(c=>compMark(c,false)).join('');
+ if(on('fill'))s+=COMPS.filter(c=>c.category==='wall_lintel'||c.category==='wall_sill').map(c=>compMark(c,false)).join('');
+ if(on('open'))s+=COMPS.filter(c=>c.category==='door'||c.category==='window').map(c=>compMark(c,false)).join('');
+ if(on('curtain'))s+=COMPS.filter(c=>c.category==='curtain_wall').map(c=>compMark(c,false)).join('')+COMPS.filter(c=>c.category==='curtain_panel').map(c=>compMark(c,false)).join('');
+ if(on('stair'))s+=COMPS.filter(c=>c.category==='stair_flight'||c.category==='stair_landing').map(c=>compMark(c,false)).join('');
+ if(on('rail'))s+=COMPS.filter(c=>c.category==='railing').map(c=>compMark(c,false)).join('');
+ if(chosen&&chosen.category)s+=compMark(chosen,true);
+ return s}
+function bounds(){const pts=[];COMPS.forEach(c=>{if(c.profile_mm&&c.category!=='stair_flight')pts.push(...c.profile_mm);if(c.category==='curtain_wall')pts.push(...bandRect(c));if(c.category==='stair_flight')pts.push(...flightRect(c));if(c.category==='stair_landing')pts.push(...box([c.x0_mm,c.y0_mm,c.x1_mm,c.y1_mm]));if(c.category==='railing')c.path.forEach(p=>pts.push([p[0],p[1]]))});return pts}
+function fit(points){const pts=points.filter(p=>p&&p.length>=2);if(!pts.length)return;let xs=pts.map(p=>p[0]),ys=pts.map(p=>p[1]),x=Math.min(...xs),u=Math.max(...xs),y=Math.min(...ys),v=Math.max(...ys);cx=(x+u)/2;cy=(y+v)/2;scale=.85*Math.min(map.clientWidth/Math.max(u-x,500),map.clientHeight/Math.max(v-y,500));move()}
+function overall(){fit(bounds())}
+function focus(){if(!chosen)return;const pts=[];if(chosen.profile_mm)pts.push(...chosen.profile_mm);if(chosen.category==='curtain_wall')pts.push(...bandRect(chosen));if(chosen.category==='stair_flight')pts.push(...flightRect(chosen));if(chosen.category==='stair_landing')pts.push(...box([chosen.x0_mm,chosen.y0_mm,chosen.x1_mm,chosen.y1_mm]));if(chosen.path)chosen.path.forEach(p=>pts.push([p[0],p[1]]));if(pts.length)fit(pts)}
+function move(){let X=map.clientWidth/2-cx*scale,Y=map.clientHeight/2+cy*scale;$('#world').setAttribute('transform','translate('+X+' '+Y+') scale('+scale+')');let tag=$('#labels');tag.replaceChildren();if(!chosen||raw||!on('id'))return;let p=null;if(chosen.profile_mm)p=chosen.profile_mm[0];else if(chosen.category==='curtain_wall')p=[chosen.u0_mm,chosen.plane_mm];else if(chosen.category==='stair_landing')p=[chosen.x0_mm,chosen.y0_mm];else if(chosen.path)p=chosen.path[0];if(!p)return;const el=document.createElementNS('http://www.w3.org/2000/svg','text');el.setAttribute('x',X+scale*p[0]+9);el.setAttribute('y',Y-scale*p[1]-9);el.setAttribute('fill','#153b48');el.textContent=modeName(chosen);tag.append(el)}
+function modeName(e){if(mode==='runs')return e.run_id+' · '+e.length_mm+' mm';if(mode==='dedupe')return e.opening_id+' · '+e.kind;if(mode==='demo')return e.id+' · '+e.title;if(mode==='components')return e.component_id+' · '+(catName[e.category]||e.category);return e.component_id}
+function renderMap(){$('#base').innerHTML=baseMap();$('#overlay').innerHTML=overlay();move();$('#raw').textContent=raw?'恢复合并':'仅看墙';$('#raw').setAttribute('aria-pressed',raw);$('#caption').textContent=raw?'只保留 P15 墙段底图。':'绿色墙段，浅绿补洞，棕色门，青色窗，深青幕墙带，橙色梯段，棕色露台栏杆；点击构件查看合并与去重证据。'}
+function details(e){$('#name').textContent=modeName(e);$('#nums').replaceChildren();const stat=(key,num,unit='mm')=>{let a=document.createElement('div'),b=document.createElement('b');a.textContent=key;b.textContent=num===null||num===undefined?'—':fmt(num)+' '+unit;a.append(b);$('#nums').append(a)};let src=[],hint='';
+ if(mode==='runs'){stat('长度',e.length_mm);stat('体积',e.volume_m3,'m³');stat('净面积',e.net_area_mm2/1e6,'m²');stat('洞口',e.opening_area_mm2/1e6,'m²');src.push('楼层　F2','标高　'+fmt(e.z0_mm)+' → '+fmt(e.z1_mm),'墙段　'+e.segment_ids.join('、'),'补洞　'+(e.infill_ids.join('、')||'无'),'门窗　'+(e.opening_ids.join('、')||'无'));hint='墙段、过梁、窗下墙共享同一墙跑父级；未决洞口不补。'}
+ else if(mode==='dedupe'){src.push('类型　'+e.kind,'洞口　'+e.opening_id,'幕墙带　'+(e.band_id||'无'));hint=e.note}
+ else if(mode==='demo'){src.push('预期　'+JSON.stringify(e.expect));hint=e.note}
+ else if(mode==='components'){const c=e;const t=catName[c.category]||c.category;src.push('类别　'+t,'楼层　'+c.storey_id,'父级　'+(c.parent_id||'无'));
+  if(c.code)src.push('编号　'+c.code);if(c.width_mm)src.push('宽　'+fmt(c.width_mm)+'　高 '+(c.height_mm?fmt(c.height_mm):'—'));
+  if(c.z0_mm!==undefined)src.push('Z　'+fmt(c.z0_mm)+' → '+fmt(c.z1_mm));
+  if(c.area_m2!==undefined)src.push('面积　'+fmt(c.area_m2)+' m²');if(c.volume_m3!==undefined)src.push('体积　'+fmt(c.volume_m3)+' m³');
+  if(c.category==='curtain_wall')src.push('立面　'+c.facade+'　分格 '+c.panel_count+' 块　玻璃 '+fmt(c.glass_area_m2)+' m²','范围　u '+fmt(c.u0_mm)+' → '+fmt(c.u1_mm));
+  if(c.category==='curtain_panel')src.push('用途　'+c.role+'　关联 '+(c.opening_ids.join('、')||'无'));
+  if(c.category==='stair')src.push('楼层　'+c.lower_storey+' → '+c.upper_storey+'　'+c.risers+' 级');
+  if(c.category==='stair_flight')src.push('水平长　'+fmt(c.run_mm)+'　宽 '+fmt(c.width_mm)+'　'+c.risers+' 级');
+  if(c.category==='stair_landing')src.push('平台　'+fmt(c.width_mm)+'×'+fmt(c.depth_mm));
+  if(c.category==='railing')src.push('类型　'+(c.kind==='stair_handrail'?'楼梯扶手':'露台栏杆'),'净高　'+fmt(c.height_mm)+'　顶 '+fmt(c.z_top_mm),'立杆　'+c.posts+' 根');
+  hint=c.category==='window'&&c.opening_id==='O002'?'该窗已并入 CW01，不应出现在普通窗列表。':'合并后只保留一处；父级关系与来源见 model.json。'}
+ $('#source').textContent=src.join('\n');$('#hint').textContent=hint}
+function pick(e,zoom=true){chosen=e;details(e);renderMap();if(zoom)focus();const nodes=$('#list').children;for(const b of nodes)b.classList.toggle('mark',b.dataset.i===String(filtered.indexOf(e)));const el=$('#list .mark');if(el)$('#list').scrollTop=el.offsetTop-$('#list').offsetTop-60}
+function reasonOf(e){if(mode==='runs')return 'F2 墙跑';if(mode==='components')return catName[e.category]||e.category;if(mode==='dedupe')return e.kind;return '手算'}
+function list(){const val=$('#query').value.trim().toLowerCase(),why=$('#reason').value;filtered=groups[mode].filter(e=>(!why||reasonOf(e)===why)&&(!val||JSON.stringify(e).toLowerCase().includes(val)));const el=$('#list');el.replaceChildren();$('#count').textContent='当前 '+filtered.length+' / '+groups[mode].length+' 条';filtered.forEach((e,i)=>{let btn=document.createElement('button'),s=document.createElement('span');btn.dataset.i=i;btn.textContent=modeName(e);s.textContent=mode==='runs'?e.segment_ids.length+' 段':mode==='components'?(catName[e.category]||''):mode==='dedupe'?(e.opening_id||''):'手算';btn.append(s);btn.onclick=()=>pick(e);el.append(btn)});if(filtered.length)pick(filtered[0],false);else{chosen=null;$('#name').textContent='无匹配记录';for(let id of ['#nums','#source','#hint'])$(id).textContent='';renderMap()}}
+function switchTo(k){mode=k;raw=false;$('#query').value='';$('#reason').replaceChildren(new Option('全部类别',''));const choices=new Set(groups[k].map(reasonOf));for(const why of choices)$('#reason').add(new Option(why,why));$('#reason').hidden=!choices.size;for(const b of document.querySelectorAll('nav button'))b.setAttribute('aria-pressed',b.id===mode);list();overall()}
+$('#query').oninput=list;$('#reason').onchange=list;$('#fit').onclick=overall;$('#focus').onclick=focus;$('#raw').onclick=()=>{raw=!raw;renderMap()};
+for(let [id,step] of [['#prev',-1],['#next',1]])$(id).onclick=()=>{if(filtered.length)pick(filtered[(filtered.indexOf(chosen)+step+filtered.length)%filtered.length])};
+function zoom(f,x=0,y=0){let old=scale;scale=Math.min(4,Math.max(.004,scale*f));cx+=x*(1/old-1/scale);cy-=y*(1/old-1/scale);move()}
+$('#plus').onclick=()=>zoom(1.5);$('#minus').onclick=()=>zoom(1/1.5);
+map.onwheel=e=>{e.preventDefault();const b=map.getBoundingClientRect();zoom(e.deltaY>0?.8:1.25,e.clientX-b.left-b.width/2,e.clientY-b.top-b.height/2)};
+map.onpointerdown=e=>{grip=[e.clientX,e.clientY,cx,cy,e.target.dataset.c];dragged=false;map.setPointerCapture(e.pointerId)};
+map.onpointermove=e=>{if(!grip)return;let x=e.clientX-grip[0],y=e.clientY-grip[1];if(Math.hypot(x,y)>4)dragged=true;cx=grip[2]-x/scale;cy=grip[3]+y/scale;move()};
+map.onpointerup=()=>{if(!grip)return;const key=grip[4];grip=null;if(dragged||!key)return;const hit=BYID[key];if(hit){if(mode!=='components')switchTo('components');pick(hit)}};
+map.onpointercancel=()=>grip=null;window.onresize=move;switchTo('components');
+</script></html>

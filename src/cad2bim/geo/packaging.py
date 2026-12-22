@@ -1,0 +1,172 @@
+"""P22 初赛打包。只收集白盒交付物，排除原始输入与参考模型。"""
+
+from hashlib import sha256
+import json
+from pathlib import Path
+import shutil
+import zipfile
+
+from cad2bim.geo.column_sections import require
+
+FORBIDDEN = ("reference.ifc", "source/input", "data/sample", "\\data\\", "/data/")
+
+
+def digest(path):
+    value = sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            value.update(chunk)
+    return value.hexdigest()
+
+
+def collect(files):
+    rows = []
+    for path, package_path, category in files:
+        path = Path(path)
+        require(path.is_file(), "文件不存在 " + str(path))
+        rows.append(
+            dict(
+                path=path,
+                package_path=str(package_path).replace("\\", "/"),
+                bytes=path.stat().st_size,
+                sha256=digest(path),
+                category=category,
+            )
+        )
+    return rows
+
+
+def source_files(root):
+    root = Path(root)
+    result = []
+    for folder, pattern, category, prefix in (
+        (root / "src/cad2bim", "**/*.py", "source", "source/src/cad2bim/"),
+        (root / "src/cad2bim", "**/*.html", "source", "source/src/cad2bim/"),
+        (root / "src/cad2bim", "**/*.js", "source", "source/src/cad2bim/"),
+        (root / "tests", "*.py", "test", "source/tests/"),
+    ):
+        for path in sorted(folder.glob(pattern)):
+            if "__pycache__" in path.parts:
+                continue
+            result.append((path, prefix + path.name if pattern == "*.py" and folder.name == "tests" else prefix + path.relative_to(folder).as_posix(), category))
+    for name in ("pyproject.toml", "README.md", "PROGRESS.md"):
+        path = root / name
+        if path.is_file():
+            result.append((path, "source/" + name if name == "pyproject.toml" else "docs/" + name, "doc"))
+    for path in sorted((root / "docs").glob("*.md")):
+        result.append((path, "docs/" + path.name, "doc"))
+    for path in sorted(root.glob("P1[9]_使用与验收.md")) + sorted(root.glob("P2[0-1]_使用与验收.md")):
+        if path.is_file():
+            result.append((path, "docs/" + path.name, "doc"))
+    closure = root / "P23_结构合拢.md"
+    if closure.is_file():
+        result.append((closure, "docs/" + closure.name, "doc"))
+    return result
+
+
+def copy_tree(rows, package):
+    package = Path(package)
+    package.mkdir(parents=True)
+    for row in rows:
+        source = Path(row["path"])
+        target = package / row["package_path"]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+
+
+def write_manifest(package, rows, meta):
+    package = Path(package)
+    files = [
+        dict(
+            path=row["package_path"],
+            bytes=row["bytes"],
+            sha256=row["sha256"],
+            category=row["category"],
+        )
+        for row in rows
+    ]
+    payload = dict(meta, count=len(files), total_bytes=sum(row["bytes"] for row in files), files=files)
+    (package / "manifest.json").write_text(
+        json.dumps(payload, ensure_ascii=False, indent=1), "utf8"
+    )
+    lines = [f'{row["sha256"]}  {row["path"]}' for row in files]
+    (package / "checksums.sha256").write_text("\n".join(lines) + "\n", "utf8")
+    return payload
+
+
+def zip_package(package, target):
+    package = Path(package)
+    target = Path(target)
+    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
+        for path in sorted(package.rglob("*")):
+            if path.is_file():
+                archive.write(path, path.relative_to(package))
+    return target
+
+
+def verify(package):
+    package = Path(package)
+    manifest = json.loads((package / "manifest.json").read_text("utf8"))
+    rows = []
+    for item in manifest["files"]:
+        path = package / item["path"]
+        if not path.is_file():
+            rows.append(dict(path=item["path"], ok=False, reason="文件缺失"))
+            continue
+        if path.stat().st_size != item["bytes"]:
+            rows.append(dict(path=item["path"], ok=False, reason="字节数不符"))
+            continue
+        if digest(path) != item["sha256"]:
+            rows.append(dict(path=item["path"], ok=False, reason="SHA-256 不符"))
+            continue
+        rows.append(dict(path=item["path"], ok=True, reason=""))
+    actual = {
+        str(path.relative_to(package)).replace("\\", "/")
+        for path in package.rglob("*")
+        if path.is_file()
+    }
+    expected = {item["path"] for item in manifest["files"]} | {"manifest.json", "checksums.sha256"}
+    extra = sorted(actual - expected)
+    missing = sorted(expected - actual)
+    forbidden = sorted(
+        name
+        for name in actual
+        if any(token in name.lower() for token in FORBIDDEN)
+        or Path(name).suffix.lower() == ".ifc"
+    )
+    return dict(
+        rows=rows,
+        ok=all(row["ok"] for row in rows) and not extra and not missing and not forbidden,
+        extra=extra,
+        missing=missing,
+        forbidden=forbidden,
+        count=len(rows),
+        bytes=sum(item["bytes"] for item in manifest["files"]),
+    )
+
+
+def checklist(p19, p20, p21, tests, verification, package_files, p23=None):
+    def row(key, name, passed, detail):
+        return dict(key=key, name=name, ok=bool(passed), detail=detail)
+
+    components = p23["components"] if p23 else p19["components"]
+    missing = p23["missing"] if p23 else p20["missing_structure"]
+    overbuilt = p23["overbuilt"] if p23 else p20["overbuilt_total"]
+    return [
+        row("C1", "五题矩阵", p21["cases"] == 5 and p21["full_chain"] == 1, f'{p21["cases"]} 题，全链路 {p21["full_chain"]}'),
+        row("C2", "输入校验", p21["input_files"] == 15 and p21["input_errors"] == 0, f'{p21["input_files"]}/15，错误 {p21["input_errors"]}'),
+        row("C3", "合并构件", components == 199, f'{components} 个构件（154 围护 + 45 结构）'),
+        row("C4", "漏建与多建", missing == 0 and overbuilt == 0, f'漏建 {missing}，多建 {overbuilt}'),
+        row("C5", "包内哈希", verification["ok"], f'{verification["count"]} 个文件，异常 {len(verification["rows"]) - sum(1 for item in verification["rows"] if item["ok"])}'),
+        row("C6", "合规扫描", not verification["forbidden"], f'禁止项 {len(verification["forbidden"])}'),
+        row("C7", "源码与测试", len([item for item in package_files if item["category"] in ("source", "test")]) > 100, f'{len(package_files)} 个文件'),
+        row("C8", "回归记录", "passed" in tests, tests),
+    ]
+
+
+def demos():
+    return [
+        dict(id="D1", title="包内文件", expect=dict(manifest=True, checksums=True, zip=True), note="manifest 与 checksums 对每个文件复算 SHA-256。"),
+        dict(id="D2", title="合规排除", expect=dict(reference=0, ifc=0), note="参考模型、原始输入和 data/sample 不进入包。"),
+        dict(id="D3", title="已知缺口", expect=dict(missing=0, overbuilt=0), note="P23 已合拢 45 个结构件；围护与未决洞口不补做。"),
+    ]

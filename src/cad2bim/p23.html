@@ -1,0 +1,74 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>P23 · 结构合拢 3D 验收</title>
+<style>
+*{box-sizing:border-box}html,body{margin:0;height:100%;overflow:hidden;background:#eef3f3;color:#19383f;font:14px/1.6 "Microsoft YaHei",sans-serif}
+#c{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:grab}#c:active{cursor:grabbing}
+#panel{position:fixed;top:16px;left:16px;width:292px;max-height:calc(100% - 32px);overflow:auto;background:#ffffffef;border:1px solid #cddedd;border-radius:12px;padding:14px;box-shadow:0 8px 28px #1d3b3b22}
+h1{font-size:19px;margin:0}h2{font-size:13px;margin:14px 0 6px;color:#516d75;font-weight:600}p{margin:0}small{color:#516d75;font-size:12px}
+header{display:flex;justify-content:space-between;align-items:flex-start;gap:8px}.tag{background:#d1e9e3;color:#125951;padding:3px 9px;border-radius:20px;font-size:12px;white-space:nowrap}
+#stats{display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;margin:10px 0}#stats div{background:#eff6f5;border-radius:7px;padding:7px 9px}#stats b{display:block;font:600 17px Consolas,monospace}
+button{border:1px solid #c9d7d9;background:#fff;border-radius:6px;padding:4px 8px;font:inherit;font-size:12px;cursor:pointer}button:hover{border-color:#128477}button[aria-pressed=true]{background:#105b58;color:#fff;border-color:#105b58}
+.views{display:flex;gap:5px;flex-wrap:wrap}.layers{display:grid;gap:4px}label{display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer}input[type=checkbox]{accent-color:#116862}
+.sw{width:13px;height:13px;border-radius:3px;display:inline-block}.count{margin-left:auto;color:#516d75;font:11px Consolas,monospace}
+input[type=range]{width:100%;accent-color:#116862}
+#hint{position:fixed;bottom:14px;left:16px;color:#516d75;font-size:12px;background:#ffffffd9;padding:5px 9px;border-radius:6px;border:1px solid #d5e3e2}
+#legend{position:fixed;right:16px;bottom:14px;background:#ffffffd9;border:1px solid #d5e3e2;border-radius:8px;padding:8px 10px;font-size:12px;display:grid;gap:3px}
+#legend span{display:flex;align-items:center;gap:6px}
+@media(max-width:720px){#panel{width:auto;right:16px;max-height:46%;}#legend{display:none}}
+</style>
+<canvas id="c"></canvas>
+<div id="panel">
+<header><div><small>CAD2BIM · P23 结构合拢</small><h1>结构合拢 3D 验收</h1></div><span class="tag">已自检</span></header>
+<div id="stats"><div>模型构件<b id="n"></b></div><div>独立几何<b id="s"></b></div><div>三角面<b id="t"></b></div></div>
+<h2>视角</h2><div class="views"><button id="iso" aria-pressed="true">轴测</button><button id="top">俯视</button><button id="south">南立面</button><button id="east">东立面</button><button id="reset">重置</button></div>
+<h2>构件图层</h2><div class="layers" id="layers"></div>
+<div class="views" style="margin-top:8px"><button id="all">全部</button><button id="onlyWall">仅墙</button><button id="onlyStair">仅楼梯</button><button id="onlyStruct">仅结构</button></div>
+<h2>剖切高度 <span id="cutLabel" style="font:12px Consolas,monospace"></span></h2><input id="cut" type="range" step="50">
+<p><small>拖动旋转 · 滚轮缩放 · 右键/Shift 拖动平移 · 双击重置</small></p>
+</div>
+<div id="hint">P19 围护与楼梯 154 + P11–P13 结构 45 = 199 个构件；屋面按 RF 10500 原标高保留待核，默认隐藏，可勾选查看。</div>
+<div id="legend"></div>
+<script id="data" type="application/json">/*DATA*/</script>
+<script>
+const data=JSON.parse(document.getElementById('data').textContent), $=s=>document.querySelector(s);
+const canvas=$('#c'), gl=canvas.getContext('webgl2',{antialias:true});
+if(!gl){document.body.innerHTML='<p style="padding:20px">当前浏览器不支持 WebGL2。</p>'}
+$('#n').textContent=data.components;$('#s').textContent=data.solids;$('#t').textContent=data.triangles.toLocaleString();
+const [x0,y0,z0,x1,y1,z1]=data.bbox;
+let target=[(x0+x1)/2,(y0+y1)/2,(z0+z1)/2], yaw=-38*Math.PI/180, pitch=26*Math.PI/180;
+let radius=Math.max(x1-x0,y1-y0,z1-z0)*1.15, dragging=null, last=null;
+const vis=Object.fromEntries(data.categories.map(c=>[c.key,true]));vis.roof=false;
+const hex=c=>'#'+c.map(v=>Math.round(v*255).toString(16).padStart(2,'0')).join('');
+data.categories.forEach(c=>{const l=document.createElement('label');l.innerHTML='<input type="checkbox" '+(vis[c.key]?'checked':'')+' data-k="'+c.key+'"><i class="sw" style="background:'+hex(c.color)+'"></i>'+c.name+'<span class="count">'+c.components+'</span>';$('#layers').append(l);l.querySelector('input').onchange=e=>{vis[c.key]=e.target.checked;draw()};const g=document.createElement('span');g.innerHTML='<i class="sw" style="background:'+hex(c.color)+'"></i>'+c.name;const tag=document.createElement('span');$('#legend').append(g)});
+function vs(){return `#version 300 es
+in vec3 aPos;in vec3 aNormal;in vec3 aColor;uniform mat4 uMVP;out vec3 vColor;out vec3 vNormal;out vec3 vWorld;
+void main(){gl_Position=uMVP*vec4(aPos,1.0);vColor=aColor;vNormal=aNormal;vWorld=aPos;}`}
+function fs(){return `#version 300 es
+precision highp float;in vec3 vColor;in vec3 vNormal;in vec3 vWorld;uniform float uClip;out vec4 outColor;
+void main(){if(vWorld.z>uClip)discard;vec3 n=normalize(vNormal);float l=0.46+0.54*abs(dot(n,normalize(vec3(0.4,0.6,0.7))));outColor=vec4(vColor*l,1.0);}`}
+function sh(type,src){const s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(s));return s}
+const prog=gl.createProgram();gl.attachShader(prog,sh(gl.VERTEX_SHADER,vs()));gl.attachShader(prog,sh(gl.FRAGMENT_SHADER,fs()));gl.linkProgram(prog);gl.useProgram(prog);
+const buf=(name,data)=>{const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(data),gl.STATIC_DRAW);const loc=gl.getAttribLocation(prog,name);gl.enableVertexAttribArray(loc);gl.vertexAttribPointer(loc,3,gl.FLOAT,false,0,0)};
+buf('aPos',data.positions);buf('aNormal',data.normals);buf('aColor',data.colors);
+const uMVP=gl.getUniformLocation(prog,'uMVP'),uClip=gl.getUniformLocation(prog,'uClip');
+function perspective(fov,aspect,near,far){const f=1/Math.tan(fov/2),nf=1/(near-far);return new Float32Array([f/aspect,0,0,0,0,f,0,0,0,0,(far+near)*nf,-1,0,0,2*far*near*nf,0])}
+function lookAt(eye,center,up){let zx=eye[0]-center[0],zy=eye[1]-center[1],zz=eye[2]-center[2];let l=Math.hypot(zx,zy,zz)||1;zx/=l;zy/=l;zz/=l;let xx=up[1]*zz-up[2]*zy,xy=up[2]*zx-up[0]*zz,xz=up[0]*zy-up[1]*zx;l=Math.hypot(xx,xy,xz)||1;xx/=l;xy/=l;xz/=l;let yx=zy*xz-zz*xy,yy=zz*xx-zx*xz,yz=zx*xy-zy*xx;return new Float32Array([xx,yx,zx,0,xy,yy,zy,0,xz,yz,zz,0,-(xx*eye[0]+xy*eye[1]+xz*eye[2]),-(yx*eye[0]+yy*eye[1]+yz*eye[2]),-(zx*eye[0]+zy*eye[1]+zz*eye[2]),1])}
+function mul(a,b){const o=new Float32Array(16);for(let c=0;c<4;c++)for(let r=0;r<4;r++){let s=0;for(let k=0;k<4;k++)s+=a[k*4+r]*b[c*4+k];o[c*4+r]=s}return o}
+function camera(){const cp=Math.cos(pitch),sp=Math.sin(pitch),cy=Math.cos(yaw),sy=Math.sin(yaw);return [target[0]+radius*cp*sy,target[1]-radius*cp*cy,target[2]+radius*sp]}
+function resize(){const d=Math.min(devicePixelRatio||1,2);canvas.width=innerWidth*d;canvas.height=innerHeight*d;gl.viewport(0,0,canvas.width,canvas.height)}
+function draw(){resize();const eye=camera();const mvp=mul(perspective(42*Math.PI/180,canvas.width/canvas.height,50,300000),lookAt(eye,target,[0,0,1]));gl.clearColor(0.933,0.953,0.953,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);gl.enable(gl.DEPTH_TEST);gl.uniformMatrix4fv(uMVP,false,mvp);gl.uniform1f(uClip,parseFloat($('#cut').value));data.categories.forEach(c=>{if(!vis[c.key]||!c.count)return;gl.drawArrays(gl.TRIANGLES,c.start,c.count)})}
+const cut=$('#cut');cut.min=Math.floor(z0-300);cut.max=Math.ceil(z1+300);cut.value=cut.max;$('#cutLabel').textContent=Math.round(cut.value)+' mm';cut.oninput=()=>{$('#cutLabel').textContent=Math.round(cut.value)+' mm';draw()};
+function setView(k){if(k==='iso'){yaw=-38*Math.PI/180;pitch=26*Math.PI/180}if(k==='top'){yaw=0;pitch=88*Math.PI/180}if(k==='south'){yaw=0;pitch=5*Math.PI/180}if(k==='east'){yaw=Math.PI/2;pitch=5*Math.PI/180}radius=Math.max(x1-x0,y1-y0,z1-z0)*1.15;draw()}
+['iso','top','south','east'].forEach(k=>$('#'+k).onclick=()=>{setView(k);document.querySelectorAll('.views button').forEach(b=>b.setAttribute('aria-pressed',b.id===k))});
+$('#reset').onclick=()=>{target=[(x0+x1)/2,(y0+y1)/2,(z0+z1)/2];setView('iso')};
+$('#all').onclick=()=>{data.categories.forEach(c=>{vis[c.key]=true;document.querySelector('[data-k="'+c.key+'"]').checked=true});draw()};
+$('#onlyWall').onclick=()=>{data.categories.forEach(c=>{vis[c.key]=c.key==='wall'||c.key==='wall_fill';document.querySelector('[data-k="'+c.key+'"]').checked=vis[c.key]});draw()};
+$('#onlyStair').onclick=()=>{data.categories.forEach(c=>{vis[c.key]=['stair','landing','railing'].includes(c.key);document.querySelector('[data-k="'+c.key+'"]').checked=vis[c.key]});draw()};
+$('#onlyStruct').onclick=()=>{data.categories.forEach(c=>{vis[c.key]=['column','beam','slab','foundation','roof','step','gable'].includes(c.key);document.querySelector('[data-k="'+c.key+'"]').checked=vis[c.key]});draw()};
+canvas.onpointerdown=e=>{dragging=e.button===0&&!e.shiftKey?'rotate':'pan';last=[e.clientX,e.clientY];canvas.setPointerCapture(e.pointerId)};
+canvas.onpointermove=e=>{if(!dragging||!last)return;const dx=e.clientX-last[0],dy=e.clientY-last[1];last=[e.clientX,e.clientY];if(dragging==='rotate'){yaw-=dx*0.006;pitch=Math.max(-1.45,Math.min(1.45,pitch+dy*0.006))}else{const s=radius*0.0012;const cy=Math.cos(yaw),sy=Math.sin(yaw);target[0]-=dx*s*cy;target[1]-=dx*s*sy;target[2]+=dy*s}draw()};
+canvas.onpointerup=()=>{dragging=null;last=null};canvas.onpointercancel=()=>{dragging=null;last=null};
+canvas.onwheel=e=>{e.preventDefault();radius=Math.max(1500,Math.min(90000,radius*Math.exp(e.deltaY*0.001)));draw()};
+canvas.ondblclick=()=>$('#reset').click();addEventListener('resize',draw);
+setView('iso');
+</script></html>

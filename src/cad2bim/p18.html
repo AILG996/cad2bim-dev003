@@ -1,0 +1,105 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>P18 · 楼梯、平台与栏杆</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#19383f;background:#eef3f3;font:14px/1.6 "Microsoft YaHei",sans-serif}main{max-width:1520px;margin:auto;padding:22px}
+h1,h2,p{margin:0}h1{font-size:25px}h2{font-size:17px}.row,header,nav,footer,.tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap}header,.row{justify-content:space-between}small,.sub{color:#516d75;font-size:13px}
+header span{background:#d1e9e3;color:#125951;padding:5px 12px;border-radius:20px}nav,footer{margin:14px 0}
+button,input,select,a{font:inherit;color:inherit;border:1px solid #c9d7d9;background:white;padding:6px 11px;border-radius:6px;text-decoration:none;cursor:pointer}
+button:hover,a:hover,button:focus-visible{border-color:#128477}button[aria-pressed=true]{background:#105b58;color:#fff;border-color:#105b58}
+article{display:grid;grid-template-columns:minmax(0,1fr) 420px;gap:14px}section,aside{background:white;border:1px solid #d4e0e0;border-radius:10px;min-width:0;padding:15px}
+#map{width:100%;height:clamp(470px,68vh,830px);display:block;margin:12px 0;background:#fafcfc;border:1px solid #dae5e5;cursor:grab;touch-action:none}
+#map:active{cursor:grabbing}path{vector-effect:non-scaling-stroke;fill:none}svg text{paint-order:stroke;stroke:white;stroke-width:4px;stroke-linejoin:round;font:600 13px Consolas,monospace}
+#layers{display:flex;gap:8px 12px;flex-wrap:wrap;margin-top:8px}label{cursor:pointer;white-space:nowrap}input[type=checkbox]{vertical-align:middle;accent-color:#116862;margin:0 4px 0 0}
+.swatch{display:inline-block;vertical-align:middle;width:16px;border-bottom:3px solid;margin-right:4px}
+#detail{border-top:1px solid #dee7e7;margin-top:10px;padding-top:10px}
+#nums{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:10px 0}#nums div{padding:9px;background:#eff6f5;border-radius:6px}b{font:600 19px Consolas,monospace;display:block;margin-top:5px}#source,#hint{overflow-wrap:anywhere;white-space:pre-line}#hint{background:#fff5e7;border-left:3px solid #c97a31;padding:9px 11px;margin:10px 0}
+#list{max-height:265px;overflow:auto;margin-top:8px;border-top:1px solid #dce5e5}
+#list button{display:flex;justify-content:space-between;text-align:left;width:100%;gap:5px;border:none;border-radius:0;border-bottom:1px solid #e0e9e9;padding:8px 5px;font-size:13px;overflow-wrap:anywhere}
+#list button span{color:#4d6c74;text-align:right}#list button:hover,#list button.mark{background:#e3f4ef;color:#065b51}
+#query{width:100%;cursor:text}#reason{width:100%;margin-bottom:7px}#name{overflow-wrap:anywhere}#prev,#next{font-size:17px;padding:1px 11px}.pick{cursor:pointer}
+@media(max-width:980px){article{grid-template-columns:1fr}main{padding:10px}section,aside{padding:11px}#map{height:55vh;min-height:330px}nav{gap:5px}button,a{padding:5px 8px}#list{max-height:215px}}
+</style>
+<main>
+<header><div><small id="head"></small><h1>楼梯、平台与栏杆</h1></div><span>已自检 · 待人工验收</span></header>
+<nav id="tabs"></nav>
+<section>
+<div class="row"><div class="tools"><button id="plan" aria-pressed="true">平面</button><button id="elev" aria-pressed="false">剖面</button><button id="fit">全图</button><button id="focus">聚焦</button><button id="raw">仅看底图</button><button id="plus">＋</button><button id="minus">－</button></div><small id="title"></small></div>
+<div id="layers"></div>
+<svg id="map" role="img" aria-label="楼梯平面与剖面" xmlns="http://www.w3.org/2000/svg"><g id="world"><g id="base"></g><g id="overlay"></g></g><g id="labels" pointer-events="none"></g></svg>
+<p id="caption" class="sub"></p>
+</section>
+<aside><div class="row"><h2 id="name"></h2><div class="tools"><button id="prev" aria-label="上一条">‹</button><button id="next" aria-label="下一条">›</button></div></div>
+<div id="detail"><div id="nums"></div><p id="source"></p><p id="hint"></p></div>
+<select id="reason" aria-label="按类别筛选"></select><input type="search" id="query" placeholder="查梯段、平台、栏杆或尺寸" aria-label="查梯段、平台、栏杆或尺寸">
+<div id="list"></div><small id="count"></small>
+</aside></article>
+<footer><a href="stairs.json">楼梯与梯段</a><a href="railings.json">栏杆</a><a href="drawing.json">底图与平面</a><a href="report.json">批次记录</a><a href="demo.json">手算用例</a></footer>
+<p id="note" class="sub"></p></main>
+<script>
+const data=/*DATA*/, $=s=>document.querySelector(s), map=$('#map'), rpt=data.report;
+const STAIRS=data.stairs, FLIGHTS=STAIRS.flatMap(s=>s.flights), LANDS=STAIRS.map(s=>s.landing), RAILS=data.rails;
+const byStair=Object.fromEntries(STAIRS.map(s=>[s.stair_id,s])), byFlight=Object.fromEntries(FLIGHTS.map(f=>[f.flight_id,f])), byLand=Object.fromEntries(LANDS.map(l=>[l.landing_id,l]));
+const groups={stairs:STAIRS,flights:FLIGHTS,landings:LANDS,rails:RAILS,demo:data.demo};
+const labels={stairs:'楼梯',flights:'梯段',landings:'平台',rails:'栏杆',demo:'手算'};
+const layers={wall:['墙带','#6da79a'],flight:['梯段','#c96b16'],land:['平台','#0c7484'],rail:['栏杆','#8a5a1f'],id:['编号','#264e61']};
+let mode='stairs',view='plan',chosen,filtered=[],raw=false,scale=1,cx=0,cy=0,grip,dragged=false;
+const fmt=n=>Number(Number(n).toFixed(3));
+$('#head').textContent='CAD2BIM　/　P18　·　'+rpt.case_key+'　'+rpt.section_sheet+' 剖面　·　A-03/A-04/A-05 平面';
+$('#note').textContent='只读 P17 批次；楼梯按 A-03/A-04/A-05 的 0A-E-STRS 踏面与 A-09 剖面半平台取值，栏杆按 0A-E-STRS-RAIL 与建筑说明第 12 条。未生成 IFC，未改 P16 开洞。';
+const line=p=>'M'+p.map(([x,y])=>x+' '+(-y)).join(' L');
+function draw(paths,color,width=1,dash='',fill='none',attr=''){if(!paths||!paths.length)return '';return '<path d="'+paths.map(line).join(' ')+'" stroke="'+color+'" stroke-width="'+width+'" stroke-dasharray="'+(dash||'none')+'" style="fill:'+fill+'" '+attr+'/>'}
+const box=p=>[[p[0],p[1]],[p[2],p[1]],[p[2],p[3]],[p[0],p[3]],[p[0],p[1]]];
+const on=k=>$('#l_'+k).checked;
+Object.entries(layers).forEach(([k,[name,color]])=>{const l=document.createElement('label');l.innerHTML='<input type="checkbox" id="l_'+k+'" '+(k==='wall'?'checked':'checked')+'><i class="swatch" style="border-color:'+color+';border-bottom-style:'+(k==='rail'?'dashed':'solid')+'"></i>'+name;$('#layers').append(l);l.onchange=renderMap});
+Object.entries(labels).forEach(([key,name])=>{const btn=document.createElement('button');btn.id=key;btn.textContent=name+' '+groups[key].length;btn.onclick=()=>switchTo(key);$('#tabs').append(btn)});
+function planBase(){let s='';if(on('wall'))s+=data.walls.map(e=>draw([e.profile_mm.concat([e.profile_mm[0]])],'#6da79a',1,'','#e4f2ee')).join('')+draw(data.walls.map(e=>e.centerline_mm),'#2f6f7e',1.1);return s}
+function flightRect(f){return [[f.start_mm[0],f.y0_mm],[f.end_mm[0],f.y0_mm],[f.end_mm[0],f.y1_mm],[f.start_mm[0],f.y1_mm]]}
+function landingRect(l){return box([l.x0_mm,l.y0_mm,l.x1_mm,l.y1_mm])}
+function planOverlay(){let s='';if(raw)return s;
+ if(on('flight'))s+=FLIGHTS.map(f=>draw([flightRect(f).concat([flightRect(f)[0]])],'#c96b16',2,'','#f7e2c988','class="pick" data-flight="'+f.flight_id+'"')).join('');
+ if(on('land'))s+=LANDS.map(l=>draw([landingRect(l)],'#0c7484',2,'','#d6eef288','class="pick" data-land="'+l.landing_id+'"')).join('');
+ if(on('rail'))s+=RAILS.map(r=>draw([r.path.map(p=>[p[0],p[1]])],r.kind==='terrace_guard'?'#8a5a1f':'#2f6f7e',2.2,r.kind==='terrace_guard'?'':'4 3','none','class="pick" data-rail="'+r.rail_id+'"')).join('');
+ if(chosen){if(chosen.flight_id)s+=draw([flightRect(chosen).concat([flightRect(chosen)[0]])],'#7a2f00',3);if(chosen.landing_id)s+=draw([landingRect(chosen)],'#054b57',3);if(chosen.rail_id)s+=draw([chosen.path.map(p=>[p[0],p[1]])],'#5c3700',3.4)}
+ return s}
+function stairBoxes(){const order=['ST01','ST02'];return order.map((id,i)=>{const st=byStair[id];const lower=st.flights[0],upper=st.flights[1];const run=lower.run_mm+upper.run_mm+st.landing.depth_mm;const x0=i*(run+2400);return {st,x0,run,lower,upper,land:st.landing}})}
+function sectionRect(l,u0,u1,z0,z1){return [[l.x0+u0,z0],[l.x0+u1,z0],[l.x0+u1,z1],[l.x0+u0,z1],[l.x0+u0,z0]]}
+function elevBase(){let s='';for(const l of stairBoxes()){const z0=l.st.z_bottom_mm,zt=l.st.z_top_mm;s+=draw([sectionRect(l,-300,l.run+800,z0-500,zt+700)],'#c9d7d9',1,'','#ffffff88');s+=draw([[[l.x0-300,z0],[l.x0+l.run+800,z0]]],'#90a4ae',1.4);s+=draw([[[l.x0-300,zt],[l.x0+l.run+800,zt]]],'#90a4ae',1.4);
+ s+='<text x="'+(l.x0-200)+'" y="'+(-(zt+900))+'" style="font:600 220px Consolas,monospace;stroke-width:40;fill:#37545c">'+l.st.stair_id+'　'+l.st.lower_storey+'→'+l.st.upper_storey+'</text>'}
+ return s}
+function elevOverlay(){let s='';if(raw)return s;for(const l of stairBoxes()){
+ if(on('flight')){for(const f of [l.lower,l.upper]){const off=f===l.lower?0:l.land.depth_mm;const path=f.profile_mm.map(([u,z])=>[l.x0+(f===l.lower?u:l.lower.run_mm+l.land.depth_mm+u),z]);s+=draw([path],'#c96b16',2,'','#f7e2c988','class="pick" data-flight="'+f.flight_id+'"')}}
+ if(on('land'))s+=draw([sectionRect(l,l.lower.run_mm,l.lower.run_mm+l.land.depth_mm,l.land.z_bottom_mm,l.land.z_top_mm)],'#0c7484',2,'','#d6eef288','class="pick" data-land="'+l.land.landing_id+'"');
+ if(on('rail')){const p1=[[l.x0,l.lower.y0_mm,l.lower.z_start_mm+900],[l.x0+l.lower.run_mm,l.lower.y0_mm,l.lower.z_end_mm+900]];const p2=[[l.x0+l.lower.run_mm+l.land.depth_mm+l.upper.run_mm,l.upper.y1_mm,l.upper.z_end_mm+900],[l.x0+l.lower.run_mm+l.land.depth_mm,l.upper.y1_mm,l.upper.z_start_mm+900]];s+=draw([p1.map(p=>[p[0],p[2]]),p2.map(p=>[p[0],p[2]])],'#2f6f7e',2,'4 3')}
+ if(chosen&&chosen.flight_id){const f=chosen;const base=f===l.lower?0:l.lower.run_mm+l.land.depth_mm;const path=f.profile_mm.map(([u,z])=>[l.x0+base+u,z]);s+=draw([path],'#7a2f00',3)}}
+ return s}
+function bounds(){if(view==='plan'){const pts=[];data.walls.forEach(w=>pts.push(...w.profile_mm));FLIGHTS.forEach(f=>pts.push(...flightRect(f)));LANDS.forEach(l=>pts.push(...landingRect(l)));return pts}const pts=[];for(const l of stairBoxes()){pts.push([l.x0-400,l.st.z_bottom_mm-600],[l.x0+l.run+900,l.st.z_top_mm+900])}return pts}
+function fit(points){const pts=points.filter(p=>p&&p.length===2);if(!pts.length)return;let xs=pts.map(p=>p[0]),ys=pts.map(p=>p[1]),x=Math.min(...xs),u=Math.max(...xs),y=Math.min(...ys),v=Math.max(...ys);cx=(x+u)/2;cy=(y+v)/2;scale=.85*Math.min(map.clientWidth/Math.max(u-x,500),map.clientHeight/Math.max(v-y,500));move()}
+function overall(){fit(bounds())}
+function focus(){if(!chosen)return;const pts=[];if(view==='plan'){if(chosen.flight_id)pts.push(...flightRect(chosen));if(chosen.landing_id)pts.push(...landingRect(chosen));if(chosen.rail_id)chosen.path.forEach(p=>pts.push([p[0],p[1]]))}else{const l=stairBoxes().find(x=>x.st.flights.includes(chosen)||x.land===chosen||chosen.stair_id===x.st.stair_id||(chosen.rail_id&&chosen.rail_id.startsWith(x.st.stair_id)));if(l)pts.push([l.x0,l.st.z_bottom_mm],[l.x0+l.run,l.st.z_top_mm])}if(pts.length)fit(pts)}
+function move(){let X=map.clientWidth/2-cx*scale,Y=map.clientHeight/2+cy*scale;$('#world').setAttribute('transform','translate('+X+' '+Y+') scale('+scale+')');let tag=$('#labels');tag.replaceChildren();if(!chosen||raw||!on('id')||view!=='plan')return;const p=chosen.start_mm||chosen.path&&chosen.path[0]||chosen.landing_id&&[chosen.x0_mm,chosen.y0_mm];if(!p)return;const el=document.createElementNS('http://www.w3.org/2000/svg','text');el.setAttribute('x',X+scale*p[0]+9);el.setAttribute('y',Y-scale*p[1]-9);el.setAttribute('fill','#153b48');el.textContent=modeName(chosen);tag.append(el)}
+function modeName(e){if(mode==='stairs')return e.stair_id+' · '+e.lower_storey+'→'+e.upper_storey;if(mode==='flights')return e.flight_id+' · '+e.run_mm+'×'+e.width_mm;if(mode==='landings')return e.landing_id+' · '+e.width_mm+'×'+e.depth_mm;if(mode==='rails')return e.rail_id+' · '+(e.kind==='stair_handrail'?'楼梯扶手':'露台栏杆');return e.id+' · '+e.title}
+function renderMap(){$('#base').innerHTML=view==='plan'?planBase():elevBase();$('#overlay').innerHTML=view==='plan'?planOverlay():elevOverlay();move();$('#raw').textContent=raw?'恢复叠图':'仅看底图';$('#raw').setAttribute('aria-pressed',raw);$('#plan').setAttribute('aria-pressed',view==='plan');$('#elev').setAttribute('aria-pressed',view==='elev');$('#title').textContent=view==='plan'?'楼梯平面 · 全局 mm':'楼梯剖面 · 展开 mm';$('#caption').textContent=view==='plan'?'浅绿墙带，橙色梯段，青色平台，棕色露台栏杆，蓝绿虚线为楼梯扶手；点击选中查看尺寸。':'两条楼梯按展开剖面并排：踏步上缘、斜板下缘与半平台；黑色台阶线以数据复算生成。'}
+function details(e){$('#name').textContent=modeName(e);$('#nums').replaceChildren();const stat=(key,num,unit='mm')=>{let a=document.createElement('div'),b=document.createElement('b');a.textContent=key;b.textContent=num===null||num===undefined?'—':fmt(num)+' '+unit;a.append(b);$('#nums').append(a)};let src=[],hint='';
+ if(mode==='stairs'){stat('踢面',e.risers,'级');stat('体积',e.volume_m3,'m³');src.push('楼层　'+e.lower_storey+' → '+e.upper_storey,'标高　'+fmt(e.z_bottom_mm)+' → '+fmt(e.z_top_mm),'半平台　'+fmt(e.landing_level_mm)+' mm（剖面 '+e.landing_evidence+'）','转向踏步　'+fmt(e.turn_level_mm)+' mm','梯段　'+e.flights.map(f=>f.flight_id).join('、'),'平台　'+e.landing.landing_id+'　'+fmt(e.landing.width_mm)+'×'+fmt(e.landing.depth_mm),'栏杆　'+e.rails.map(r=>r.rail_id).join('、'));hint=e.warnings.join('；')}
+ else if(mode==='flights'){stat('水平长',e.run_mm);stat('宽',e.width_mm);stat('级数',e.risers,'级');stat('体积',e.volume_m3,'m³');src.push('所属　'+e.flight_id.split('-')[0],'标高　'+fmt(e.z_start_mm)+' → '+fmt(e.z_end_mm),'级高 / 踏面　'+fmt(e.riser_mm)+' / '+fmt(e.tread_mm)+' mm','图面可见踏面　'+e.visible_treads+' 段','剖面面积　'+fmt(e.area_m2)+' m²');hint='剖面轮廓按踏步上缘与斜板下缘生成，板厚 120 mm 暂定。'}
+ else if(mode==='landings'){stat('宽',e.width_mm);stat('深',e.depth_mm);stat('板顶',e.z_top_mm,'mm');stat('体积',e.volume_m3,'m³');src.push('所属　'+e.landing_id.split('-')[0],'范围　x '+fmt(e.x0_mm)+' → '+fmt(e.x1_mm),'y '+fmt(e.y0_mm)+' → '+fmt(e.y1_mm),'板厚　'+e.thickness_mm+' mm','面积　'+fmt(e.area_m2)+' m²');hint='休息平台按剖面建筑标高取值，板厚与范围待人工确认。'}
+ else if(mode==='rails'){stat('长',e.length_mm);stat('净高',e.height_mm);stat('顶',e.z_top_mm,'mm');stat('立杆',e.posts,'根');src.push('类型　'+(e.kind==='stair_handrail'?'楼梯扶手':'露台/阳台栏杆'),'底 / 顶　'+fmt(e.z_bottom_mm)+' / '+fmt(e.z_top_mm)+' mm','平面长　'+fmt(e.plan_length_mm)+' mm','节点　'+e.path.map(p=>'('+fmt(p[0])+', '+fmt(p[1])+', '+fmt(p[2])+')').join(' → '));hint=e.note}
+ else {src.push('预期　'+JSON.stringify(e.expect));hint=e.note}
+ $('#source').textContent=src.join('\n');$('#hint').textContent=hint}
+function pick(e,zoom=true){chosen=e;details(e);renderMap();if(zoom)focus();const nodes=$('#list').children;for(const b of nodes)b.classList.toggle('mark',b.dataset.i===String(filtered.indexOf(e)));const el=$('#list .mark');if(el)$('#list').scrollTop=el.offsetTop-$('#list').offsetTop-60}
+function reasonOf(e){if(mode==='rails')return e.kind==='stair_handrail'?'楼梯扶手':'露台栏杆';if(mode==='flights')return e.flight_id.split('-')[0];if(mode==='landings')return e.landing_id.split('-')[0];if(mode==='stairs')return e.lower_storey+'→'+e.upper_storey;return '手算'}
+function list(){const val=$('#query').value.trim().toLowerCase(),why=$('#reason').value;filtered=groups[mode].filter(e=>(!why||reasonOf(e)===why)&&(!val||JSON.stringify(e).toLowerCase().includes(val)));const el=$('#list');el.replaceChildren();$('#count').textContent='当前 '+filtered.length+' / '+groups[mode].length+' 条';filtered.forEach((e,i)=>{let btn=document.createElement('button'),s=document.createElement('span');btn.dataset.i=i;btn.textContent=modeName(e);s.textContent=mode==='stairs'?e.risers+' 级':mode==='flights'?e.risers+' 级':mode==='landings'?e.depth_mm+' 深':mode==='rails'?e.height_mm+' 高':'手算';btn.append(s);btn.onclick=()=>pick(e);el.append(btn)});if(filtered.length)pick(filtered[0],false);else{chosen=null;$('#name').textContent='无匹配记录';for(let id of ['#nums','#source','#hint'])$(id).textContent='';renderMap()}}
+function switchTo(k){mode=k;raw=false;$('#query').value='';$('#reason').replaceChildren(new Option('全部类别',''));const choices=new Set(groups[k].map(reasonOf));for(const why of choices)$('#reason').add(new Option(why,why));$('#reason').hidden=!choices.size;for(const b of document.querySelectorAll('nav button'))b.setAttribute('aria-pressed',b.id===mode);list();overall()}
+$('#query').oninput=list;$('#reason').onchange=list;$('#fit').onclick=overall;$('#focus').onclick=focus;$('#raw').onclick=()=>{raw=!raw;renderMap()};$('#plan').onclick=()=>{view='plan';renderMap();overall()};$('#elev').onclick=()=>{view='elev';renderMap();overall()};
+for(let [id,step] of [['#prev',-1],['#next',1]])$(id).onclick=()=>{if(filtered.length)pick(filtered[(filtered.indexOf(chosen)+step+filtered.length)%filtered.length])};
+function zoom(f,x=0,y=0){let old=scale;scale=Math.min(4,Math.max(.004,scale*f));cx+=x*(1/old-1/scale);cy-=y*(1/old-1/scale);move()}
+$('#plus').onclick=()=>zoom(1.5);$('#minus').onclick=()=>zoom(1/1.5);
+map.onwheel=e=>{e.preventDefault();const b=map.getBoundingClientRect();zoom(e.deltaY>0?.8:1.25,e.clientX-b.left-b.width/2,e.clientY-b.top-b.height/2)};
+map.onpointerdown=e=>{grip=[e.clientX,e.clientY,cx,cy,e.target.dataset.flight||e.target.dataset.land||e.target.dataset.rail];dragged=false;map.setPointerCapture(e.pointerId)};
+map.onpointermove=e=>{if(!grip)return;let x=e.clientX-grip[0],y=e.clientY-grip[1];if(Math.hypot(x,y)>4)dragged=true;cx=grip[2]-x/scale;cy=grip[3]+y/scale;move()};
+map.onpointerup=()=>{if(!grip)return;const key=grip[4];grip=null;if(dragged||!key)return;
+ if(key.startsWith('ST')&&key.includes('-F')){const hit=byFlight[key];if(hit){if(mode!=='flights')switchTo('flights');pick(hit);return}}
+ if(key.startsWith('ST')&&key.includes('-L')){const hit=byLand[key];if(hit){if(mode!=='landings')switchTo('landings');pick(hit);return}}
+ if(key.startsWith('ST')&&key.includes('-R')||key.startsWith('TR')){const hit=RAILS.find(r=>r.rail_id===key);if(hit){if(mode!=='rails')switchTo('rails');pick(hit);return}}};
+map.onpointercancel=()=>grip=null;window.onresize=move;switchTo('stairs');
+</script></html>

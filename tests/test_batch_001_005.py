@@ -281,7 +281,13 @@ def test_opening_body_vs_void_thickness_and_door_arcs_synthetic():
     doors = [e for e in dw if e["category"] == "door"]
     wins = [e for e in dw if e["category"] == "window"]
     assert len(doors) == 2
-    assert all(d["thickness_mm"] == 130.0 and d["host_thickness_mm"] == 200.0 for d in doors)
+    assert all(d["thickness_mm"] == 60.0 and d["host_thickness_mm"] == 200.0 for d in doors)
+    # 平开门实体贴合开启侧墙面（+Y 侧：y ∈ [40, 100]），而留洞轮廓保持满墙厚 [-100, 100]
+    for d in doors:
+        ys_body = [p[1] for p in d["profile_mm"]]
+        ys_void = [p[1] for p in d["void_profile_mm"]]
+        assert min(ys_body) >= 39.0 and max(ys_body) <= 101.0
+        assert min(ys_void) <= -99.0 and max(ys_void) >= 99.0
     # 双开门精确中心 (2800, 0)，宽 1600
     dd = min(doors, key=lambda d: abs(d["center_mm"][0] - 2800.0))
     assert abs(dd["center_mm"][0] - 2800.0) < 2.0 and abs(dd["center_mm"][1]) < 2.0 and abs(dd["width_mm"] - 1600.0) < 5.0
@@ -562,7 +568,7 @@ def test_door_leaf_body_thickness_and_full_wall_void():
     view = {"view_id": "F1", "storey_name": "首层", "bbox_mm": [-500, -500, 9000, 2000]}
     frame = {"transform_2d": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]}
     dw, _ = detect_openings_in_view(doc, view, frame, [wall], 0.0, 3600.0)
-    assert len(dw) == 1 and dw[0]["thickness_mm"] == 130.0 and dw[0]["host_thickness_mm"] == 200.0
+    assert len(dw) == 1 and dw[0]["thickness_mm"] == 60.0 and dw[0]["host_thickness_mm"] == 200.0
 
     # 分层墙体吸附：优先正对宿主墙，不误跳到外扩范围内的其他共线墙
     w_far = dict(wall, element_id="W-FAR", centerline_mm=[[0.0, 10.0], [1000.0, 10.0]],
@@ -812,6 +818,85 @@ def test_triangulated_pitched_roof_ifc_export_and_watertight_readback(tmp_path):
     rep = verify_ifc_independent(ifc_path, expected_count=1)
     assert rep["failed_element_count"] == 0 and rep["valid_element_count"] == 1
     assert rep["total_watertight_volume_m3"] > 0.0
+
+
+def test_p01_door_flush_swing_and_block_schedule_sill():
+    """合成验证 P0-1：块内门窗表（含多行表头/分列宽高/窗台高/前置丙FM/冲突优选）+ 通道 A 平开门开启侧齐平 + 编号防劫持。"""
+    from cad2bim.elements.opening_detector import (
+        detect_openings_in_view,
+        infer_opening_dims,
+        parse_opening_schedule,
+    )
+
+    doc = ezdxf.new("R2010")
+    msp = doc.modelspace()
+
+    # 1. 嵌套图块内的门窗表（0 层继承 + 多行表头 + 分列宽/高/窗台高 + 冲突行 + 前置丙FM + JYC/ZDM）
+    tbl_blk = doc.blocks.new(name="SCHED_BLK_SYN")
+    tbl_blk.add_text("门窗表", height=300, dxfattribs={"layer": "0", "insert": (2000.0, 5000.0)})
+    tbl_blk.add_text("设计编号", height=220, dxfattribs={"layer": "0", "insert": (1000.0, 4400.0)})
+    tbl_blk.add_text("洞口尺寸(mm)", height=220, dxfattribs={"layer": "0", "insert": (3000.0, 4400.0)})
+    tbl_blk.add_text("宽", height=200, dxfattribs={"layer": "0", "insert": (2600.0, 4050.0)})
+    tbl_blk.add_text("高", height=200, dxfattribs={"layer": "0", "insert": (3800.0, 4050.0)})
+    tbl_blk.add_text("窗台高", height=200, dxfattribs={"layer": "0", "insert": (5200.0, 4050.0)})
+    # 前置丙FM0617
+    tbl_blk.add_text("丙FM0617", height=200, dxfattribs={"layer": "0", "insert": (1000.0, 3500.0)})
+    tbl_blk.add_text("600", height=200, dxfattribs={"layer": "0", "insert": (2600.0, 3500.0)})
+    tbl_blk.add_text("1700", height=200, dxfattribs={"layer": "0", "insert": (3800.0, 3500.0)})
+    # 窗台高 1100 mm 的窗
+    tbl_blk.add_text("C1515", height=200, dxfattribs={"layer": "0", "insert": (1000.0, 3000.0)})
+    tbl_blk.add_text("1500", height=200, dxfattribs={"layer": "0", "insert": (2600.0, 3000.0)})
+    tbl_blk.add_text("1500", height=200, dxfattribs={"layer": "0", "insert": (3800.0, 3000.0)})
+    tbl_blk.add_text("1.10", height=200, dxfattribs={"layer": "0", "insert": (5200.0, 3000.0)})
+    # 冲突行：FM乙1521 先出现错误 1200X2100，后出现符合国标的 1500X2100
+    tbl_blk.add_text("FM乙1521", height=200, dxfattribs={"layer": "0", "insert": (1000.0, 2500.0)})
+    tbl_blk.add_text("1200X2100", height=200, dxfattribs={"layer": "0", "insert": (2600.0, 2500.0)})
+    tbl_blk.add_text("FM乙1521", height=200, dxfattribs={"layer": "0", "insert": (1000.0, 2000.0)})
+    tbl_blk.add_text("1500X2100", height=200, dxfattribs={"layer": "0", "insert": (2600.0, 2000.0)})
+    # ZDM1024 与 JYC1
+    tbl_blk.add_text("ZDM1024", height=200, dxfattribs={"layer": "0", "insert": (1000.0, 1500.0)})
+    tbl_blk.add_text("1000X2400", height=200, dxfattribs={"layer": "0", "insert": (2600.0, 1500.0)})
+    tbl_blk.add_text("JYC1", height=200, dxfattribs={"layer": "0", "insert": (1000.0, 1000.0)})
+    tbl_blk.add_text("2400X1800", height=200, dxfattribs={"layer": "0", "insert": (2600.0, 1000.0)})
+    tbl_blk.add_text("0.90", height=200, dxfattribs={"layer": "0", "insert": (5200.0, 1000.0)})
+    msp.add_blockref("SCHED_BLK_SYN", (50000.0, 0.0), dxfattribs={"layer": "TEXT"})
+
+    sched = parse_opening_schedule(doc)
+    assert sched["丙FM0617"]["kind"] == "door" and sched["丙FM0617"]["height_mm"] == 1700.0
+    assert sched["FM乙1521"]["width_mm"] == 1500.0
+    assert sched["ZDM1024"]["kind"] == "door" and sched["ZDM1024"]["height_mm"] == 2400.0
+    assert sched["JYC1"]["kind"] == "window" and sched["JYC1"]["sill_mm"] == 900.0
+    d_c1515 = infer_opening_dims("C1515", sched, "window", 1500.0, 3600.0)
+    assert d_c1515["sill_mm"] == 1100.0 and d_c1515["height_mm"] == 1500.0
+    d_fm = infer_opening_dims("丙FM0617", sched, "window", 600.0, 3600.0)
+    assert d_fm["kind"] == "door" and d_fm["height_mm"] == 1700.0 and d_fm["sill_mm"] == 0.0
+
+    # 2. 通道 A 平开门 INSERT：开启弧朝 -Y，实体厚 60 mm 贴合 [-100, -40]，留洞 [-100, +100]；
+    #    附近 300 mm 处放不匹配宽度 FM乙0820，700 mm 处放匹配宽度 M1022，验证不劫持
+    door_blk = doc.blocks.new(name="DOOR_SWING_SYN")
+    door_blk.add_line((-500.0, 0.0), (-500.0, -1000.0))
+    door_blk.add_arc(center=(-500.0, 0.0), radius=1000.0, start_angle=270.0, end_angle=360.0)
+    msp.add_blockref("DOOR_SWING_SYN", (3000.0, 0.0), dxfattribs={"layer": "DOOR", "xscale": 1.0, "yscale": 1.0})
+    msp.add_text("FM乙0820", height=200, dxfattribs={"layer": "TEXT", "insert": (3200.0, 200.0)})
+    msp.add_text("M1022", height=200, dxfattribs={"layer": "TEXT", "insert": (3600.0, -300.0)})
+
+    wall = {
+        "element_id": "W-P01-1", "category": "wall", "ifc_class": "IfcWall", "storey_id": "F1", "storey_name": "首层",
+        "centerline_mm": [[0.0, 0.0], [8000.0, 0.0]],
+        "profile_mm": [[0.0, -100.0], [8000.0, -100.0], [8000.0, 100.0], [0.0, 100.0]],
+        "thickness_mm": 200.0, "length_mm": 8000.0, "z_bottom_mm": 0.0, "z_top_mm": 3600.0, "provenance": {"handles": []},
+    }
+    view = {"view_id": "F1", "storey_name": "首层", "bbox_mm": [-500.0, -1500.0, 9000.0, 1500.0]}
+    frame = {"transform_2d": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]}
+    dw, _ = detect_openings_in_view(doc, view, frame, [wall], 0.0, 3600.0, schedule=sched)
+    assert len(dw) == 1
+    d0 = dw[0]
+    assert d0["provenance"]["code"] == "M1022"
+    assert d0["thickness_mm"] == 60.0 and d0["host_thickness_mm"] == 200.0
+    ys_body = [p[1] for p in d0["profile_mm"]]
+    ys_void = [p[1] for p in d0["void_profile_mm"]]
+    assert min(ys_body) >= -101.0 and max(ys_body) <= -39.0
+    assert min(ys_void) <= -99.0 and max(ys_void) >= 99.0
     assert abs(rep["global_bbox_max_mm"][2] - 12000.0) < 2.0
 
 
@@ -875,6 +960,85 @@ def test_straight_skeleton_pitched_roof_facets_watertight(tmp_path):
     rep = verify_ifc_independent(ifc_path, expected_count=4)
     assert rep["failed_element_count"] == 0 and rep["valid_element_count"] == 4
     assert rep["total_watertight_volume_m3"] > 0.0
+
+
+def test_p01_door_flush_swing_and_block_schedule_sill():
+    """合成验证 P0-1：块内门窗表（含多行表头/分列宽高/窗台高/前置丙FM/冲突优选）+ 通道 A 平开门开启侧齐平 + 编号防劫持。"""
+    from cad2bim.elements.opening_detector import (
+        detect_openings_in_view,
+        infer_opening_dims,
+        parse_opening_schedule,
+    )
+
+    doc = ezdxf.new("R2010")
+    msp = doc.modelspace()
+
+    # 1. 嵌套图块内的门窗表（0 层继承 + 多行表头 + 分列宽/高/窗台高 + 冲突行 + 前置丙FM + JYC/ZDM）
+    tbl_blk = doc.blocks.new(name="SCHED_BLK_SYN")
+    tbl_blk.add_text("门窗表", height=300, dxfattribs={"layer": "0", "insert": (2000.0, 5000.0)})
+    tbl_blk.add_text("设计编号", height=220, dxfattribs={"layer": "0", "insert": (1000.0, 4400.0)})
+    tbl_blk.add_text("洞口尺寸(mm)", height=220, dxfattribs={"layer": "0", "insert": (3000.0, 4400.0)})
+    tbl_blk.add_text("宽", height=200, dxfattribs={"layer": "0", "insert": (2600.0, 4050.0)})
+    tbl_blk.add_text("高", height=200, dxfattribs={"layer": "0", "insert": (3800.0, 4050.0)})
+    tbl_blk.add_text("窗台高", height=200, dxfattribs={"layer": "0", "insert": (5200.0, 4050.0)})
+    # 前置丙FM0617
+    tbl_blk.add_text("丙FM0617", height=200, dxfattribs={"layer": "0", "insert": (1000.0, 3500.0)})
+    tbl_blk.add_text("600", height=200, dxfattribs={"layer": "0", "insert": (2600.0, 3500.0)})
+    tbl_blk.add_text("1700", height=200, dxfattribs={"layer": "0", "insert": (3800.0, 3500.0)})
+    # 窗台高 1100 mm 的窗
+    tbl_blk.add_text("C1515", height=200, dxfattribs={"layer": "0", "insert": (1000.0, 3000.0)})
+    tbl_blk.add_text("1500", height=200, dxfattribs={"layer": "0", "insert": (2600.0, 3000.0)})
+    tbl_blk.add_text("1500", height=200, dxfattribs={"layer": "0", "insert": (3800.0, 3000.0)})
+    tbl_blk.add_text("1.10", height=200, dxfattribs={"layer": "0", "insert": (5200.0, 3000.0)})
+    # 冲突行：FM乙1521 先出现错误 1200X2100，后出现符合国标的 1500X2100
+    tbl_blk.add_text("FM乙1521", height=200, dxfattribs={"layer": "0", "insert": (1000.0, 2500.0)})
+    tbl_blk.add_text("1200X2100", height=200, dxfattribs={"layer": "0", "insert": (2600.0, 2500.0)})
+    tbl_blk.add_text("FM乙1521", height=200, dxfattribs={"layer": "0", "insert": (1000.0, 2000.0)})
+    tbl_blk.add_text("1500X2100", height=200, dxfattribs={"layer": "0", "insert": (2600.0, 2000.0)})
+    # ZDM1024 与 JYC1
+    tbl_blk.add_text("ZDM1024", height=200, dxfattribs={"layer": "0", "insert": (1000.0, 1500.0)})
+    tbl_blk.add_text("1000X2400", height=200, dxfattribs={"layer": "0", "insert": (2600.0, 1500.0)})
+    tbl_blk.add_text("JYC1", height=200, dxfattribs={"layer": "0", "insert": (1000.0, 1000.0)})
+    tbl_blk.add_text("2400X1800", height=200, dxfattribs={"layer": "0", "insert": (2600.0, 1000.0)})
+    tbl_blk.add_text("0.90", height=200, dxfattribs={"layer": "0", "insert": (5200.0, 1000.0)})
+    msp.add_blockref("SCHED_BLK_SYN", (50000.0, 0.0), dxfattribs={"layer": "TEXT"})
+
+    sched = parse_opening_schedule(doc)
+    assert sched["丙FM0617"]["kind"] == "door" and sched["丙FM0617"]["height_mm"] == 1700.0
+    assert sched["FM乙1521"]["width_mm"] == 1500.0
+    assert sched["ZDM1024"]["kind"] == "door" and sched["ZDM1024"]["height_mm"] == 2400.0
+    assert sched["JYC1"]["kind"] == "window" and sched["JYC1"]["sill_mm"] == 900.0
+    d_c1515 = infer_opening_dims("C1515", sched, "window", 1500.0, 3600.0)
+    assert d_c1515["sill_mm"] == 1100.0 and d_c1515["height_mm"] == 1500.0
+    d_fm = infer_opening_dims("丙FM0617", sched, "window", 600.0, 3600.0)
+    assert d_fm["kind"] == "door" and d_fm["height_mm"] == 1700.0 and d_fm["sill_mm"] == 0.0
+
+    # 2. 通道 A 平开门 INSERT：开启弧朝 -Y，实体厚 60 mm 贴合 [-100, -40]，留洞 [-100, +100]；
+    #    附近 300 mm 处放不匹配宽度 FM乙0820，700 mm 处放匹配宽度 M1022，验证不劫持
+    door_blk = doc.blocks.new(name="DOOR_SWING_SYN")
+    door_blk.add_line((-500.0, 0.0), (-500.0, -1000.0))
+    door_blk.add_arc(center=(-500.0, 0.0), radius=1000.0, start_angle=270.0, end_angle=360.0)
+    msp.add_blockref("DOOR_SWING_SYN", (3000.0, 0.0), dxfattribs={"layer": "DOOR", "xscale": 1.0, "yscale": 1.0})
+    msp.add_text("FM乙0820", height=200, dxfattribs={"layer": "TEXT", "insert": (3200.0, 200.0)})
+    msp.add_text("M1022", height=200, dxfattribs={"layer": "TEXT", "insert": (3600.0, -300.0)})
+
+    wall = {
+        "element_id": "W-P01-1", "category": "wall", "ifc_class": "IfcWall", "storey_id": "F1", "storey_name": "首层",
+        "centerline_mm": [[0.0, 0.0], [8000.0, 0.0]],
+        "profile_mm": [[0.0, -100.0], [8000.0, -100.0], [8000.0, 100.0], [0.0, 100.0]],
+        "thickness_mm": 200.0, "length_mm": 8000.0, "z_bottom_mm": 0.0, "z_top_mm": 3600.0, "provenance": {"handles": []},
+    }
+    view = {"view_id": "F1", "storey_name": "首层", "bbox_mm": [-500.0, -1500.0, 9000.0, 1500.0]}
+    frame = {"transform_2d": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]}
+    dw, _ = detect_openings_in_view(doc, view, frame, [wall], 0.0, 3600.0, schedule=sched)
+    assert len(dw) == 1
+    d0 = dw[0]
+    assert d0["provenance"]["code"] == "M1022"
+    assert d0["thickness_mm"] == 60.0 and d0["host_thickness_mm"] == 200.0
+    ys_body = [p[1] for p in d0["profile_mm"]]
+    ys_void = [p[1] for p in d0["void_profile_mm"]]
+    assert min(ys_body) >= -101.0 and max(ys_body) <= -39.0
+    assert min(ys_void) <= -99.0 and max(ys_void) >= 99.0
     assert abs(rep["global_bbox_max_mm"][2] - 12100.0) < 2.0
 
 
@@ -1244,3 +1408,82 @@ def test_railing_sloped_prism_hdrl_and_text_guardrail_watertight(tmp_path):
     assert rep["valid_element_count"] == len(rails)
     assert rep["count_matches_expected"] is True
     assert rep["total_watertight_volume_m3"] > 0.0
+
+
+def test_p01_door_flush_swing_and_block_schedule_sill():
+    """合成验证 P0-1：块内门窗表（含多行表头/分列宽高/窗台高/前置丙FM/冲突优选）+ 通道 A 平开门开启侧齐平 + 编号防劫持。"""
+    from cad2bim.elements.opening_detector import (
+        detect_openings_in_view,
+        infer_opening_dims,
+        parse_opening_schedule,
+    )
+
+    doc = ezdxf.new("R2010")
+    msp = doc.modelspace()
+
+    # 1. 嵌套图块内的门窗表（0 层继承 + 多行表头 + 分列宽/高/窗台高 + 冲突行 + 前置丙FM + JYC/ZDM）
+    tbl_blk = doc.blocks.new(name="SCHED_BLK_SYN")
+    tbl_blk.add_text("门窗表", height=300, dxfattribs={"layer": "0", "insert": (2000.0, 5000.0)})
+    tbl_blk.add_text("设计编号", height=220, dxfattribs={"layer": "0", "insert": (1000.0, 4400.0)})
+    tbl_blk.add_text("洞口尺寸(mm)", height=220, dxfattribs={"layer": "0", "insert": (3000.0, 4400.0)})
+    tbl_blk.add_text("宽", height=200, dxfattribs={"layer": "0", "insert": (2600.0, 4050.0)})
+    tbl_blk.add_text("高", height=200, dxfattribs={"layer": "0", "insert": (3800.0, 4050.0)})
+    tbl_blk.add_text("窗台高", height=200, dxfattribs={"layer": "0", "insert": (5200.0, 4050.0)})
+    # 前置丙FM0617
+    tbl_blk.add_text("丙FM0617", height=200, dxfattribs={"layer": "0", "insert": (1000.0, 3500.0)})
+    tbl_blk.add_text("600", height=200, dxfattribs={"layer": "0", "insert": (2600.0, 3500.0)})
+    tbl_blk.add_text("1700", height=200, dxfattribs={"layer": "0", "insert": (3800.0, 3500.0)})
+    # 窗台高 1100 mm 的窗
+    tbl_blk.add_text("C1515", height=200, dxfattribs={"layer": "0", "insert": (1000.0, 3000.0)})
+    tbl_blk.add_text("1500", height=200, dxfattribs={"layer": "0", "insert": (2600.0, 3000.0)})
+    tbl_blk.add_text("1500", height=200, dxfattribs={"layer": "0", "insert": (3800.0, 3000.0)})
+    tbl_blk.add_text("1.10", height=200, dxfattribs={"layer": "0", "insert": (5200.0, 3000.0)})
+    # 冲突行：FM乙1521 先出现错误 1200X2100，后出现符合国标的 1500X2100
+    tbl_blk.add_text("FM乙1521", height=200, dxfattribs={"layer": "0", "insert": (1000.0, 2500.0)})
+    tbl_blk.add_text("1200X2100", height=200, dxfattribs={"layer": "0", "insert": (2600.0, 2500.0)})
+    tbl_blk.add_text("FM乙1521", height=200, dxfattribs={"layer": "0", "insert": (1000.0, 2000.0)})
+    tbl_blk.add_text("1500X2100", height=200, dxfattribs={"layer": "0", "insert": (2600.0, 2000.0)})
+    # ZDM1024 与 JYC1
+    tbl_blk.add_text("ZDM1024", height=200, dxfattribs={"layer": "0", "insert": (1000.0, 1500.0)})
+    tbl_blk.add_text("1000X2400", height=200, dxfattribs={"layer": "0", "insert": (2600.0, 1500.0)})
+    tbl_blk.add_text("JYC1", height=200, dxfattribs={"layer": "0", "insert": (1000.0, 1000.0)})
+    tbl_blk.add_text("2400X1800", height=200, dxfattribs={"layer": "0", "insert": (2600.0, 1000.0)})
+    tbl_blk.add_text("0.90", height=200, dxfattribs={"layer": "0", "insert": (5200.0, 1000.0)})
+    msp.add_blockref("SCHED_BLK_SYN", (50000.0, 0.0), dxfattribs={"layer": "TEXT"})
+
+    sched = parse_opening_schedule(doc)
+    assert sched["丙FM0617"]["kind"] == "door" and sched["丙FM0617"]["height_mm"] == 1700.0
+    assert sched["FM乙1521"]["width_mm"] == 1500.0
+    assert sched["ZDM1024"]["kind"] == "door" and sched["ZDM1024"]["height_mm"] == 2400.0
+    assert sched["JYC1"]["kind"] == "window" and sched["JYC1"]["sill_mm"] == 900.0
+    d_c1515 = infer_opening_dims("C1515", sched, "window", 1500.0, 3600.0)
+    assert d_c1515["sill_mm"] == 1100.0 and d_c1515["height_mm"] == 1500.0
+    d_fm = infer_opening_dims("丙FM0617", sched, "window", 600.0, 3600.0)
+    assert d_fm["kind"] == "door" and d_fm["height_mm"] == 1700.0 and d_fm["sill_mm"] == 0.0
+
+    # 2. 通道 A 平开门 INSERT：开启弧朝 -Y，实体厚 60 mm 贴合 [-100, -40]，留洞 [-100, +100]；
+    #    附近 300 mm 处放不匹配宽度 FM乙0820，700 mm 处放匹配宽度 M1022，验证不劫持
+    door_blk = doc.blocks.new(name="DOOR_SWING_SYN")
+    door_blk.add_line((-500.0, 0.0), (-500.0, -1000.0))
+    door_blk.add_arc(center=(-500.0, 0.0), radius=1000.0, start_angle=270.0, end_angle=360.0)
+    msp.add_blockref("DOOR_SWING_SYN", (3000.0, 0.0), dxfattribs={"layer": "DOOR", "xscale": 1.0, "yscale": 1.0})
+    msp.add_text("FM乙0820", height=200, dxfattribs={"layer": "TEXT", "insert": (3200.0, 200.0)})
+    msp.add_text("M1022", height=200, dxfattribs={"layer": "TEXT", "insert": (3600.0, -300.0)})
+
+    wall = {
+        "element_id": "W-P01-1", "category": "wall", "ifc_class": "IfcWall", "storey_id": "F1", "storey_name": "首层",
+        "centerline_mm": [[0.0, 0.0], [8000.0, 0.0]],
+        "profile_mm": [[0.0, -100.0], [8000.0, -100.0], [8000.0, 100.0], [0.0, 100.0]],
+        "thickness_mm": 200.0, "length_mm": 8000.0, "z_bottom_mm": 0.0, "z_top_mm": 3600.0, "provenance": {"handles": []},
+    }
+    view = {"view_id": "F1", "storey_name": "首层", "bbox_mm": [-500.0, -1500.0, 9000.0, 1500.0]}
+    frame = {"transform_2d": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]}
+    dw, _ = detect_openings_in_view(doc, view, frame, [wall], 0.0, 3600.0, schedule=sched)
+    assert len(dw) == 1
+    d0 = dw[0]
+    assert d0["provenance"]["code"] == "M1022"
+    assert d0["thickness_mm"] == 60.0 and d0["host_thickness_mm"] == 200.0
+    ys_body = [p[1] for p in d0["profile_mm"]]
+    ys_void = [p[1] for p in d0["void_profile_mm"]]
+    assert min(ys_body) >= -101.0 and max(ys_body) <= -39.0
+    assert min(ys_void) <= -99.0 and max(ys_void) >= 99.0

@@ -1,0 +1,214 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>P15 · 墙段连接与缺口检查</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#19383f;background:#eef3f3;font:14px/1.6 "Microsoft YaHei",sans-serif}main{max-width:1480px;margin:auto;padding:22px}
+h1,h2,p{margin:0}h1{font-size:25px}h2{font-size:17px}.row,header,nav,footer,.tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap}header,.row{justify-content:space-between}small,.sub{color:#516d75;font-size:13px}
+header span{background:#d1e9e3;color:#125951;padding:5px 12px;border-radius:20px}nav,footer{margin:14px 0}
+button,input,select,a{font:inherit;color:inherit;border:1px solid #c9d7d9;background:white;padding:6px 11px;border-radius:6px;text-decoration:none;cursor:pointer}
+button:hover,a:hover,button:focus-visible{border-color:#128477}button[aria-pressed=true]{background:#105b58;color:#fff;border-color:#105b58}
+article{display:grid;grid-template-columns:minmax(0,1fr) 410px;gap:14px}section,aside{background:white;border:1px solid #d4e0e0;border-radius:10px;min-width:0;padding:15px}
+#map{width:100%;height:clamp(450px,66vh,810px);display:block;margin:12px 0;background:#fafcfc;border:1px solid #dae5e5;cursor:grab;touch-action:none}
+#map:active{cursor:grabbing}path{vector-effect:non-scaling-stroke;fill:none}svg text{paint-order:stroke;stroke:white;stroke-width:4px;stroke-linejoin:round;font:600 13px Consolas,monospace}
+#layers{display:flex;gap:8px 12px;flex-wrap:wrap;margin-top:8px}label{cursor:pointer;white-space:nowrap}input[type=checkbox]{vertical-align:middle;accent-color:#116862;margin:0 4px 0 0}
+.swatch{display:inline-block;vertical-align:middle;width:16px;border-bottom:3px solid;margin-right:4px}
+#detail{border-top:1px solid #dee7e7;margin-top:10px;padding-top:10px}
+#nums{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:10px 0}#nums div{padding:9px;background:#eff6f5;border-radius:6px}b{font:600 19px Consolas,monospace;display:block;margin-top:5px}#source,#hint{overflow-wrap:anywhere;white-space:pre-line}#hint{background:#fff5e7;border-left:3px solid #c97a31;padding:9px 11px;margin:10px 0}
+#list{max-height:265px;overflow:auto;margin-top:8px;border-top:1px solid #dce5e5}
+#list button{display:flex;justify-content:space-between;text-align:left;width:100%;gap:5px;border:none;border-radius:0;border-bottom:1px solid #e0e9e9;padding:8px 5px;font-size:13px;overflow-wrap:anywhere}
+#list button span{color:#4d6c74;text-align:right}#list button:hover,#list button.mark{background:#e3f4ef;color:#065b51}
+#query{width:100%;cursor:text}#reason{width:100%;margin-bottom:7px}#name{overflow-wrap:anywhere}#prev,#next{font-size:17px;padding:1px 11px}.pick{cursor:pointer}
+@media(max-width:980px){article{grid-template-columns:1fr}main{padding:10px}section,aside{padding:11px}#map{height:53vh;min-height:325px}nav{gap:5px}button,a{padding:5px 8px}#list{max-height:215px}}
+</style>
+<main>
+<header><div><small id="head"></small><h1>墙段连接与缺口检查</h1></div><span>已自检 · 待人工验收</span></header>
+<nav id="tabs"></nav>
+<article><section>
+<div class="row"><h2 id="title">建筑平面 · 全局 mm</h2><div class="tools"><button id="fit">全图</button><button id="focus">定位选中</button><button id="minus" aria-label="缩小">−</button><button id="plus" aria-label="放大">＋</button><button id="raw">仅看墙带</button></div></div>
+<div id="layers"></div>
+<svg id="map" xmlns="http://www.w3.org/2000/svg" aria-label="墙段连接与缺口叠图"><g id="world"><g id="base"></g><g id="overlay"></g></g><g id="labels" pointer-events="none"></g></svg>
+<div class="row"><span id="caption" class="sub"></span><small>滚轮缩放 · 拖动平移 · 点选定位</small></div>
+</section>
+<aside><div class="row"><h2 id="name"></h2><div class="tools"><button id="prev" aria-label="上一条">‹</button><button id="next" aria-label="下一条">›</button></div></div>
+<div id="detail"><div id="nums"></div><p id="source"></p><p id="hint"></p></div>
+<select id="reason" aria-label="按类型筛选"></select><input type="search" id="query" placeholder="查墙段、节点或缺口编号" aria-label="查墙段、节点或缺口编号">
+<div id="list"></div><small id="count"></small>
+</aside></article>
+<footer><a href="wall_segments.json">墙段</a><a href="nodes.json">节点</a><a href="gaps.json">缺口与自由端</a><a href="wall_runs.json">墙跑</a><a href="demo.json">手算用例</a><a href="report.json">批次记录</a></footer>
+<p id="note" class="sub"></p></main>
+<script>
+const data=/*DATA*/, $=s=>document.querySelector(s), map=$('#map'), rpt=data.report;
+const segs=Object.fromEntries(data.segments.map(e=>[e.id,e]));
+const labels={segments:'墙段',nodes:'节点',gaps:'缺口',runs:'墙跑',demo:'手算'};
+const typeName={corner:'直角',tee:'丁字',cross:'十字',skew:'斜交',multi:'多肢',door:'疑似门洞',opening:'洞口待核',small:'小缺口',long:'长断开',seam:'交接缝',overlap:'共线重叠'};
+const colors={corner:'#0f7b62',tee:'#d07a1c',cross:'#7a4fa0',skew:'#b14e6d',multi:'#b23b3b',door:'#e0791f',opening:'#b78d16',small:'#8b63a8',long:'#b23b3b',seam:'#6f8f99'};
+const layers={base:['墙带','#6da79a'],mid:['中线','#2f6f7e'],node:['节点','#0f7b62'],gap:['缺口','#e0791f'],run:['墙跑','#1b5e8c'],id:['编号','#264e61']};
+const fmt=n=>Number(Number(n).toFixed(3)),xy=p=>'('+p.map(fmt).join(', ')+')', modeName=e=>e.id||e.title;
+let mode='segments',chosen,filtered=[],raw=false,scale=1,cx=0,cy=0,grip,dragged=false;
+$('#head').textContent='CAD2BIM　/　P15　·　'+rpt.case_key+'　'+rpt.frame.sheet+'　'+rpt.frame.title;
+$('#note').textContent='全局 XY 毫米。只读 P14 交付墙边对的 '+rpt.segments+' 条墙段；待核与剔除项未并入。缺口只编号，不填平；疑似门洞长度 '+fmt(rpt.door_total_mm)+' mm。';
+const line=p=>'M'+p.map(([x,y])=>x+' '+(-y)).join(' L');
+function draw(paths,color,width=1,dash='',fill='none',attr=''){
+ if(!paths||!paths.length)return '';
+ return '<path d="'+paths.map(line).join(' ')+'" stroke="'+color+'" stroke-width="'+width+'" stroke-dasharray="'+(dash||'none')+'" style="fill:'+fill+'" '+attr+'/>';
+}
+function paths(e){
+ if(e.profile_mm)return [e.profile_mm.concat([e.profile_mm[0]])];
+ if(e.centerline_mm)return [e.centerline_mm];
+ if(Array.isArray(e.segments)&&e.segments.length&&typeof e.segments[0]==='object')return e.segments.map(s=>s.profile_mm.concat([s.profile_mm[0]]));
+ return e.start&&e.end?[[e.start,e.end]]:[];
+}
+const on=k=>$('#l_'+k).checked;
+Object.entries(layers).forEach(([k,[name,color]])=>{
+ const l=document.createElement('label');l.innerHTML='<input type="checkbox" id="l_'+k+'" '+(k==='gap'?'':'checked')+'><i class="swatch" style="border-color:'+color+'"></i>'+name;
+ $('#layers').append(l);l.onchange=renderMap;
+});
+Object.entries(labels).forEach(([key,name])=>{
+ const btn=document.createElement('button');btn.id=key;btn.textContent=name+' '+data[key].length;btn.onclick=()=>switchTo(key);$('#tabs').append(btn)
+});
+function fit(points){
+ const pts=points.filter(p=>p&&p.length===2);if(!pts.length)return;
+ let xs=pts.map(p=>p[0]),ys=pts.map(p=>p[1]),x=Math.min(...xs),u=Math.max(...xs),y=Math.min(...ys),v=Math.max(...ys);
+ cx=(x+u)/2;cy=(y+v)/2;scale=.85*Math.min(map.clientWidth/Math.max(u-x,500),map.clientHeight/Math.max(v-y,500));move()
+}
+function overall(){fit(data.segments.flatMap(e=>e.profile_mm))}
+function focus(){if(chosen)fit(paths(chosen).flat())}
+function move(){
+ let X=map.clientWidth/2-cx*scale,Y=map.clientHeight/2+cy*scale;
+ $('#world').setAttribute('transform','translate('+X+' '+Y+') scale('+scale+')');
+ let tag=$('#labels');tag.replaceChildren();
+ if(!chosen||raw||!on('id'))return;
+ const pts=chosen.point?[chosen.point]:paths(chosen).flat();if(!pts.length)return;
+ const a=pts[0],el=document.createElementNS('http://www.w3.org/2000/svg','text');
+ el.setAttribute('x',X+scale*a[0]+9);el.setAttribute('y',Y-scale*a[1]-9);el.setAttribute('fill','#153b48');
+ el.textContent=chosen.id||chosen.title;tag.append(el)
+}
+function nodeMark(n,big){
+ const [x,y]=n.point,color=colors[n.type]||'#b23b3b';
+ return '<circle cx="'+x+'" cy="'+(-y)+'" r="'+(big?210:130)+'" fill="white" stroke="'+color+'" stroke-width="'+(big?3:2.2)+'" vector-effect="non-scaling-stroke" class="pick" data-node="'+n.id+'"><title>'+n.id+' '+typeName[n.type]+'</title></circle>'
+}
+function gapDraw(g,big){
+ const color=colors[g.type]||'#b23b3b',poly=g.profile_mm?g.profile_mm.concat([g.profile_mm[0]]):null;
+ return (poly?draw([poly],color,big?2.4:1.4,'6 4',(colors[g.type]||'#b23b3b')+'22','class="pick" data-gap="'+g.id+'"'):'')+
+  draw([[g.start,g.end]],color,big?3:2,'2 3')
+}
+function baseMap(){
+ let svg='';
+ if(on('base'))svg+=data.segments.map((e,i)=>draw([e.profile_mm.concat([e.profile_mm[0]])],'#6da79a',1,'','#e4f2ee','class="pick" data-i="'+i+'"')).join('');
+ if(on('mid'))svg+=draw(data.segments.map(e=>e.centerline_mm),'#2f6f7e',1.1);
+ if(on('run'))svg+=draw(data.runs.map(e=>[e.start,e.end]),'#1b5e8c',1.2,'7 4');
+ return svg
+}
+function renderMap(){
+ const demo=mode==='demo',out=$('#overlay');
+ $('#base').innerHTML=(raw||demo)?'':baseMap();
+ let svg='';
+ if(!raw){
+  if(demo&&chosen){
+   svg+=draw(chosen.segments.map(e=>e.profile_mm.concat([e.profile_mm[0]])),'#6da79a',1,'','#e4f2ee');
+   svg+=chosen.nodes.map(n=>nodeMark(n,true)).join('');
+   svg+=chosen.gaps.map(g=>gapDraw(g,true)).join('');
+  }else if(mode==='nodes'&&!raw){
+   svg+=data.nodes.map(n=>nodeMark(n,chosen&&chosen.id===n.id)).join('');
+  }else if(mode==='gaps'){
+   svg+=data.gaps.map(g=>gapDraw(g,chosen&&chosen.id===g.id)).join('');
+  }else if(!raw){
+   if(on('node'))svg+=data.nodes.map(n=>nodeMark(n,false)).join('');
+   if(on('gap'))svg+=data.gaps.map(g=>gapDraw(g,false)).join('');
+  }
+  if(chosen){
+   if(mode==='segments'||mode==='runs'){
+    const ids=mode==='segments'?[chosen.id]:chosen.segments;
+    svg+=ids.map(k=>draw([segs[k].profile_mm.concat([segs[k].profile_mm[0]])],'#0d5f8a',2.2,'','#bfe4f2')).join('');
+    svg+=ids.map(k=>draw([segs[k].centerline_mm],'#0d5f8a',2.6)).join('');
+   }else if(mode==='nodes'){
+    svg+=nodeMark(chosen,true);
+   }else if(mode==='gaps'){
+    svg+=gapDraw(chosen,true);
+   }else if(demo){
+    svg+='';
+   }
+  }
+ }
+ out.innerHTML=svg;move();
+ $('#raw').textContent=raw?'恢复叠图':'仅看墙带';$('#raw').setAttribute('aria-pressed',raw);
+ $('#caption').textContent=raw?'已隐藏识别结果，只保留交付墙带。':'墙带浅绿，中线深蓝；节点按类型着色；橙色为 880–920 mm 疑似门洞，红色为长断开，灰蓝为交接缝。门洞两侧不合并。';
+}
+function details(e){
+ const t=mode==='demo'?e:null;
+ $('#name').textContent=modeName(e);$('#nums').replaceChildren();
+ const stat=(key,num,unit='mm')=>{let a=document.createElement('div'),b=document.createElement('b');a.textContent=key;b.textContent=fmt(num)+' '+unit;a.append(b);$('#nums').append(a)};
+ let src=[],hint='';
+ if(mode==='segments'){
+  stat('净长',e.length_mm);stat('墙厚',e.thickness_mm);
+  src.push('中线　'+e.centerline_mm.map(xy).join(' → '));
+  src.push('来源　'+e.edges.join('、'));
+  if(e.aliases.length)src.push('重合来源　'+e.aliases.map(a=>a.edges.join(' / ')).join('、'));
+  if(e.node_ids.length)src.push('节点　'+e.node_ids.join('、'));else src.push('节点　无');
+  src.push('墙跑　'+(e.run_id||'无'));
+  if(e.cuts.length)src.push('柱端裁切　'+e.cuts.map(c=>c.column_id).join('、'));
+  hint=e.short?'短段不足 200 mm，只登记不合并。':'方向与厚度来自 P14，连接只延长中线，不改墙带。'
+ }else if(mode==='nodes'){
+  stat('肢数',e.degree,'');stat('交角',e.angle_deg,'°');
+  src.push('类型　'+typeName[e.type]+'（'+e.type+'）','坐标　'+xy(e.point));
+  for(const m of e.members)src.push('墙段　'+m.id+'　延长 '+fmt(m.extension_mm)+' mm　'+(m.through?'穿越':'端接'));
+  hint=e.type==='cross'?'十字节点两侧墙带均未重叠；P14 交付约束下多为四段分开。':'节点坐标为两中线延长交点。延长量供 P16 开洞与墙体 IFC 使用，本步不改几何。'
+ }else if(mode==='gaps'){
+  stat('缺口长',e.length_mm);stat('墙厚',e.thickness_mm||0);
+  src.push('类型　'+typeName[e.type]+'（'+e.type+'）','前段　'+e.before+'　后段　'+e.after,'范围　'+xy(e.start)+' → '+xy(e.end));
+  if(e.node_id)src.push('节点　'+e.node_id);
+  if(e.contacts.length)src.push('横墙接触　'+e.contacts.map(c=>c.id+' '+fmt(c.contact_mm)+' mm').join('、'));
+  hint=e.type==='door'?'保留 '+fmt(e.length_mm)+' mm 疑似门洞，待 P16 对照图块确认门窗类型。':e.type==='seam'?'两端连接同一节点，横墙厚度与缺口相符。仅归并墙跑，不填补几何。':e.type==='long'?'长断开超过 3000 mm，不作洞口候选，保留待核。':'缺口独立编号，未自动填平。'
+ }else if(mode==='runs'){
+  stat('跨长',e.span_mm);stat('净长',e.length_mm);
+  src.push('墙段　'+e.segments.join('、'),'厚度　'+e.thickness_mm.join(' / ')+' mm','范围　'+xy(e.start)+' → '+xy(e.end));
+  if(e.seam_gaps.length)src.push('交接缝　'+e.seam_gaps.join('、'));
+  hint='墙跑只跨交接缝，不跨门洞或断线。'
+ }else if(mode==='demo'){
+  const r=e.report;stat('墙段',r.segments,'');stat('节点',r.nodes,'');
+  src.push('预期　'+JSON.stringify(e.expect),'节点类型　'+JSON.stringify(r.node_types),'缺口类型　'+JSON.stringify(r.gap_types),'墙跑　'+r.runs+'　短墙　'+r.short_walls,'填平长度　'+r.filled_mm+' mm');
+  hint='独立手算样例，合成数据不进入真实批次。'
+ }
+ $('#source').textContent=src.join('\n');$('#hint').textContent=hint;
+}
+function pick(e,zoom=true){
+ chosen=e;details(e);renderMap();if(zoom)focus();
+ const nodes=$('#list').children;for(const b of nodes)b.classList.toggle('mark',+b.dataset.i===filtered.indexOf(e));
+ const el=$('#list .mark');if(el)$('#list').scrollTop=el.offsetTop-$('#list').offsetTop-60
+}
+function reasonOf(e){
+ if(mode==='nodes')return typeName[e.type];
+ if(mode==='gaps')return typeName[e.type];
+ if(mode==='segments')return e.short?'短段':'墙段';
+ return e.segments.length+' 段';
+}
+function list(){
+ const val=$('#query').value.trim().toLowerCase(),why=$('#reason').value;
+ filtered=data[mode].filter(e=>(!why||reasonOf(e)===why)&&(!val||JSON.stringify(e).toLowerCase().includes(val)));
+ const el=$('#list');el.replaceChildren();$('#count').textContent='当前 '+filtered.length+' / '+data[mode].length+' 条';
+ filtered.forEach((e,i)=>{let btn=document.createElement('button'),s=document.createElement('span');btn.dataset.i=i;btn.textContent=modeName(e);
+ s.textContent=mode==='gaps'?typeName[e.type]+' '+fmt(e.length_mm)+' mm':mode==='nodes'?typeName[e.type]+' '+e.degree+' 肢':mode==='runs'?fmt(e.span_mm)+' mm':mode==='demo'?e.report.segments+' 段 / '+e.report.gaps+' 缺口':fmt(e.thickness_mm)+' mm';btn.append(s);btn.onclick=()=>pick(e);el.append(btn)});
+ if(filtered.length)pick(filtered[0],false);
+ else{chosen=null;$('#name').textContent='无匹配记录';for(let id of ['#nums','#source','#hint'])$(id).textContent='';renderMap()}
+}
+function switchTo(k){
+ mode=k;raw=false;$('#query').value='';$('#reason').replaceChildren(new Option('全部类型',''));
+ const choices=new Set(data[k].map(reasonOf));for(const why of choices)$('#reason').add(new Option(why,why));
+ $('#reason').hidden=!choices.size;$('#title').textContent=k==='demo'?'独立手算 · mm':(k==='nodes'?'节点与墙段 · 全局 mm':k==='gaps'?'缺口与断线 · 全局 mm':k==='runs'?'墙跑 · 全局 mm':'墙段 · 全局 mm');
+ for(const b of document.querySelectorAll('nav button'))b.setAttribute('aria-pressed',b.id===mode);
+ list();if(k==='demo'){if(chosen)focus();else overall()}else overall()
+}
+$('#query').oninput=list;$('#reason').onchange=list;$('#fit').onclick=()=>mode==='demo'?(chosen?focus():overall()):overall();$('#focus').onclick=focus;
+$('#raw').onclick=()=>{raw=!raw;renderMap()};
+for(let [id,step] of [['#prev',-1],['#next',1]])$(id).onclick=()=>{if(filtered.length)pick(filtered[(filtered.indexOf(chosen)+step+filtered.length)%filtered.length])};
+function zoom(f,x=0,y=0){let old=scale;scale=Math.min(4,Math.max(.004,scale*f));cx+=x*(1/old-1/scale);cy-=y*(1/old-1/scale);move()}
+$('#plus').onclick=()=>zoom(1.5);$('#minus').onclick=()=>zoom(1/1.5);
+map.onwheel=e=>{e.preventDefault();const b=map.getBoundingClientRect();zoom(e.deltaY>0?.8:1.25,e.clientX-b.left-b.width/2,e.clientY-b.top-b.height/2)};
+map.onpointerdown=e=>{grip=[e.clientX,e.clientY,cx,cy,e.target.dataset.i,e.target.dataset.node,e.target.dataset.gap];dragged=false;map.setPointerCapture(e.pointerId)};
+map.onpointermove=e=>{if(!grip)return;let x=e.clientX-grip[0],y=e.clientY-grip[1];if(Math.hypot(x,y)>4)dragged=true;cx=grip[2]-x/scale;cy=grip[3]+y/scale;move()};
+map.onpointerup=()=>{if(!grip)return;const [i,node,gap]=[grip[4],grip[5],grip[6]];grip=null;
+ if(dragged||mode==='demo')return;
+ if(node){switchTo('nodes');pick(data.nodes.find(e=>e.id===node))}
+ else if(gap){switchTo('gaps');pick(data.gaps.find(e=>e.id===gap))}
+ else if(i!==undefined){switchTo('segments');pick(data.segments[+i])}};
+map.onpointercancel=()=>grip=null;window.onresize=move;switchTo('segments');
+</script></html>

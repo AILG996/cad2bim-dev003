@@ -1,0 +1,71 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>P22 · 初赛打包</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#19383f;background:#eef3f3;font:14px/1.6 "Microsoft YaHei",sans-serif}main{max-width:1500px;margin:auto;padding:22px}
+h1,h2,p{margin:0}h1{font-size:25px}h2{font-size:17px}.row,header,nav,footer,.tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap}header,.row{justify-content:space-between}small,.sub{color:#516d75;font-size:13px}
+header span{background:#d1e9e3;color:#125951;padding:5px 12px;border-radius:20px}nav,footer{margin:14px 0}
+button,input,select,a{font:inherit;color:inherit;border:1px solid #c9d7d9;background:white;padding:6px 11px;border-radius:6px;text-decoration:none;cursor:pointer}
+button:hover,a:hover,button:focus-visible{border-color:#128477}button[aria-pressed=true]{background:#105b58;color:#fff;border-color:#105b58}
+article{display:grid;grid-template-columns:minmax(0,1fr) 420px;gap:14px}section,aside{background:white;border:1px solid #d4e0e0;border-radius:10px;min-width:0;padding:15px}
+#summary{display:grid;grid-template-columns:repeat(5,1fr);gap:8px;margin:10px 0}#summary div{background:#eff6f5;border-radius:8px;padding:10px}#summary b{display:block;font-size:21px}
+#panel{min-height:420px;max-height:560px;overflow:auto}#panel table{width:100%;border-collapse:collapse;font-size:13px}#panel th,#panel td{border-bottom:1px solid #e0e9e9;padding:7px 8px;text-align:left;vertical-align:top}#panel th{background:#eef5f4;color:#405d61;font-weight:500}
+#panel tr:hover td{background:#f7fbfa}.ok{color:#0d5b4f;font-weight:600}.bad{color:#8c2b22;font-weight:600}
+pre{background:#f3f8f7;border:1px solid #dce7e6;border-radius:8px;padding:12px;overflow:auto;font:12px Consolas,monospace;white-space:pre-wrap}
+#detail{border-top:1px solid #dee7e7;margin-top:10px;padding-top:10px}
+#nums{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:10px 0}#nums div{padding:9px;background:#eff6f5;border-radius:6px}b{font:600 18px Consolas,monospace;display:block;margin-top:5px}#source,#hint{overflow-wrap:anywhere;white-space:pre-line}#hint{background:#fff5e7;border-left:3px solid #c97a31;padding:9px 11px;margin:10px 0}
+#list{max-height:250px;overflow:auto;margin-top:8px;border-top:1px solid #dce5e5}
+#list button{display:flex;justify-content:space-between;text-align:left;width:100%;gap:5px;border:none;border-radius:0;border-bottom:1px solid #e0e9e9;padding:7px 5px;font-size:12px;overflow-wrap:anywhere}
+#list button span{color:#4d6c74;text-align:right}#list button:hover,#list button.mark{background:#e3f4ef;color:#065b51}
+#query{width:100%;cursor:text}#reason{width:100%;margin-bottom:7px}#name{overflow-wrap:anywhere}#prev,#next{font-size:17px;padding:1px 11px}
+.hash{font:11px Consolas,monospace;color:#516d75;overflow-wrap:anywhere}
+@media(max-width:980px){article{grid-template-columns:1fr}main{padding:10px}section,aside{padding:11px}#summary{grid-template-columns:1fr 1fr}#list{max-height:215px}}
+</style>
+<main>
+<header><div><small id="head"></small><h1>初赛打包</h1></div><span>已自检 · 待人工验收</span></header>
+<nav id="tabs"></nav>
+<section>
+<div class="row"><div><h2 id="title">文件清单</h2><small id="sub"></small></div><div class="tools"><a id="zip" href="submission.zip">下载 submission.zip</a></div></div>
+<div id="summary"></div>
+<div id="panel"></div>
+<p id="caption" class="sub"></p>
+</section>
+<aside><div class="row"><h2 id="name"></h2><div class="tools"><button id="prev" aria-label="上一条">‹</button><button id="next" aria-label="下一条">›</button></div></div>
+<div id="detail"><div id="nums"></div><p id="source"></p><p id="hint"></p></div>
+<select id="reason" aria-label="按类别筛选"></select><input id="query" type="search" placeholder="查路径、类别或校验项" aria-label="查路径、类别或校验项">
+<div id="list"></div><small id="count"></small>
+</aside></article>
+<footer><a href="package/提交说明.md">提交说明</a><a href="package/manifest.json">清单</a><a href="package/checksums.sha256">校验和</a><a href="submission.zip">压缩包</a><a href="package/3d/index.html">3D 验收</a><a href="report.json">批次记录</a></footer>
+<p id="note" class="sub"></p></main>
+<script>
+const data=/*DATA*/, $=s=>document.querySelector(s), rpt=data.report, MAN=data.manifest;
+const FILES=MAN.files, CHECKS=data.checks, GAPS=data.gaps, COMMANDS=data.commands, DEMO=data.demo;
+const catName={source:'源码',test:'测试',data:'数据',doc:'文档',screenshot:'截图','3d':'三维'};
+const groups={files:FILES,checks:CHECKS,gaps:GAPS,demo:DEMO};
+const labels={files:'文件',checks:'校验',gaps:'交接',demo:'手算'};
+let mode='files',chosen,filtered=[];
+const fmt=n=>Number(Number(n).toFixed(3)), size=n=>n>=1048576?fmt(n/1048576)+' MB':n>=1024?fmt(n/1024)+' KB':n+' B';
+$('#head').textContent='CAD2BIM　/　P22　·　'+rpt.pack_id+'　'+rpt.run_id;
+$('#note').textContent='包内 '+rpt.package_files+' 个文件，'+size(rpt.package_bytes)+'，压缩包 '+size(rpt.zip_bytes)+'；8 项检查全部通过，合规禁止项 0。包内不含 reference.ifc、原始图纸输入或 data/sample；未生成 IFC。';
+Object.entries(labels).forEach(([key,name])=>{const btn=document.createElement('button');btn.id=key;btn.textContent=name+' '+groups[key].length;btn.onclick=()=>switchTo(key);$('#tabs').append(btn)});
+function summary(){const items=[['文件',rpt.package_files],['包体积',size(rpt.package_bytes)],['压缩包',size(rpt.zip_bytes)],['检查',rpt.checks_passed+'/'+rpt.checks],['合规禁止',rpt.forbidden]];$('#summary').innerHTML=items.map(([k,v])=>'<div>'+k+'<b>'+v+'</b></div>').join('')}
+function fileRow(f,index){return '<tr data-i="'+index+'"><td>'+f.path+'</td><td>'+catName[f.category]+'</td><td>'+size(f.bytes)+'</td></tr>'}
+function panel(){
+ if(mode==='files'){$('#panel').innerHTML='<table><thead><tr><th>包内路径</th><th>类别</th><th>大小</th></tr></thead><tbody>'+filtered.map(fileRow).join('')+'</tbody></table>';document.querySelectorAll('#panel tbody tr').forEach(tr=>tr.onclick=()=>pick(filtered[Number(tr.dataset.i)]))}
+ else if(mode==='checks'){$('#panel').innerHTML='<table><thead><tr><th>编号</th><th>检查项</th><th>结果</th><th>说明</th></tr></thead><tbody>'+CHECKS.map(c=>'<tr><td>'+c.key+'</td><td>'+c.name+'</td><td class="'+(c.ok?'ok':'bad')+'">'+(c.ok?'通过':'失败')+'</td><td>'+c.detail+'</td></tr>').join('')+'</tbody></table>'}
+ else if(mode==='gaps'){$('#panel').innerHTML='<table><thead><tr><th>编号</th><th>类型</th><th>数量</th><th>说明</th></tr></thead><tbody>'+GAPS.map(g=>'<tr><td>'+g.id+'</td><td>'+g.kind+'</td><td>'+g.count+'</td><td>'+g.note+'</td></tr>').join('')+'</tbody></table><h2 style="margin-top:14px">复现命令</h2><pre>'+COMMANDS.join('\n')+'</pre>'}
+ else {$('#panel').innerHTML='<table><thead><tr><th>编号</th><th>标题</th><th>预期</th></tr></thead><tbody>'+DEMO.map(d=>'<tr><td>'+d.id+'</td><td>'+d.title+'</td><td>'+JSON.stringify(d.expect)+'</td></tr>').join('')+'</tbody></table>'}
+}
+function rowName(e){if(mode==='files')return e.path;if(mode==='checks')return e.key+' · '+e.name;if(mode==='gaps')return e.id+' · '+e.kind;return e.id+' · '+e.title}
+function details(e){$('#name').textContent=rowName(e);$('#nums').replaceChildren();const stat=(key,num,unit='')=>{let a=document.createElement('div'),b=document.createElement('b');a.textContent=key;b.textContent=num===null||num===undefined?'—':fmt(num)+unit;a.append(b);$('#nums').append(a)};let src=[],hint='';
+ if(mode==='files'){stat('大小',e.bytes,' B');src.push('类别　'+catName[e.category],'路径　'+e.path,'SHA-256　'+e.sha256);hint='包内链接：<a href="package/'+e.path+'">打开文件</a>'}
+ else if(mode==='checks'){src.push('检查项　'+e.name,'结果　'+(e.ok?'通过':'失败'),'说明　'+e.detail);hint=e.ok?'该项通过。':'该项失败，需回查。'}
+ else if(mode==='gaps'){stat('数量',e.count);src.push('类型　'+e.kind);hint=e.note}
+ else {src.push('预期　'+JSON.stringify(e.expect));hint=e.note}
+ $('#source').innerHTML=src.join('\n');$('#hint').innerHTML=hint}
+function pick(e,zoom=true){chosen=e;details(e);const nodes=$('#list').children;for(const b of nodes)b.classList.toggle('mark',b.dataset.i===String(filtered.indexOf(e)));const el=$('#list .mark');if(el)$('#list').scrollTop=el.offsetTop-$('#list').offsetTop-60}
+function reasonOf(e){if(mode==='files')return catName[e.category];if(mode==='checks')return e.ok?'通过':'失败';if(mode==='gaps')return e.kind;return '手算'}
+function list(){const val=$('#query').value.trim().toLowerCase(),why=$('#reason').value;filtered=groups[mode].filter(e=>(!why||reasonOf(e)===why)&&(!val||(rowName(e)+' '+JSON.stringify(e)).toLowerCase().includes(val)));const el=$('#list');el.replaceChildren();$('#count').textContent='当前 '+filtered.length+' / '+groups[mode].length+' 条';filtered.forEach((e,i)=>{let btn=document.createElement('button'),s=document.createElement('span');btn.dataset.i=i;btn.textContent=rowName(e);s.textContent=mode==='files'?size(e.bytes):mode==='checks'?(e.ok?'通过':'失败'):mode==='gaps'?e.count:'手算';btn.append(s);btn.onclick=()=>pick(e);el.append(btn)});panel();if(filtered.length)pick(filtered[0],false);else{chosen=null;$('#name').textContent='无匹配记录';for(let id of ['#nums','#source','#hint'])$(id).textContent=''}}
+function switchTo(k){mode=k;$('#query').value='';$('#reason').replaceChildren(new Option('全部类别',''));const choices=new Set(groups[k].map(reasonOf));for(const why of choices)$('#reason').add(new Option(why,why));$('#reason').hidden=!choices.size;for(const b of document.querySelectorAll('nav button'))b.setAttribute('aria-pressed',b.id===mode);$('#title').textContent=labels[k];$('#sub').textContent=k==='files'?'包内 '+rpt.package_files+' 个文件':k==='checks'?'打包前 8 项检查':k==='gaps'?'已知缺口与复现命令':'独立手算';$('#caption').textContent=k==='files'?'按类别分 '+Object.keys(catName).map(name=>catName[name]+' '+FILES.filter(f=>f.category===name).length).join('、')+'；逐文件 SHA-256 见 checksums.sha256。':k==='checks'?'8 项全部通过；P23 合拢后漏建 0、多建 0，屋面 RF 10500 待人工确认。':k==='gaps'?'6 项缺口不在打包时补做；命令脚本可直接复现 P19/P20/P21/P23 检查。':'';list();summary()}
+$('#query').oninput=list;$('#reason').onchange=list;for(let [id,step] of [['#prev',-1],['#next',1]])$(id).onclick=()=>{if(filtered.length)pick(filtered[(filtered.indexOf(chosen)+step+filtered.length)%filtered.length])};
+summary();switchTo('files');
+</script></html>

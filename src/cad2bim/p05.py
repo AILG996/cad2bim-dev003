@@ -106,11 +106,9 @@ def draw_boxes(folder, doc, paths):
         "/System/Library/Fonts/Hiragino Sans GB.ttc",
         "/Library/Fonts/Arial Unicode.ttf",
     ]
-    face = next((f for f in candidates if f and Path(f).is_file()), None)
-    if face is None:
-        raise RuntimeError(
-            "未找到可用中文字体；请设置环境变量 CAD2BIM_CJK_FONT 指向 .ttf/.ttc 字体文件"
-        )
+    # 未找到中文字体时回退到 DejaVuSans（中文可能显示为方框，但不中断无字体容器中的批处理）；
+    # 需要正确中文时请设置环境变量 CAD2BIM_CJK_FONT 指向 .ttf/.ttc 字体文件。
+    face = next((f for f in candidates if f and Path(f).is_file()), "DejaVuSans.ttf")
 
     def xy(x, y):
         return round((x - left) * scale) + 48, round((top - y) * scale) + 110

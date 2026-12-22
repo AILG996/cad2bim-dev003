@@ -1,0 +1,167 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>P14 · 墙边筛选与测厚</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#19383f;background:#eef3f3;font:14px/1.6 "Microsoft YaHei",sans-serif}main{max-width:1480px;margin:auto;padding:22px}
+h1,h2,p{margin:0}h1{font-size:25px}h2{font-size:17px}.row,header,nav,footer,.tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap}header,.row{justify-content:space-between}small,.sub{color:#516d75;font-size:13px}
+header span{background:#d1e9e3;color:#125951;padding:5px 12px;border-radius:20px}nav,footer{margin:14px 0}
+button,input,select,a{font:inherit;color:inherit;border:1px solid #c9d7d9;background:white;padding:6px 11px;border-radius:6px;text-decoration:none;cursor:pointer}
+button:hover,a:hover,button:focus-visible{border-color:#128477}button[aria-pressed=true]{background:#105b58;color:#fff;border-color:#105b58}
+article{display:grid;grid-template-columns:minmax(0,1fr) 400px;gap:14px}section,aside{background:white;border:1px solid #d4e0e0;border-radius:10px;min-width:0;padding:15px}
+#map{width:100%;height:clamp(450px,66vh,810px);display:block;margin:12px 0;background:#fafcfc;border:1px solid #dae5e5;cursor:grab;touch-action:none}
+#map:active{cursor:grabbing}path{vector-effect:non-scaling-stroke;fill:none}svg text{paint-order:stroke;stroke:white;stroke-width:4px;stroke-linejoin:round;font:600 13px Consolas,monospace}
+#layers{display:flex;gap:8px 12px;flex-wrap:wrap;margin-top:8px}label{cursor:pointer;white-space:nowrap}input[type=checkbox]{vertical-align:middle;accent-color:#116862;margin:0 4px 0 0}
+.swatch{display:inline-block;vertical-align:middle;width:16px;border-bottom:3px solid;margin-right:4px}
+#detail{border-top:1px solid #dee7e7;margin-top:10px;padding-top:10px}
+#nums{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:10px 0}#nums div{padding:9px;background:#eff6f5;border-radius:6px}b{font:600 19px Consolas,monospace;display:block;margin-top:5px}#source,#hint{overflow-wrap:anywhere;white-space:pre-line}#hint{background:#fff5e7;border-left:3px solid #c97a31;padding:9px 11px;margin:10px 0}
+#list{max-height:265px;overflow:auto;margin-top:8px;border-top:1px solid #dce5e5}
+#list button{display:flex;justify-content:space-between;text-align:left;width:100%;gap:5px;border:none;border-radius:0;border-bottom:1px solid #e0e9e9;padding:8px 5px;font-size:13px;overflow-wrap:anywhere}
+#list button span{color:#4d6c74;text-align:right}#list button:hover,#list button.mark{background:#e3f4ef;color:#065b51}
+#query{width:100%;cursor:text}#reason{width:100%;margin-bottom:7px}#name{overflow-wrap:anywhere}#prev,#next{font-size:17px;padding:1px 11px}.pick{cursor:pointer}
+@media(max-width:980px){article{grid-template-columns:1fr}main{padding:10px}section,aside{padding:11px}#map{height:53vh;min-height:325px}nav{gap:5px}button,a{padding:5px 8px}#list{max-height:215px}}
+</style>
+<main>
+<header><div><small id="head"></small><h1>墙边筛选与测厚</h1></div><span>已自检 · 待人工验收</span></header>
+<nav id="tabs"></nav>
+<article><section>
+<div class="row"><h2 id="title">建筑平面</h2><div class="tools"><button id="fit">全图</button><button id="focus">定位选中</button><button id="minus" aria-label="缩小">−</button><button id="plus" aria-label="放大">＋</button><button id="raw">仅看原图</button></div></div>
+<div id="layers"></div>
+<svg id="map" xmlns="http://www.w3.org/2000/svg" aria-label="建筑原线与配对叠图"><g id="world"><g id="base"></g><g id="overlay"></g></g><g id="labels" pointer-events="none"></g></svg>
+<div class="row"><span id="caption" class="sub"></span><small>滚轮缩放 · 拖动平移 · 点选定位</small></div>
+</section>
+<aside><div class="row"><h2 id="name"></h2><div class="tools"><button id="prev" aria-label="上一条">‹</button><button id="next" aria-label="下一条">›</button></div></div>
+<div id="detail"><div id="nums"></div><p id="source"></p><p id="hint"></p></div>
+<select id="reason" aria-label="按原因筛选"></select><input type="search" id="query" placeholder="查原线编号、柱号或厚度" aria-label="查原线编号、柱号或厚度">
+<div id="list"></div><small id="count"></small>
+</aside></article>
+<footer><a href="wall_edge_pairs.json">P15 墙边对</a><a href="held.json">待核与未配线</a><a href="rejected.json">剔除依据</a><a href="drawing.json">底图数据</a><a href="demo.json">手算用例</a></footer>
+<p id="note" class="sub"></p></main>
+<script>
+const data=/*DATA*/, $=s=>document.querySelector(s), map=$('#map'), rpt=data.report, edges=Object.fromEntries(data.edges.map(e=>[e.id,e]));
+const labels={pairs:'通过',held:'待核',edges:'候选线',excluded:'剔除线',rejected:'拒绝配对',demo:'手算'};
+const layers={base:['原线','#83979e'],dim:['标注','#ac8959'],cols:['P11 柱','#7454a3'],pair:['通过','#087f70'],mid:['中线','#e8751d'],no:['剔除','#bb5156'],id:['编号','#264e61']};
+const fmt=n=>Number(n.toFixed(3)),xy=p=>'('+p.map(fmt).join(', ')+')', modeName=e=>e.id||e.title||e.edges.join(' + ');
+let mode='pairs',chosen,filtered=[],raw=false,scale=1,cx=0,cy=0,grip,dragged=false;
+$('#head').textContent='CAD2BIM　/　P14　·　'+rpt.case_key+'　'+rpt.frame.sheet+'　'+rpt.frame.title;
+$('#note').textContent=rpt.settings.words.map(w=>w.text).join('')+' mm。尺寸来自原线投影，厚度说明仅用于复核。底图显示建筑直线、直边多段线和尺寸块线段，未显示完整 CAD 注释。';
+const line=p=>'M'+p.map(([x,y])=>x+' '+(-y)).join(' L');
+function draw(paths,color,width=1,dash='',fill='none',attr=''){
+ if(!paths.length)return '';
+ return '<path d="'+paths.map(line).join(' ')+'" stroke="'+color+'" stroke-width="'+width+'" stroke-dasharray="'+(dash||'none')+'" style="fill:'+fill+'" '+attr+'/>';
+}
+const on=k=>$('#l_'+k).checked;
+Object.entries(layers).forEach(([k,[name,color]])=>{
+ const l=document.createElement('label');l.innerHTML='<input type="checkbox" id="l_'+k+'" '+(k==='no'?'':'checked')+'><i class="swatch" style="border-color:'+color+';border-bottom-style:'+(k==='no'?'dashed':'solid')+'"></i>'+name;
+ $('#layers').append(l);l.onchange=renderMap;
+});
+Object.entries(labels).forEach(([key,name])=>{
+ const btn=document.createElement('button');btn.id=key;btn.textContent=name+' '+data[key].length;btn.onclick=()=>switchTo(key);$('#tabs').append(btn)
+});
+const orig=draw(data.context,'#96a8ae',.8), dimensions=draw(data.excluded.filter(e=>e.kind==='DIMENSION').flatMap(e=>e.paths),'#c8b394',.8);
+function paths(e){return e.segments||e.paths||(e.edges?e.edges.map(k=>edges[k].xy_mm):[e.xy_mm])}
+function fit(points){
+ let xs=points.map(p=>p[0]),ys=points.map(p=>p[1]),x=Math.min(...xs),u=Math.max(...xs),y=Math.min(...ys),v=Math.max(...ys);
+ cx=(x+u)/2;cy=(y+v)/2;scale=.85*Math.min(map.clientWidth/Math.max(u-x,500),map.clientHeight/Math.max(v-y,500));move()
+}
+function overall(){fit(mode==='demo'&&chosen?paths(chosen).flat():data.edges.flatMap(e=>e.xy_mm))}
+function focus(){if(chosen)fit(paths(chosen).flat())}
+function move(){
+ let X=map.clientWidth/2-cx*scale,Y=map.clientHeight/2+cy*scale;
+ $('#world').setAttribute('transform','translate('+X+' '+Y+') scale('+scale+')');
+ let tag=$('#labels');tag.replaceChildren();
+ if(!chosen||raw||!on('id'))return;
+ const lines=paths(chosen);
+ lines.slice(0,2).forEach((path,i)=>{
+  const a=path[0],b=path.at(-1),el=document.createElementNS('http://www.w3.org/2000/svg','text');
+  el.setAttribute('x',X+scale*(a[0]+b[0])/2+8);el.setAttribute('y',Y-scale*(a[1]+b[1])/2+(i?17:-8));el.setAttribute('fill','#153b48');
+  el.textContent=chosen.edges?.[i]||chosen.id||('AB'[i]);tag.append(el)
+ });
+}
+function renderMap(){
+ const demo=mode==='demo',out=$('#overlay');
+ $('#base').innerHTML=demo?(chosen?draw(paths(chosen),'#97a5a9',1):''):(on('base')?orig:'')+(on('dim')?dimensions:'');
+ let svg='';
+ if(!raw&&!demo){
+  if(on('cols'))svg+=draw(data.pending.map(t=>t.ring),'#985314',1.5,'5 3','#fce2b2')+draw(data.columns.map(t=>t.ring),'#7150a0',1.3,'','#d9c8f2');
+  if(on('no'))svg+=draw(data.excluded.flatMap(paths),'#bd585b',1,'5 4');
+  if(mode==='edges')svg+=draw(data.edges.map(t=>t.xy_mm),'#327696',1.2);
+  if(mode==='held')svg+=draw(data.held.map(t=>t.profile_mm.concat([t.profile_mm[0]])),'#b57612',1.2,'5 3','#fce9bf');
+  if(on('pair'))svg+=data.pairs.map((e,i)=>draw([e.profile_mm.concat([e.profile_mm[0]])],'#118977',1.35,'','#beebe1','class="pick" data-i="'+i+'"')).join('');
+  if(on('mid'))svg+=draw(data.pairs.map(e=>e.centerline_mm),'#de742c',.9);
+ }
+ if(chosen&&!raw){
+  const reject=['excluded','rejected'].includes(mode)||demo&&!chosen.result;
+  const t=demo?chosen.result:chosen;
+  svg+='<g pointer-events="none">'+draw(paths(chosen),reject?'#b9373c':'#254e77',2.2,'6 4');
+  if(t?.sides_mm&&!reject){
+   if(on('pair'))svg+=draw(t.sides_mm,mode==='held'?'#ac7012':'#056255',3);
+   if(on('mid'))svg+=draw([t.centerline_mm],'#ee6411',2.4)+draw([[t.sides_mm[0][0],t.sides_mm[1][0]],[t.sides_mm[0][1],t.sides_mm[1][1]]],'#e36718',1.5);
+  }else if(!reject)svg+=draw(paths(chosen),'#13588e',2);
+  svg+='</g>'
+ }
+ out.innerHTML=svg;move();
+ $('#raw').textContent=raw?'恢复叠图':'仅看原图';$('#raw').setAttribute('aria-pressed',raw);
+ $('#caption').textContent=raw?'已隐藏识别结果，保留底图线段。':'深蓝虚线为选中原线，深绿实线为有效公段，橙线为中线，红色虚线为剔除线，黄色柱框待核。'
+}
+function details(e){
+ const t=mode==='demo'?e.result:e;
+ $('#name').textContent=modeName(e);$('#nums').replaceChildren();
+ const stat=(key,num)=>{let a=document.createElement('div'),b=document.createElement('b');a.textContent=key;b.textContent=fmt(num)+' mm';a.append(b);$('#nums').append(a)};
+ let src=[],hint=e.reason||'';
+ if(t?.centerline_mm){
+  stat('垂直厚度',t.thickness_mm);stat('净公共长度',t.overlap_length_mm);
+  src.push('中线　'+t.centerline_mm.map(xy).join(' → '),'两侧距离　'+fmt(t.thickness_mm/2)+' mm');
+  if(t.hatches?.length)src.push('砖填充　'+t.hatches.join('、'));
+  if(t.aliases?.length)src.push('重合来源　'+t.aliases.map(v=>v.edges.join(' / ')).join('、'));
+  if(t.cuts?.length)src.push('原公共长度 '+fmt(t.original_overlap_mm)+' mm，避让柱 '+t.cuts.map(v=>v.column_id).join('、'));
+  if(t.pending)src.push('待核柱　'+t.pending.join('、'));
+  if(t.conflicts)src.push('冲突　'+t.conflicts.join('、'));
+ }
+ if(e.edges)for(const k of e.edges)src.push(k+'　'+edges[k].layer+'　'+edges[k].xy_mm.map(xy).join(' → '));
+ if(mode==='excluded'||mode==='edges'){
+  src.push(e.kind+'　'+e.layer);
+  if(e.text)src.push('标注原文　'+e.text+'　位置 '+xy(e.at));
+  if(e.columns?.length)src.push('柱号　'+e.columns.join('、'));
+  if(e.xy_mm)src.push(e.xy_mm.map(xy).join(' → '));
+  if(mode==='edges'){
+   const group=data.pairs.filter(q=>[q,...(q.aliases||[])].some(v=>v.edges.includes(e.id)));
+   hint=group.length?'交付关联　'+group.map(g=>g.id).join('、'):'未进入交付。请在待核或拒绝配对中查此编号。'
+  }
+ }
+ if(mode==='demo'){
+  src.push(...e.segments.map((s,i)=>'AB'[i]+'　'+s.map(xy).join(' → ')));
+  hint=t?'检查两端等距，反转端点后几何结果不变。':'此组不成墙，不生成中线。'
+ }
+ $('#source').textContent=src.join('\n');$('#hint').textContent=hint||'两边共用一块砖填充，厚度与图纸说明一致。点击「仅看原图」检查漏选。';
+}
+function pick(e,zoom=true){
+ chosen=e;details(e);renderMap();if(zoom)focus();
+ const nodes=$('#list').children;for(const b of nodes)b.classList.toggle('mark',+b.dataset.i===filtered.indexOf(e));
+ const el=$('#list .mark');if(el)$('#list').scrollTop=el.offsetTop-$('#list').offsetTop-60
+}
+function list(){
+ const val=$('#query').value.trim().toLowerCase(),why=$('#reason').value;
+ filtered=data[mode].filter(e=>(!why||e.reason===why)&&(!val||JSON.stringify(e).toLowerCase().includes(val)));
+ const el=$('#list');el.replaceChildren();$('#count').textContent='当前 '+filtered.length+' / '+data[mode].length+' 条';
+ filtered.forEach((e,i)=>{let btn=document.createElement('button'),s=document.createElement('span');btn.dataset.i=i;btn.textContent=modeName(e);
+ s.textContent=e.reason||e.layer||(e.thickness_mm?fmt(e.thickness_mm)+' mm':e.result?'可配对':'不配对');btn.append(s);btn.onclick=()=>pick(e);el.append(btn)});
+ if(filtered.length)pick(filtered[0],false);
+ else{chosen=null;$('#name').textContent='无匹配记录';for(let id of ['#nums','#source','#hint'])$(id).textContent='';renderMap()}
+}
+function switchTo(k){
+ mode=k;raw=false;$('#query').value='';$('#reason').replaceChildren(new Option('全部原因',''));
+ const choices=new Set(data[k].map(e=>e.reason).filter(Boolean));for(const why of choices)$('#reason').add(new Option(why,why));
+ $('#reason').hidden=!choices.size;$('#title').textContent=k==='demo'?'独立手算 · mm':'建筑平面 · mm';
+ for(const b of document.querySelectorAll('nav button'))b.setAttribute('aria-pressed',b.id===mode);
+ list();overall()
+}
+$('#query').oninput=list;$('#reason').onchange=list;$('#fit').onclick=overall;$('#focus').onclick=focus;
+$('#raw').onclick=()=>{raw=!raw;renderMap()};
+for(let [id,step] of [['#prev',-1],['#next',1]])$(id).onclick=()=>{if(filtered.length)pick(filtered[(filtered.indexOf(chosen)+step+filtered.length)%filtered.length])};
+function zoom(f,x=0,y=0){let old=scale;scale=Math.min(4,Math.max(.004,scale*f));cx+=x*(1/old-1/scale);cy-=y*(1/old-1/scale);move()}
+$('#plus').onclick=()=>zoom(1.5);$('#minus').onclick=()=>zoom(1/1.5);
+map.onwheel=e=>{e.preventDefault();const b=map.getBoundingClientRect();zoom(e.deltaY>0?.8:1.25,e.clientX-b.left-b.width/2,e.clientY-b.top-b.height/2)};
+map.onpointerdown=e=>{grip=[e.clientX,e.clientY,cx,cy,e.target.dataset.i];dragged=false;map.setPointerCapture(e.pointerId)};
+map.onpointermove=e=>{if(!grip)return;let x=e.clientX-grip[0],y=e.clientY-grip[1];if(Math.hypot(x,y)>4)dragged=true;cx=grip[2]-x/scale;cy=grip[3]+y/scale;move()};
+map.onpointerup=()=>{if(!grip)return;const i=grip[4];grip=null;if(!dragged&&i!==undefined){switchTo('pairs');pick(data.pairs[+i])}};
+map.onpointercancel=()=>grip=null;window.onresize=move;switchTo('pairs');
+</script></html>

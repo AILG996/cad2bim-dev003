@@ -1,0 +1,108 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>P11 · 结构柱定位与截面核对</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f1f5f7;color:#15364a;font:14px/1.55 "Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+header{background:#113045;color:white}main,.bar{width:min(1540px,95%);margin:auto}.bar,nav,.row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}.bar{padding:17px 0}small{color:#7ed7ca;letter-spacing:2px}
+h1{margin:2px 0;font-size:24px}h2{margin:0 0 8px;font-size:17px}a{color:#056982;text-underline-offset:4px}nav a{color:white}button,select{padding:7px 11px;background:white;border:1px solid #becfd9;color:#15364a;border-radius:6px;font:inherit;max-width:100%;cursor:pointer}button.active{background:#14435b;color:white}#controls{margin:15px 0}
+article{display:grid;grid-template-columns:1fr 1.2fr 1fr;gap:12px}section,details{padding:16px;min-width:0;border:1px solid #dce5e9;border-radius:9px;background:white;overflow-wrap:anywhere}
+svg{width:100%;display:block;background:#f5f9fb;border-radius:6px}svg text{font-family:"Microsoft YaHei",sans-serif;font-size:13px;fill:#2e4e61}
+#plan{max-height:430px}#cross{max-height:324px}#detail{max-height:165px}p{margin:7px 0}.muted,footer{color:#546f80;font-size:13px}.good{color:#006d61}.bad{color:#ab391a}
+#status{padding:10px 15px;border-radius:6px;background:#ddf3eb;margin-bottom:13px}#status.bad{background:#ffe4d8}
+#numbers{font-size:19px;color:#006e69;font-weight:600}table{border-collapse:collapse;width:100%;text-align:right;font-size:13px}td,th{padding:5px;border-bottom:1px solid #e3ebef}th{color:#526f82;font-weight:400}td:first-child,th:first-child{text-align:left}details{margin-top:12px}summary{cursor:pointer;font-weight:bold}#grid button{padding:3px 7px;font-size:13px}.scroll{overflow:auto}#grid{min-width:780px}code{font-size:13px}.pick{cursor:pointer}.pick:hover rect{stroke:#003d52;stroke-width:4}.line{border-top:1px solid #e4ebee;margin-top:10px;padding-top:9px}footer{padding:10px 0 22px;overflow-wrap:anywhere}
+@media(max-width:1050px){article{grid-template-columns:1fr 1fr}article section:last-child{grid-column:span 2}#detail{max-height:205px}}
+@media(max-width:690px){article{display:block}section{margin-bottom:10px;padding:12px}h1{font-size:21px}main,.bar{width:94%}#controls{gap:6px}button,select{font-size:13px}td,th{padding:4px}}
+</style>
+<header><div class="bar"><div><small>CAD2BIM　/　P11　　实柱核对</small><h1 id="heading"></h1></div><nav id="links"></nav></div></header>
+<main><div class="row" id="controls"><div class="row"><select id="choice" aria-label="选择柱"></select><button id="single">单柱试验</button><button id="batch">批量复核</button></div>
+<div class="row"><button id="normal">原件回读</button><button id="snap">错例 · 吸到轴心</button></div></div><div id="status"></div>
+<article>
+<section><div class="row"><h2>原图柱位</h2><a id="png">平面叠图 PNG</a></div><svg id="plan" viewBox="0 0 360 420"></svg>
+<p class="muted">点击柱位切换。深色为当前柱，绿色为其余合格柱，橙色为暂缓。轴线与柱轮廓按同一比例绘制。</p>
+<p id="count"></p><p id="planId" class="line"></p></section>
+<section><h2 id="sectionName"></h2><svg id="cross" viewBox="0 0 420 320"></svg>
+<div class="row"><span class="good">━ 原始 DXF</span><span style="color:#7548ad" id="legend">┄ IFC 实测剖面</span><span>＋ 轴交点</span></div>
+<p id="offset"></p><table id="edges"></table><p class="muted">四边相对轴交点计正负。向右、向上为正，单位 mm。</p></section>
+<section><h2 id="tableTitle"></h2><svg id="detail" viewBox="0 0 360 160"></svg>
+<p id="numbers"></p><p id="span"></p><p id="dimensions" class="muted"></p>
+<div class="line"><h2>标高和体积</h2><table id="levels"></table><p id="height"></p><p id="basis" class="muted"></p></div>
+</section></article>
+<section style="margin-top:12px"><div class="row"><h2 id="guid"></h2><div class="row"><a id="parts">构件记录</a><a id="map">编号映射</a><a id="qc">逐边检查</a><a href="snap_test.json">错例与恢复</a></div></div><div id="trace" class="muted"></div></section>
+<details open><summary id="tableHead"></summary><div class="scroll"><table id="grid"></table></div></details>
+<details open><summary>暂缓项与原因</summary><div id="held"></div></details><footer id="file"></footer></main>
+<script>
+const d=/*DATA*/,r=d.summary,$=id=>document.getElementById(id),fmt=x=>String(+x.toFixed(6)),sign=x=>(x>1e-6?'+':'')+fmt(x);
+let index=0,batch=false,fault=false;
+function add(p,t,s,c=''){let el=document.createElement(t);el.textContent=s;el.className=c;p.append(el);return el}
+function svg(p,t,attrs,s=''){let e=document.createElementNS('http://www.w3.org/2000/svg',t);for(let [k,v] of Object.entries(attrs))e.setAttribute(k,v);e.textContent=s;p.append(e);return e}
+function line(g,x,y,u,v,c='#9eb6c3',w=1,dash=''){return svg(g,'line',{x1:x,y1:y,x2:u,y2:v,stroke:c,'stroke-width':w,'stroke-dasharray':dash})}
+function text(g,x,y,s,anchor='middle'){return svg(g,'text',{x,y,'text-anchor':anchor},s)}
+function poly(g,pts,c,fill='none',w=2,dash=''){return svg(g,'polygon',{points:pts.join(' '),stroke:c,fill,'stroke-width':w,'stroke-dasharray':dash})}
+function tr(t,arr,header=false){let l=add(t,'tr','');return arr.map(s=>add(l,header?'th':'td',s))}
+$('heading').textContent=r.case_id+'　'+r.sheet+'　'+r.title;
+$('png').href=d.png;$('count').textContent='候选 '+r.candidates+' 根　通过 '+r.accepted+' 根　暂缓 '+r.held+' 根';
+$('tableHead').textContent='批量模型 · '+r.accepted+' 根柱的来源与实测结果';
+$('file').textContent='结构图 SHA-256　'+r.sha256+'　/　批次 '+r.run_id;
+const grid=$('grid');tr(grid,['批量模型构件','轴号','柱表号','原始轮廓','截面 mm','偏心 X / Y mm','体积 m³','最大偏差 mm'],true);
+d.cols.forEach(({record:e,check:m},i)=>{
+ let p=e.provenance;add($('choice'),'option',e.element_id).value=i;
+ let td=tr(grid,['',p.axes.map(a=>a.label).join(' / '),p.table.label_id,p.profile_id,p.table.size_mm.join(' × '),e.offset_mm.map(sign).join(' / '),fmt(m.volume_m3),fmt(m.max_error_mm)]);
+ add(td[0],'button',e.element_id).onclick=()=>{select(i,true);window.scrollTo(0,0)}
+});
+for(let h of d.held)add($('held'),'p',h.id+'　'+h.reason);
+function plan(){
+ let g=$('plan');g.replaceChildren();
+ let all=d.cols.flatMap(o=>o.record.profile_mm),xx=all.map(p=>p[0]),yy=all.map(p=>p[1]),x0=Math.min(...xx),x1=Math.max(...xx),y0=Math.min(...yy),y1=Math.max(...yy);
+ let k=Math.min(266/(x1-x0),330/(y1-y0)),X=x=>180+(x-(x0+x1)/2)*k,Y=y=>210-(y-(y0+y1)/2)*k;
+ for(let a of d.axes){
+ let x=X(a.a[0]),y=Y(a.a[1]);line(g,x,y,X(a.b[0]),Y(a.b[1]),a.label?'#9cb4c1':'#d2e0e5',1,'6 4');
+ if(a.label){let cx=a.vertical?x:22,cy=a.vertical?20:y;svg(g,'circle',{cx,cy,r:9,fill:'white',stroke:'#a9bfc9'});text(g,cx,cy+4,a.label)}
+ }
+ for(let h of d.held)svg(g,'rect',{x:X(h.xy[0]),y:Y(h.xy[1])-7,width:7,height:7,fill:'#da8424'});
+ d.cols.forEach(({record:e},i)=>{
+ const [x,y]=e.center_mm,q=svg(g,'g',{class:'pick'});svg(q,'title',{},e.element_id);
+ svg(q,'rect',{x:X(x)-8,y:Y(y)-8,width:16,height:16,fill:'transparent'});
+ poly(q,e.profile_mm.map(([u,v])=>[X(u),Y(v)]),i===index?'#11354b':'#007c73',i===index?'#11354b':'#55b9a5',1.5);
+ if(i===index){svg(q,'circle',{cx:X(x),cy:Y(y),r:10,stroke:'#124d70',fill:'none','stroke-width':2});let dx=x>(x0+x1)/2?-1:1;text(q,X(x)+dx*15,Y(y)+4,e.provenance.table.mark,dx>0?'start':'end')}
+ q.onclick=()=>select(i,true)
+ })
+}
+function select(i,multi,snap=false){
+ index=i;batch=multi;fault=snap;
+ $('choice').value=i;
+ for(let [k,on] of Object.entries({normal:!fault,snap:fault,single:!batch,batch}))$(k).className=on?'active':'';
+ const {record:e,check:multiCheck,detail}=d.cols[i],m=batch?multiCheck:d.single,p=e.provenance,t=p.table,links=d.links[batch?'batch':'single'];
+ $('links').replaceChildren();
+ for(let [k,v] of Object.entries({p08:'P08 检查',p09:'P09 建模',p10:'P10 回读',ifc:batch?r.accepted+' 柱 IFC':'单柱 IFC'}))add($('links'),'a',v).href=links[k];
+ if(fault)add($('links'),'a','错例 IFC').href='snapped.ifc';
+ $('parts').href=(batch?'batch/':'')+'parts_columns.json';$('map').href=new URL('mapping.json',links.p09).href;$('qc').href=(batch?'batch/':'')+'edge_checks.json';
+ $('status').className=fault?'bad':'good';$('status').textContent=e.element_id+'　'+(fault?'已拦截轴心吸附副本　ΔX '+sign(r.snap_delta_mm[0])+' mm　ΔY '+sign(r.snap_delta_mm[1])+' mm　截面与体积未变':'原始 DXF 与落盘 IFC 对照通过　四边和标高最大偏差 '+fmt(m.max_error_mm)+' mm');
+ $('planId').textContent='平面轮廓 '+p.profile_id+'　柱号 '+p.label_id+'　图对 '+e.pair_id;
+ $('sectionName').textContent=p.axes.map(a=>a.label).join(' / ')+' 轴　·　Z '+fmt(m.cut_z_mm)+' mm 水平剖面';
+ $('guid').textContent=(batch?'批量':'单柱')+'模型　STEP #'+m.step_id+'　GlobalId '+m.global_id;
+ $('trace').textContent='structure.dxf　/　'+p.view_id+'　/　轴线 '+p.axes.map(a=>a.line_id).join('、')+'　/　柱表编号 '+t.label_id+'　/　区段 '+t.span_id+'　/　原图截面 '+t.section_id;
+ $('legend').textContent=fault?'┄ 错例剖面':'┄ IFC 实测剖面';
+ $('offset').textContent='原图柱心偏移　X '+sign(e.offset_mm[0])+'　Y '+sign(e.offset_mm[1])+' mm';
+ const diff=fault?r.snap_delta_mm:[0,0,0],edges=$('edges');edges.replaceChildren();tr(edges,['方位','尺寸句柄','原图','回读','差值'],true);
+ e.edge_distances_mm.forEach((v,j)=>{let b=m.edge_distances_mm[j]+diff[j>>1];let cells=tr(edges,[['左','右','下','上'][j],p.edges[j].id,sign(v),sign(b),sign(b-v)]);if(fault)cells[4].className='bad'});
+ const g=$('cross');g.replaceChildren();let [ax,ay]=e.axis_point_mm;
+ const scale=118/Math.max(...e.edge_distances_mm.map(Math.abs)),X=x=>210+(x-ax)*scale,Y=y=>160-(y-ay)*scale;
+ line(g,15,160,405,160,'#7296aa',1.2,'10 4 2 4');line(g,210,12,210,308,'#7296aa',1.2,'10 4 2 4');
+ text(g,388,152,'+X');text(g,229,22,'+Y');
+ poly(g,m.source_profile_mm.map(([x,y])=>[X(x),Y(y)]),'#087b70','#118c7a1a',5);
+ poly(g,m.section_mm.map(([x,y])=>[X(x+diff[0]),Y(y+diff[1])]),fault?'#ba4124':'#8249b0','none',2.5,'7 4');
+ const cx=X(e.center_mm[0]),cy=Y(e.center_mm[1]);line(g,210,160,cx,cy,'#de6829',2);svg(g,'circle',{cx,cy,r:4,fill:'#de6829'});line(g,204,160,216,160,'#17334c',2);line(g,210,154,210,166,'#17334c',2);
+ text(g,X(m.min_mm[0])-8,177,sign(e.edge_distances_mm[0]),'end');text(g,X(m.max_mm[0])+8,177,sign(e.edge_distances_mm[1]),'start');
+ text(g,210,Y(m.max_mm[1])-10,sign(e.edge_distances_mm[3]));text(g,210,Y(m.min_mm[1])+18,sign(e.edge_distances_mm[2]));
+ const box=$('detail');box.replaceChildren();let [w,h]=t.size_mm,ratio=104/Math.max(w,h);
+ for(let pts of detail)poly(box,pts.map(([x,y])=>[180+(x/t.scale-w/2)*ratio,75-(y/t.scale-h/2)*ratio]),'#28617d','none',1.2);
+ text(box,180,149,w+' mm');text(box,276,80,h+' mm');
+ $('tableTitle').textContent=t.mark+'　·　柱表详图';$('numbers').textContent=w+' × '+h+' mm　/　'+fmt(m.volume_m3)+' m³';
+ $('span').textContent=t.span+'　·　详图放大 '+t.scale+' 倍';$('dimensions').textContent='尺寸句柄 '+t.dims.map(o=>o.id).join('、')+'　方向 '+e.rotation_rad+' rad';
+ const levels=$('levels');levels.replaceChildren();tr(levels,['层面','来源','板顶 mm','回读 mm'],true);
+ p.levels.forEach((q,j)=>tr(levels,[q.storey_id,q.source.id,q.struct_mm,fmt((j?m.max_mm:m.min_mm)[2])]));
+ $('height').textContent='柱高 '+fmt(e.z_top_mm-e.z_bottom_mm)+' mm　·　楼层原点 '+p.levels[0].finish_mm+' mm';
+ $('basis').textContent='层原点采用建筑完成面。柱底相对原点 '+sign(e.z_bottom_mm-p.levels[0].finish_mm)+' mm，按结构板顶放置。';
+ plan();
+}
+$('choice').onchange=()=>select(+$('choice').value,true);$('single').onclick=()=>select(0,false);$('batch').onclick=()=>select(index,true);$('normal').onclick=()=>select(index,batch);$('snap').onclick=()=>select(0,false,true);select(0,false);
+</script></html>

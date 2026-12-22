@@ -1,301 +1,307 @@
-"""P11 真实偏心柱：从 P04–P07 已核准成果中识别真实柱，独立复量后走 P08→P09→P10 闭环。
-
-本模块只读取 P04–P07 的既有产物，不修改上游批次，不读取 reference.ifc；
-P11 的第二条测量路径（column_audit）直接回原始 structure.dxf 句柄复量，
-不依赖 P07 矩阵或导出日志，用于和 3D 回读结果互相校验。
-"""
-
-from __future__ import annotations
+"""P11 从墙柱平面、柱表和结构层高表提取实柱，交 P08–P10 独立重开。"""
 
 import argparse
 from datetime import datetime
-import json
 from pathlib import Path
-import time
+from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import get_context
+import re
+import sys
 import webbrowser
 
 import ezdxf
+import ifcopenshell
 
-from cad2bim import p08, p09, p10
-from cad2bim.geo.column_audit import check_readback, survey
-from cad2bim.geo.column_sections import recognize
-from cad2bim.io.spec_parser import parse_instruction
-from cad2bim.p02 import dump, load
-
-VERSION = "P11.1"
-P04_LAYERS = {
-    "COLU",
-    "COLU_DIM",
-    "柱集中标注",
-    "柱表文字",
-    "柱表边线",
-    "柱截面轮廓",
-    "柱尺寸标注",
-}
+from cad2bim import p08, p09, p10 as reader
+from cad2bim.geo.column_sections import recognize, one, require, close
+from cad2bim.geo.column_audit import survey, check_readback
+from cad2bim.ifc_engine.readback import digest, compare
+from cad2bim.p02 import load, dump, embedded
 
 
-def _latest_run(root: Path, case_id: str, marker: str) -> Path:
-    candidates = []
-    for path in sorted(root.glob("*/report.json")):
-        run = path.parent
-        if (run / case_id / marker).exists():
-            candidates.append(run)
-    if not candidates:
-        raise FileNotFoundError(f"找不到 {root} 下包含 {case_id}/{marker} 的批次")
-    return candidates[-1]
-
-
-def resolve_inputs(case_id: str, artifacts: Path) -> dict[str, Path]:
-    p04 = _latest_run(artifacts / "p04" / "sample", case_id, "structure/flat_geometry.json")
-    p05 = _latest_run(artifacts / "p05" / "sample", case_id, "structure/views.json")
-    p06 = _latest_run(artifacts / "p06" / "sample", case_id, "structure/grids.json")
-    p07 = _latest_run(artifacts / "p07" / "sample", case_id, "frames.json")
-    return {"p04": p04, "p05": p05, "p06": p06, "p07": p07}
-
-
-def _verify_chain(inputs: dict[str, Path], case_id: str) -> None:
-    p05 = load(inputs["p05"] / case_id / "structure/views.json")
-    p06 = load(inputs["p06"] / case_id / "structure/grids.json")
-    p07 = load(inputs["p07"] / case_id / "frames.json")
-    if p05["p04_run"] != inputs["p04"].name:
-        raise ValueError("P05 与 P04 批次不一致")
-    if p06["p05_run"] != inputs["p05"].name or p06["p04_run"] != inputs["p04"].name:
-        raise ValueError("P06 与 P04/P05 批次不一致")
-    if (
-        p07["p06_run"] != inputs["p06"].name
-        or p07["p05_run"] != inputs["p05"].name
-        or p07["p04_run"] != inputs["p04"].name
-    ):
-        raise ValueError("P07 与 P04/P05/P06 批次不一致")
-
-
-def _view_rows(rows: list[dict], bbox: list[float], margin_mm: float = 1000.0) -> list[dict]:
-    x0, y0, x1, y1 = [float(v) for v in bbox[:4]]
-    return [
-        r
-        for r in rows
-        if r["layer"] in P04_LAYERS
-        and x0 - margin_mm <= r["bbox_mm"][0] <= x1 + margin_mm
-        and y0 - margin_mm <= r["bbox_mm"][1] <= y1 + margin_mm
-    ]
-
-
-def _candidate_views(inputs: dict[str, Path], case_id: str) -> list[dict]:
-    grids = load(inputs["p06"] / case_id / "structure/grids.json")
-    views = {v["view_id"]: v for v in load(inputs["p05"] / case_id / "structure/views.json")["views"]}
-    frames = load(inputs["p07"] / case_id / "frames.json")
-    pairs = {(p["structure"], p["storey_id"]): p for p in frames["pairs"]}
-    out = []
-    for grid in grids["views"]:
-        if "墙柱" not in grid.get("title", "") or grid.get("hold_reason"):
-            continue
-        view = views.get(grid["view_id"])
-        pair = pairs.get((grid["view_id"], grid["storey_ids"][0]))
-        if not view or not pair:
-            continue
-        if not (pair.get("ready_3d") and pair.get("xy_status") == "通过"):
-            continue
-        out.append({"grid": grid, "view": view, "pair": pair})
-    return out
-
-
-def _select_view(
-    candidates: list[dict],
-    rows: list[dict],
-    levels: dict,
-    origin_labels: list[str],
-) -> tuple[dict, list[dict], list[dict]]:
-    attempts = []
-    for item in candidates:
-        bounded = _view_rows(rows, item["grid"]["bbox_mm"])
-        try:
-            found, held = recognize(bounded, item["grid"], item["view"], item["pair"], levels, origin_labels)
-        except ValueError as exc:
-            attempts.append({"view_id": item["grid"]["view_id"], "title": item["grid"]["title"], "error": str(exc)})
-            continue
-        attempts.append(
-            {
-                "view_id": item["grid"]["view_id"],
-                "title": item["grid"]["title"],
-                "found": len(found),
-                "held": len(held),
-            }
+def sources(report, cid, sid):
+    """按上游报告追溯全部批次，不混用最新与先前成果。"""
+    require(re.fullmatch(r"[\w-]+", cid) and re.fullmatch("F[1-9]", sid), "题号或层号不合法")
+    report = report.resolve()
+    p = load(report)
+    pack = p["pack_id"]
+    key = pack + ":" + cid
+    require(
+        report.name == "report.json"
+        and report.parent.parent.name == pack
+        and report.parent.name == p["run_id"]
+        and p["version"] == "P07.1"
+        and p["unit"] == "mm"
+        and key in p["complete_cases"],
+        "非完整 P07 批次",
+    )
+    parent = report.parent / cid
+    fr, lv = (load(parent / f) for f in ("frames.json", "elevations.json"))
+    for doc in (fr, lv):
+        require(
+            doc["version"] == "P07.1"
+            and doc["case_key"] == key
+            and doc["run_id"] == p["run_id"]
+            and doc["unit"] == "mm"
+            and doc["p01_run"] == p["p01_run"],
+            "定位、标高与题号不符",
         )
-        if found:
-            item = dict(item)
-            item["found"] = found
-            item["held"] = held
-            item["attempts"] = attempts
-            return item, found, held
-    raise ValueError(f"没有可用的真实偏心柱：{attempts}")
-
-
-def process(
-    case_dir: str | Path,
-    artifacts: str | Path = "artifacts",
-    out_root: str | Path | None = None,
-    case_id: str | None = None,
-    keep_all: bool = False,
-) -> tuple[Path, dict]:
-    started = time.perf_counter()
-    case_path = Path(case_dir).resolve()
-    artifacts_path = Path(artifacts).resolve()
-    case_id = case_id or case_path.name
-    inputs = resolve_inputs(case_id, artifacts_path)
-    _verify_chain(inputs, case_id)
-
-    rows = load(inputs["p04"] / case_id / "structure/flat_geometry.json")
-    levels = load(inputs["p07"] / case_id / "elevations.json")
-    spec = parse_instruction(case_path / "instruction.md")
-    origin_labels = list(spec["origin_axes"])
-
-    candidates = _candidate_views(inputs, case_id)
-    if not candidates:
-        raise ValueError("P06/P07 中没有已核准的墙柱结构平面图")
-    chosen, found, held = _select_view(candidates, rows, levels, origin_labels)
-    found = sorted(
-        found,
-        key=lambda e: (-((e["offset_mm"][0] ** 2 + e["offset_mm"][1] ** 2) ** 0.5), e["element_id"]),
+    roots = {}
+    for n in ("04", "05", "06"):
+        tag = "p" + n
+        root = Path(p[tag + "_report"]).resolve().parent
+        r = load(root / "report.json")
+        require(
+            root.name == r["run_id"] == fr[tag + "_run"] == lv[tag + "_run"]
+            and r["version"] == "P" + n + ".1"
+            and r["pack_id"] == pack
+            and r["p01_run"] == p["p01_run"]
+            and r["unit"] == "mm",
+            "上游批次不一致 " + tag,
+        )
+        roots[tag] = root / cid / "structure"
+    index = load(roots["p05"] / "views.json")
+    grid = load(roots["p06"] / "grids.json")
+    for doc in (index, grid):
+        require(
+            doc["case_key"] == key
+            and doc["discipline"] == "structure"
+            and doc["unit"] == "mm"
+            and doc["p04_run"] == fr["p04_run"]
+            and doc["coordinate_system"] == "WCS",
+            "视图或轴网来源不一致",
+        )
+    require(
+        grid["p05_run"] == fr["p05_run"]
+        and Path(index["source"]).resolve() == roots["p04"] / "flat_geometry.json",
+        "分图来源有误",
     )
-    selected = found[0]
-    selected_ids = [e["element_id"] for e in found] if keep_all else [selected["element_id"]]
-    elements = found if keep_all else [selected]
-
-    doc_struct = ezdxf.readfile(str(case_path / "input/structure.dxf"))
-    audit = survey(doc_struct, selected)
-    expected = {
-        "unit": "mm",
-        "basis": "P11 独立复量：原始 structure.dxf 句柄 + 柱表/尺寸标注/结构层高表互证",
-        "elements": [
-            {k: audit[k] for k in ("element_id", "ifc_class", "storey_id", "min_mm", "max_mm", "volume_m3")}
-        ],
-    }
-
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-    root = Path(out_root).resolve() if out_root else artifacts_path / "p11" / "sample"
-    run = root / stamp
-    run.mkdir(parents=True, exist_ok=False)
-    dump(run / "selected_column.json", selected)
-    dump(run / "found_columns.json", found)
-    dump(run / "held_columns.json", held)
-    dump(run / "expected.json", expected)
-
-    storeys = [
-        {"storey_id": f["storey_id"], "storey_name": f["storey_id"], "elevation_mm": f["arch_finish_z_mm"]}
-        for f in levels["floors"]
-        if not f["issues"] and f["arch_finish_z_mm"] is not None
-    ]
-    dump(
-        run / "p11_records.json",
-        {"case_id": case_id, "unit": "mm", "storeys": storeys, "elements": elements},
-    )
-
-    p08_run, p08_report = p08.process(
-        run / "p11_records.json", run / "p08", inputs["p07"] / "report.json", case_id
-    )
-    p09_run = p09.process(p08_run, run / "p09")
-    p10_run, p10_report = p10.process(p09_run, run / "p10", run / "expected.json", None)
-
-    measured_doc = load(p10_run / "original.json")
-    measured = next(e for e in measured_doc["elements"] if e["element_id"] == selected["element_id"])
-    readback = check_readback(audit, measured)
-
-    report = {
-        "version": VERSION,
-        "case_id": case_id,
-        "selected_element_id": selected["element_id"],
-        "selected": selected,
-        "offset_mm": selected["offset_mm"],
-        "size_mm": [selected["width_mm"], selected["thickness_mm"], selected["z_top_mm"] - selected["z_bottom_mm"]],
-        "volume_m3": audit["volume_m3"],
-        "view_id": chosen["grid"]["view_id"],
-        "view_title": chosen["grid"]["title"],
-        "pair_id": chosen["pair"]["pair_id"],
-        "origin_axes": origin_labels,
-        "found_count": len(found),
-        "held_count": len(held),
-        "found_columns": [
-            {
-                "element_id": e["element_id"],
-                "offset_mm": e["offset_mm"],
-                "size_mm": [e["width_mm"], e["thickness_mm"]],
-                "z_mm": [e["z_bottom_mm"], e["z_top_mm"]],
-            }
-            for e in found
-        ],
-        "audit": audit,
-        "readback": readback,
-        "p08": {"run": str(p08_run), "accepted": p08_report["accepted"], "rejected": p08_report["rejected"]},
-        "p09": {"run": str(p09_run)},
-        "p10": {"run": str(p10_run), "ok": p10_report["ok"], "checks": p10_report["checks"]},
-        "inputs": {k: str(v) for k, v in inputs.items()},
-        "elapsed_seconds": round(time.perf_counter() - started, 2),
-        "reproduce": (
-            f"python -m cad2bim.p11 --case-dir {case_path} "
-            f"--artifacts {artifacts_path} --out-root {root}"
+    view = one(
+        (
+            s
+            for s in index["views"]
+            if sid in s["storey_ids"] and s["kind"] == "柱墙区段" and not s["exclusion"]
         ),
-    }
-    dump(run / "report.json", report)
-    (run / "P11_真实柱验收.md").write_text(_markdown(report), encoding="utf-8")
-    return run, report
-
-
-def _markdown(report: dict) -> str:
-    s = report["selected"]
-    lines = [
-        "# P11 真实偏心柱验收",
-        "",
-        f"- 题号：`{report['case_id']}`",
-        f"- 选中柱：`{report['selected_element_id']}`（{report['found_count']} 根候选中偏心距最大）",
-        f"- 视图：`{report['view_title']}`（`{report['view_id']}`，P07 组合 `{report['pair_id']}`）",
-        f"- 截面 / 高度：`{s['width_mm']} × {s['thickness_mm']} mm`，`{s['z_bottom_mm']} → {s['z_top_mm']} mm`",
-        f"- 相对轴线交点偏心：`{report['offset_mm']} mm`；轴线交点：`{s['axis_point_mm']}`",
-        f"- 独立复量体积：`{report['volume_m3']} m³`",
-        f"- 四边距轴线：`{s['edge_distances_mm']}` mm",
-        "",
-        "## 闭环结果",
-        "",
-        f"- P08 构件检查：通过 {report['p08']['accepted']} / 退回 {report['p08']['rejected']}",
-        f"- P09 IFC 导出：`{report['p09']['run']}`",
-        f"- P10 回读：`ok={report['p10']['ok']}`，checks=`{report['p10']['checks']}`",
-        f"- 原图复量 vs IFC 回读：最大误差 `{report['readback']['max_error_mm']} mm`（限值 0.01 mm），四边差 `{report['readback']['delta_edges_mm']}`，标高差 `{report['readback']['delta_z_mm']}`",
-        "",
-        "## 复现",
-        "",
-        "```bash",
-        report["reproduce"],
-        "```",
-        "",
-        "查看器：P08 `p08/`、P09 `p09/`、P10 `p10/` 下的 `index.html`。",
-        "",
-        f"耗时：{report['elapsed_seconds']} s（P11 本身；不含上游 P04–P07）。",
-        "",
+        "墙柱区段",
+    )
+    vid = view["view_id"]
+    pair = one((t for t in fr["pairs"] if t["storey_id"] == sid and t["structure"] == vid), "对应 P07 图对")
+    require(pair["ready_3d"] and pair["xy_status"] == "通过", "该墙柱视图 P07 暂缓，禁止建模")
+    g = one((s for s in grid["views"] if s["view_id"] == vid), "对应 P06 轴网")
+    require(
+        all(
+            s["frame_id"] == view["frame_id"]
+            and s["title"] == view["title"]
+            and s["bbox_mm"] == view["bbox_mm"]
+            for s in (g, fr["views"][vid])
+        ),
+        "图框、标题或视图不符",
+    )
+    base = report.parents[3] / "p01" / pack / p["p01_run"]
+    manifest = load(base / "manifest.json")
+    require(manifest["run_id"] == p["p01_run"] and manifest["pack_id"] == pack, "隔离来源不符")
+    case = one((c for c in manifest["cases"] if c["case_key"] == key), "P01 题包")
+    source = base / cid / "source"
+    dxf = source / "input/structure.dxf"
+    require(
+        source.resolve() == Path(case["case_dir"]).resolve()
+        and digest(dxf) == case["sha256"]["struct_dxf"]
+        and digest(source / "instruction.md") == case["sha256"]["instruction_md"],
+        "原始输入指纹变动",
+    )
+    spec = load(base / cid / "spec.json")
+    require(spec["origin_axes"] == fr["origin"]["origin_axes"] and spec["unit"] == "mm", "题面基准不符")
+    x, y, u, v = view["bbox_mm"]
+    rows = [
+        e
+        for e in load(roots["p04"] / "flat_geometry.json")
+        if x <= e["bbox_mm"][0] <= u and y <= e["bbox_mm"][1] <= v
     ]
-    return "\n".join(lines)
+    require(len({e["id"] for e in rows}) == len(rows), "图元编号重复")
+    return rows, g, view, pair, lv, spec["origin_axes"], dxf
 
 
-def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="P11 真实偏心柱识别 + 独立复量 + P08→P10 闭环")
-    parser.add_argument("--case-dir", type=Path, required=True)
-    parser.add_argument("--artifacts", type=Path, default=Path("artifacts"))
-    parser.add_argument("--out-root", type=Path, default=None)
-    parser.add_argument("--case-id", default=None)
-    parser.add_argument("--keep-all", action="store_true", help="把所有识别到的柱都写入 IFC（默认只写偏心距最大的 1 根）")
-    parser.add_argument("--open", action="store_true")
-    args = parser.parse_args(argv)
-    try:
-        run, report = process(
-            args.case_dir, args.artifacts, args.out_root, args.case_id, args.keep_all
+def pipeline(folder, records, expected, report, cid, root):
+    source = folder / "parts_columns.json"
+    table = folder / "expected.json"
+    dump(source, dict(case_id=cid, unit="mm", elements=records))
+    dump(table, dict(unit="mm", basis="P01 隔离结构 DXF 原始顶点、原图轴线和层高表复量", elements=expected))
+    p8, r8 = p08.process(source, root / "p08", report, cid)
+    require(r8["accepted"] == len(records) and not r8["rejected"], f"P08 退回，见 {p8}")
+    p9 = p09.process(p8, root)
+    # 在独立进程中读盘，预期只来自原图复量。
+    with ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) as worker:
+        p10, status = worker.submit(reader.process, p9, root, table).result()
+    require(status["ok"], f"P10 退回，见 {p10}")
+    r10 = load(p10 / "report.json")
+    require(
+        Path(r10["model"]) == p9 / "model.ifc" and r10["ok"] and r10["count"] == len(records),
+        "下游复核批次不符",
+    )
+    measured = load(p10 / "original.json")["elements"]
+    links = load(p9 / "mapping.json")
+    checks = []
+    for e, ref in zip(records, expected, strict=True):
+        obj = one((m for m in measured if m["element_id"] == e["element_id"]), "模型对象")
+        link = one((m for m in links if m["global_id"] == obj["global_id"]), "来源映射")
+        require(
+            link["provenance"] == e["provenance"] and link["element_id"] == e["element_id"], "模型来源不符"
         )
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        print(f"P11 失败 {type(exc).__name__}: {exc}")
+        check = check_readback(ref, obj)
+        checks.append(
+            dict(
+                **check,
+                element_id=e["element_id"],
+                global_id=obj["global_id"],
+                min_mm=obj["min_mm"],
+                max_mm=obj["max_mm"],
+                volume_m3=obj["volume_m3"],
+                step_id=obj["step_id"],
+                source_profile_mm=ref["source_profile_mm"],
+            )
+        )
+    dump(folder / "edge_checks.json", checks)
+    paths = dict(p08=str(p8), p09=str(p9), p10=str(p10), ifc=str(p9 / "model.ifc"))
+    return paths, checks
+
+
+def snap_test(folder, paths, record):
+    """仅在独立 IFC 错例中将柱中心移到轴交点，检测截面没变但位置错误的情况。"""
+    src = Path(paths["ifc"])
+    before = digest(src)
+    model = ifcopenshell.open(str(src))
+    obj = one(model.by_type("IfcColumn"), "单柱测试")
+    p = obj.ObjectPlacement.RelativePlacement.Location
+    x, y, z = p.Coordinates
+    dx, dy = record["offset_mm"]
+    require(max(abs(dx), abs(dy)) > 10, "需偏心超过 10 mm 的实柱")
+    p.Coordinates = (x - dx, y - dy, z)
+    copy = folder / "snapped.ifc"
+    model.write(str(copy))
+    ref = load(folder / "expected.json")
+    mapping = load(Path(paths["p09"]) / "mapping.json")
+    bad = compare(copy, ref, mapping)
+    row = bad["elements"][0]
+    require(
+        not bad["ok"]
+        and row["issues"]
+        and close(row["delta_min_mm"], [-dx, -dy, 0])
+        and close(row["delta_max_mm"], [-dx, -dy, 0])
+        and close(row["delta_size_mm"], [0, 0, 0])
+        and abs(row["delta_volume_m3"]) < 1e-12,
+        "吸附错例未准确检出",
+    )
+    restored = compare(src, ref, mapping)
+    require(restored["ok"] and before == digest(src), "原件复查失败")
+    dump(folder / "snap_test.json", dict(fault=bad, restored=restored))
+    return row["delta_min_mm"]
+
+
+def process(report, cid="001", sid="F2", root=Path("artifacts"), focus=None):
+    root = root.resolve()
+    report = report.resolve()
+    rows, g, view, pair, levels, origin, dxf = sources(report, cid, sid)
+    cols, held = recognize(rows, g, view, pair, levels, origin)
+    require(cols, "没有通过截面、柱表与轴边检查的候选")
+    if focus:
+        target = one((e for e in cols if e["provenance"]["profile_id"] == focus), "指定轮廓")
+        cols.remove(target)
+        cols.insert(0, target)
+    doc = ezdxf.readfile(dxf)
+    refs = [survey(doc, e) for e in cols]
+    for record, ref in zip(cols, refs, strict=True):
+        require(
+            close(ref["axis_point_mm"], record["axis_point_mm"])
+            and close(ref["edge_distances_mm"], record["edge_distances_mm"]),
+            "原图复量与 P06/P07 轴线或边距不符",
+        )
+
+    run = root / "p11" / cid / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    require(not run.is_relative_to(report.parent) and run.resolve() == run, "输出路径不允许")
+    run.mkdir(parents=True)
+    dump(run / "held.json", held)
+    single, checks = pipeline(run, cols[:1], refs[:1], report, cid, root)
+    fault = snap_test(run, single, cols[0])
+    batch = run / "batch"
+    batch.mkdir()
+    many, all_checks = pipeline(batch, cols, refs, report, cid, root)
+    summary = dict(
+        version="P11.1",
+        run_id=run.name,
+        case_id=cid,
+        storey_id=sid,
+        sheet=view["sheet_number"],
+        title=view["title"],
+        view_id=view["view_id"],
+        pair_id=pair["pair_id"],
+        unit="mm",
+        p07_report=str(report),
+        dxf=str(dxf),
+        sha256=digest(dxf),
+        selected=cols[0]["element_id"],
+        single=single,
+        batch=many,
+        candidates=len(cols) + len(held),
+        accepted=len(cols),
+        held=len(held),
+        snap_delta_mm=fault,
+        max_error_mm=max(c["max_error_mm"] for c in checks + all_checks),
+        ok=True,
+    )
+    from cad2bim.p11_review import prepare
+
+    data = prepare(run, summary, rows, g, pair["struct_to_global"], cols, held, checks[0], all_checks)
+    page = Path(__file__).with_suffix(".html").read_text("utf8")
+    (run / "index.html").write_text(page.replace("/*DATA*/", embedded(data)), "utf8")
+    dump(run / "report.json", summary)
+    return run, summary
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--report", type=Path, help="P07 report.json，默认最近的公开样题批次")
+    cli.add_argument("--case", default="001")
+    cli.add_argument("--storey", default="F2")
+    cli.add_argument("--profile", help="指定柱轮廓的完整块路径与句柄")
+    cli.add_argument("--root", type=Path, default=Path("artifacts"))
+    cli.add_argument("--open", action="store_true")
+    args = cli.parse_args()
+    try:
+        report = args.report
+        if report is None:
+            choices = sorted(
+                d
+                for d in Path("artifacts/p07/sample").iterdir()
+                if re.fullmatch(r"\d{8}-\d{6}-\d{6}", d.name)
+            )
+            require(choices, "请先完成 P07")
+            report = choices[-1] / "report.json"
+        run, r = process(report, args.case, args.storey, args.root, args.profile)
+    except (
+        ValueError,
+        RuntimeError,
+        OSError,
+        TypeError,
+        KeyError,
+        IndexError,
+        AttributeError,
+        ezdxf.DXFError,
+    ) as exc:
+        print("P11 暂缓", exc, file=sys.stderr)
         return 2
     print(
-        f"P11 ok: {report['selected_element_id']} | 偏心 {report['offset_mm']} mm | "
-        f"体积 {report['volume_m3']} m³ | P10={report['p10']['ok']} | {run}"
+        "P11",
+        r["selected"],
+        "通过",
+        r["accepted"],
+        "暂缓",
+        r["held"],
+        "最大偏差 mm",
+        r["max_error_mm"],
+        run / "index.html",
     )
     if args.open:
-        webbrowser.open((run / "P11_真实柱验收.md").as_uri())
+        webbrowser.open((run / "index.html").as_uri())
     return 0
 
 

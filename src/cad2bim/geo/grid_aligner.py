@@ -34,6 +34,174 @@ from cad2bim.views.dxf_utils import (
 VALID_AXIS_LABEL_RE = re.compile(
     r"^(?:[0-9]{1,2}|[A-Za-z]|[0-9]{1,2}/[0-9A-Za-z]+|[A-Za-z]/[0-9A-Za-z]+|[0-9A-Za-z]['\-][0-9A-Za-z]?)$"
 )
+ALIGNMENT_MAX_RESIDUAL_MM = 10.0
+
+
+def _select_fit_triangle(target_pts: np.ndarray) -> list[int]:
+    """确定性选择覆盖面积最大的 3 个非共线拟合点（与 Codex P07 `select_fit` 一致）。"""
+    if len(target_pts) < 3:
+        return []
+    vec = target_pts - target_pts[0]
+    j = int(np.argmax(np.sum(vec ** 2, axis=1)))
+    k = int(np.argmax(np.abs(vec[:, 0] * vec[j, 1] - vec[:, 1] * vec[j, 0])))
+    fit = [0, j, k]
+    if len(set(fit)) != 3:
+        return []
+    s = np.linalg.svd(target_pts[fit] - target_pts[fit].mean(axis=0), compute_uv=False)
+    if s[1] <= max(1e-6, s[0] * 1e-8):
+        return []
+    return fit
+
+
+def verify_frame_alignment_p07(
+    frame: dict,
+    reference_frame: dict | None = None,
+    max_residual_mm: float = ALIGNMENT_MAX_RESIDUAL_MM,
+) -> dict:
+    """
+    类 Codex P07 对齐硬门禁校验：
+    1. 刚体旋转正交性与严格右手系校验（`det(R) > 0` 且 `|det(R) - 1| <= 1e-4`，严禁镜像/缩放）；
+    2. 共享轴残差与题规参考轴距校验（阈值默认 `10.0 mm`）；
+    3. 当存在参考帧与本地/全局轴表时，执行留出轴交点残差与正逆往返误差校验。
+    """
+    reasons: list[str] = []
+    out: dict = {
+        "passed": False,
+        "det_r": None,
+        "ortho_err": None,
+        "holdout_count": 0,
+        "holdout_max_residual_mm": None,
+        "roundtrip_max_mm": None,
+        "outlier_axes": {"x": [], "y": []},
+        "reasons": reasons,
+    }
+    raw_m = frame.get("transform_2d")
+    if raw_m is None:
+        reasons.append("missing_transform_2d")
+        return out
+    try:
+        m = np.asarray(raw_m, dtype=float)
+    except Exception:
+        reasons.append("invalid_transform_2d")
+        return out
+    if m.shape != (3, 3) or not np.isfinite(m).all():
+        reasons.append("non_finite_or_bad_shape_transform_2d")
+        return out
+
+    r_mat = m[:2, :2]
+    det_r = float(np.linalg.det(r_mat))
+    ortho_err = float(np.max(np.abs(r_mat.T @ r_mat - np.eye(2))))
+    out["det_r"] = round(det_r, 6)
+    out["ortho_err"] = round(ortho_err, 6)
+
+    if det_r <= 0.0:
+        reasons.append(f"mirror_reflection_forbidden:det={det_r:.6f}")
+    elif abs(det_r - 1.0) > 1e-4:
+        reasons.append(f"non_rigid_scale:det={det_r:.6f}")
+    if ortho_err > 1e-4:
+        reasons.append(f"non_orthogonal_rotation:err={ortho_err:.6f}")
+
+    shared_err = float(frame.get("shared_axis_max_err_mm", 0.0) or 0.0)
+    if not math.isfinite(shared_err) or shared_err > max_residual_mm:
+        reasons.append(f"shared_axis_residual_exceeded:{shared_err:.3f}mm>{max_residual_mm:.1f}mm")
+
+    for sc in frame.get("spacing_checks") or []:
+        err = abs(float(sc.get("error_mm", 0.0) or 0.0))
+        if not math.isfinite(err) or err > max_residual_mm or not sc.get("ok_10mm", True):
+            reasons.append(f"spacing_check_failed:{sc.get('pair','?')}={err:.2f}mm")
+
+    # 留出轴交点检查（仅当双方均具备轴坐标字典且刚体矩阵可逆）
+    if reference_frame and det_r > 0.0 and ortho_err <= 1e-4:
+        v_loc = frame.get("v_axes_dxf_mm") or {}
+        h_loc = frame.get("h_axes_dxf_mm") or {}
+        ref_gx = reference_frame.get("global_x_axes_mm") or {}
+        ref_gy = reference_frame.get("global_y_axes_mm") or {}
+        used = frame.get("shared_axes_used")
+        if v_loc and h_loc and ref_gx and ref_gy:
+            if abs(r_mat[0, 0]) > 0.5:
+                kx = sorted((set(v_loc) & set(ref_gx)) & (set(used["x"]) if isinstance(used, dict) and used.get("x") else set(v_loc)))
+                ky = sorted((set(h_loc) & set(ref_gy)) & (set(used["y"]) if isinstance(used, dict) and used.get("y") else set(h_loc)))
+                ex = {a: abs(float(r_mat[0, 0] * v_loc[a] + m[0, 2] - ref_gx[a])) for a in kx}
+                ey = {b: abs(float(r_mat[1, 1] * h_loc[b] + m[1, 2] - ref_gy[b])) for b in ky}
+                in_x = [a for a in kx if ex[a] <= max_residual_mm]
+                out_x = [a for a in kx if ex[a] > max_residual_mm]
+                in_y = [b for b in ky if ey[b] <= max_residual_mm]
+                out_y = [b for b in ky if ey[b] > max_residual_mm]
+                total_axes = len(kx) + len(ky)
+                if (
+                    (out_x or out_y)
+                    and len(in_x) >= 3
+                    and len(in_y) >= 3
+                    and len(out_x) <= 1
+                    and len(out_y) <= 1
+                    and total_axes > 0
+                    and (len(in_x) + len(in_y)) / total_axes >= 0.80
+                ):
+                    use_x, use_y = in_x, in_y
+                    out["outlier_axes"] = {"x": out_x, "y": out_y}
+                else:
+                    use_x, use_y = kx, ky
+                pairs = [
+                    ((float(v_loc[a]), float(h_loc[b])), (float(ref_gx[a]), float(ref_gy[b])))
+                    for a in use_x for b in use_y
+                ]
+            else:
+                kx = sorted((set(h_loc) & set(ref_gx)) & (set(used["x"]) if isinstance(used, dict) and used.get("x") else set(h_loc)))
+                ky = sorted((set(v_loc) & set(ref_gy)) & (set(used["y"]) if isinstance(used, dict) and used.get("y") else set(v_loc)))
+                ex = {a: abs(float(r_mat[0, 1] * h_loc[a] + m[0, 2] - ref_gx[a])) for a in kx}
+                ey = {b: abs(float(r_mat[1, 0] * v_loc[b] + m[1, 2] - ref_gy[b])) for b in ky}
+                in_x = [a for a in kx if ex[a] <= max_residual_mm]
+                out_x = [a for a in kx if ex[a] > max_residual_mm]
+                in_y = [b for b in ky if ey[b] <= max_residual_mm]
+                out_y = [b for b in ky if ey[b] > max_residual_mm]
+                total_axes = len(kx) + len(ky)
+                if (
+                    (out_x or out_y)
+                    and len(in_x) >= 3
+                    and len(in_y) >= 3
+                    and len(out_x) <= 1
+                    and len(out_y) <= 1
+                    and total_axes > 0
+                    and (len(in_x) + len(in_y)) / total_axes >= 0.80
+                ):
+                    use_x, use_y = in_x, in_y
+                    out["outlier_axes"] = {"x": out_x, "y": out_y}
+                else:
+                    use_x, use_y = kx, ky
+                pairs = [
+                    ((float(v_loc[b]), float(h_loc[a])), (float(ref_gx[a]), float(ref_gy[b])))
+                    for a in use_x for b in use_y
+                ]
+            if len(pairs) >= 4:
+                src_pts = np.asarray([p[0] for p in pairs], dtype=float)
+                dst_pts = np.asarray([p[1] for p in pairs], dtype=float)
+                fit_idx = _select_fit_triangle(dst_pts)
+                fit_set = set(fit_idx)
+                hold_idx = [i for i in range(len(pairs)) if i not in fit_set]
+                inv_m = np.eye(3, dtype=float)
+                inv_m[:2, :2] = r_mat.T
+                inv_m[:2, 2] = -(r_mat.T @ m[:2, 2])
+                if hold_idx:
+                    hold_errs: list[float] = []
+                    rt_errs: list[float] = []
+                    for i in hold_idx:
+                        lp = np.array([src_pts[i, 0], src_pts[i, 1], 1.0], dtype=float)
+                        gp = m @ lp
+                        back = inv_m @ gp
+                        hold_errs.append(math.hypot(float(gp[0] - dst_pts[i, 0]), float(gp[1] - dst_pts[i, 1])))
+                        rt_errs.append(math.hypot(float(back[0] - lp[0]), float(back[1] - lp[1])))
+                    h_max = max(hold_errs)
+                    rt_max = max(rt_errs)
+                    out["holdout_count"] = len(hold_idx)
+                    out["holdout_max_residual_mm"] = round(h_max, 4)
+                    out["roundtrip_max_mm"] = round(rt_max, 8)
+                    if h_max > max_residual_mm:
+                        reasons.append(f"holdout_residual_exceeded:{h_max:.3f}mm>{max_residual_mm:.1f}mm")
+                    if rt_max >= 1e-3:
+                        reasons.append(f"roundtrip_error_exceeded:{rt_max:.6f}mm")
+
+    out["passed"] = len(reasons) == 0
+    return out
 
 
 def _is_grid_line_layer(layer_name: str) -> bool:
@@ -360,9 +528,9 @@ def _align_via_shared_axes(
         shared_used = {"x": x_keys, "y": y_keys}
         align_mode = "shared_axes_from_F1"
         max_err = max(errs_x + errs_y) if (errs_x or errs_y) else 0.0
-        if max_err > 15.0:
-            in_x = [k for k, e in zip(x_keys, errs_x) if e <= 15.0]
-            in_y = [k for k, e in zip(y_keys, errs_y) if e <= 15.0]
+        if max_err > ALIGNMENT_MAX_RESIDUAL_MM:
+            in_x = [k for k, e in zip(x_keys, errs_x) if e <= ALIGNMENT_MAX_RESIDUAL_MM]
+            in_y = [k for k, e in zip(y_keys, errs_y) if e <= ALIGNMENT_MAX_RESIDUAL_MM]
             total_k = len(x_keys) + len(y_keys)
             if len(in_x) >= 3 and len(in_y) >= 3 and total_k > 0 and (len(in_x) + len(in_y)) / total_k >= 0.70:
                 tx = float(np.median([ref_gx[k] - sx * v_axes[k] for k in in_x]))
@@ -387,9 +555,9 @@ def _align_via_shared_axes(
         shared_used = {"x": x_keys, "y": y_keys}
         align_mode = "shared_axes_from_F1"
         max_err = max(errs_x + errs_y) if (errs_x or errs_y) else 0.0
-        if max_err > 15.0:
-            in_x = [k for k, e in zip(x_keys, errs_x) if e <= 15.0]
-            in_y = [k for k, e in zip(y_keys, errs_y) if e <= 15.0]
+        if max_err > ALIGNMENT_MAX_RESIDUAL_MM:
+            in_x = [k for k, e in zip(x_keys, errs_x) if e <= ALIGNMENT_MAX_RESIDUAL_MM]
+            in_y = [k for k, e in zip(y_keys, errs_y) if e <= ALIGNMENT_MAX_RESIDUAL_MM]
             total_k = len(x_keys) + len(y_keys)
             if len(in_x) >= 3 and len(in_y) >= 3 and total_k > 0 and (len(in_x) + len(in_y)) / total_k >= 0.70:
                 tx = float(np.median([ref_gx[k] - sx_h * h_axes[k] for k in in_x]))
@@ -401,9 +569,9 @@ def _align_via_shared_axes(
                 shared_used = {"x": in_x, "y": in_y}
                 align_mode = "shared_axes_inliers_from_F1"
 
-    if max_err > 15.0:
+    if max_err > ALIGNMENT_MAX_RESIDUAL_MM:
         raise InvalidGeometryError(
-            f"视图 {view['view_id']} 共享轴对齐最大残差过大（{max_err:.2f} mm > 15 mm）"
+            f"视图 {view['view_id']} 共享轴对齐最大残差过大（{max_err:.2f} mm > {ALIGNMENT_MAX_RESIDUAL_MM:.0f} mm）"
         )
     if len(shared_used["x"]) < 2 and len(shared_used["y"]) < 2:
         raise InvalidGeometryError(
@@ -415,10 +583,9 @@ def _align_via_shared_axes(
     m[:2, :2] = r_mat
     m[:2, 2] = t_vec
     det = float(np.linalg.det(r_mat))
-    ref_det = float(np.linalg.det(ref_mat[:2, :2]))
-    if (det < 0) != (ref_det < 0):
+    if det <= 0.0:
         raise InvalidGeometryError(
-            f"视图 {view['view_id']} 共享轴对齐出现镜像翻转，拒绝错误对齐。"
+            f"视图 {view['view_id']} 共享轴对齐出现镜像反射（det={det:.3f}），拒绝错误对齐。"
         )
     origin_local = (-np.linalg.inv(r_mat) @ t_vec).tolist()
     angle_rad = math.atan2(float(r_mat[1, 0]), float(r_mat[0, 0]))
@@ -428,7 +595,7 @@ def _align_via_shared_axes(
     m_list = m.tolist()
     gx_axes, gy_axes = _build_global_axis_tables(v_axes, h_axes, origin_local, m_list)
 
-    return {
+    result = {
         "view_id": view["view_id"],
         "storey_name": view["storey_name"],
         "discipline": view["discipline"],
@@ -445,6 +612,13 @@ def _align_via_shared_axes(
         "is_mirrored": det < 0,
         "spacing_checks": _check_spacings(all_axes_coords, spec),
     }
+    qc = verify_frame_alignment_p07(result, reference_frame=reference_frame, max_residual_mm=ALIGNMENT_MAX_RESIDUAL_MM)
+    result["p07_qc"] = qc
+    if not qc["passed"]:
+        raise InvalidGeometryError(
+            f"视图 {view['view_id']} 未通过 P07 对齐硬门禁：{'; '.join(qc['reasons'])}"
+        )
+    return result
 
 
 def align_floor_view(doc, view: dict, spec: dict, reference_frame: dict | None = None) -> dict:
@@ -499,6 +673,10 @@ def align_floor_view(doc, view: dict, spec: dict, reference_frame: dict | None =
     is_mirrored = det < 0
     if abs(abs(det) - 1.0) > 1e-6:
         raise InvalidGeometryError(f"视图 {view['view_id']} 正 X/Y 基向量非正交：det={det}")
+    if det <= 0.0:
+        raise InvalidGeometryError(
+            f"视图 {view['view_id']} 坐标基出现镜像反射（det={det:.3f}），拒绝镜像对齐。"
+        )
 
     r_mat = np.vstack([ux_vec, uy_vec])
     origin_vec = np.array([ox, oy], dtype=float)
@@ -511,7 +689,7 @@ def align_floor_view(doc, view: dict, spec: dict, reference_frame: dict | None =
     origin_list = [round(ox, 4), round(oy, 4)]
     gx_axes, gy_axes = _build_global_axis_tables(v_axes, h_axes, origin_list, m_list)
 
-    return {
+    result = {
         "view_id": view["view_id"],
         "storey_name": view["storey_name"],
         "discipline": view["discipline"],
@@ -527,22 +705,67 @@ def align_floor_view(doc, view: dict, spec: dict, reference_frame: dict | None =
         "is_mirrored": is_mirrored,
         "spacing_checks": _check_spacings(all_axes_coords, spec),
     }
+    qc = verify_frame_alignment_p07(result, reference_frame=reference_frame, max_residual_mm=ALIGNMENT_MAX_RESIDUAL_MM)
+    result["p07_qc"] = qc
+    if not qc["passed"]:
+        raise InvalidGeometryError(
+            f"视图 {view['view_id']} 未通过 P07 对齐硬门禁：{'; '.join(qc['reasons'])}"
+        )
+    return result
 
 
-def align_all_floor_views(doc, views: list[dict], spec: dict) -> dict[str, dict]:
+def align_all_floor_views(
+    doc,
+    views: list[dict],
+    spec: dict,
+    *,
+    held_views: list[dict] | None = None,
+) -> dict[str, dict]:
     """
     首层优先对齐全部平面图视图：先对齐 F1，再将其全局轴表传入其余楼层作为同名轴对齐基准。
+    若传入 `held_views` 列表，则对未通过 P07 校验或退化的楼层显式暂缓并阻断整层错位建模；
+    未传入时保持异常向上传播以兼容既有单测。
     """
     frames: dict[str, dict] = {}
     f1_view = next((v for v in views if "F1" in v.get("storey_ids", [v["view_id"]])), None)
     f1_frame: dict | None = None
     if f1_view is not None:
-        f1_frame = align_floor_view(doc, f1_view, spec, reference_frame=None)
-        frames[f1_view["view_id"]] = f1_frame
+        try:
+            f1_frame = align_floor_view(doc, f1_view, spec, reference_frame=None)
+            frames[f1_view["view_id"]] = f1_frame
+        except InvalidGeometryError as exc:
+            if held_views is None:
+                raise
+            held_views.append({
+                "element_id": None,
+                "category": "arch_view",
+                "storey_id": f1_view["view_id"],
+                "reason_code": "alignment_gate_failed",
+                "evidence_summary": {
+                    "view_id": f1_view["view_id"],
+                    "title": f1_view.get("title_text") or f1_view.get("storey_name"),
+                    "error": str(exc),
+                },
+            })
 
     for v in views:
         vid = v["view_id"]
-        if vid in frames:
+        if vid in frames or (f1_view is not None and vid == f1_view["view_id"] and f1_frame is None):
             continue
-        frames[vid] = align_floor_view(doc, v, spec, reference_frame=f1_frame)
+        try:
+            frames[vid] = align_floor_view(doc, v, spec, reference_frame=f1_frame)
+        except InvalidGeometryError as exc:
+            if held_views is None:
+                raise
+            held_views.append({
+                "element_id": None,
+                "category": "arch_view",
+                "storey_id": vid,
+                "reason_code": "alignment_gate_failed",
+                "evidence_summary": {
+                    "view_id": vid,
+                    "title": v.get("title_text") or v.get("storey_name"),
+                    "error": str(exc),
+                },
+            })
     return frames

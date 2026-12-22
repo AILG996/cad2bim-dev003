@@ -3,18 +3,18 @@
 ## 0. 环境
 
 ```bash
-cd cad2bim-dev003-opt
+cd cad2bim-dev003
 python3.12 -m venv .venv
 .venv/bin/pip install -r requirements.lock -i https://pypi.tuna.tsinghua.edu.cn/simple
 .venv/bin/pip install -e .
 export PYTHONPATH=src
 ```
 
-> 如果 3.12 不在 PATH：`/Users/apple/Documents/deepseek-harness/default-workspace/work/.ffenv/bin/python3.12 -m venv .venv`。
+> 如果 3.12 不在 PATH：用本机 Python 3.12 解释器的完整路径执行 `<python3.12 路径> -m venv .venv`。Windows 可用 `py -3.12 -m venv .venv`，之后把 `.venv/bin/` 换成 `.venv\Scripts\`。
 
 ## 1. 解压题包
 
-仓库 `data/` 里带了两份原始 zip（Git 忽略规则不变）：
+将两份原始题包 zip 放到 `data/` 下（题包不随仓库分发，`.gitignore` 已屏蔽）：
 
 ```bash
 unzip -q data/AI4E-2026-sample-cad2bim.zip -d data/sample
