@@ -12,7 +12,7 @@ dependencies = [
     "matplotlib",
     "numpy",
     "scipy",
-    "shapely>=2",
+    "shapely>=2.1",
     "jsonschema>=4.18",
     "pillow",
     "networkx",
@@ -30,4 +30,4 @@ testpaths = ["tests"]
 pythonpath = ["src", "."]
 
 [tool.setuptools.package-data]
-cad2bim = ["p01.html", "p02.html", "decisions.html", "p03.js", "p04.html", "p05.html", "p06.html", "p07.html", "p08.html", "model.html", "p11.html", "p12.html"]
+cad2bim = ["p01.html", "p02.html", "decisions.html", "p03.js", "p04.html", "p05.html", "p06.html", "p07.html", "p08.html", "model.html", "p11.html", "p12.html", "p13.html", "p14.html", "p15.html", "p16.html", "p17.html", "p18.html", "p19.html", "p20.html", "p21.html", "p22.html", "p23.html"]

@@ -1,0 +1,75 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>P21 · 批跑与复赛交接</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#19383f;background:#eef3f3;font:14px/1.6 "Microsoft YaHei",sans-serif}main{max-width:1520px;margin:auto;padding:22px}
+h1,h2,p{margin:0}h1{font-size:25px}h2{font-size:17px}.row,header,nav,footer,.tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap}header,.row{justify-content:space-between}small,.sub{color:#516d75;font-size:13px}
+header span{background:#d1e9e3;color:#125951;padding:5px 12px;border-radius:20px}nav,footer{margin:14px 0}
+button,input,select,a{font:inherit;color:inherit;border:1px solid #c9d7d9;background:white;padding:6px 11px;border-radius:6px;text-decoration:none;cursor:pointer}
+button:hover,a:hover,button:focus-visible{border-color:#128477}button[aria-pressed=true]{background:#105b58;color:#fff;border-color:#105b58}
+article{display:grid;grid-template-columns:minmax(0,1fr) 420px;gap:14px}section,aside{background:white;border:1px solid #d4e0e0;border-radius:10px;min-width:0;padding:15px}
+#summary{display:grid;grid-template-columns:repeat(5,1fr);gap:8px;margin:10px 0}#summary div{background:#eff6f5;border-radius:8px;padding:10px}#summary b{display:block;font-size:22px}
+#matrix-wrap{overflow:auto;margin:12px 0;border:1px solid #dce7e6;border-radius:8px}#grid{border-collapse:collapse;width:100%;font-size:12px;min-width:980px}
+#grid th,#grid td{border-bottom:1px solid #e2ebea;padding:7px 6px;text-align:center;white-space:nowrap}#grid th{background:#eef5f4;color:#405d61;font-weight:500;position:sticky;top:0}
+#grid td:first-child,#grid th:first-child{position:sticky;left:0;background:#fff;text-align:left;z-index:1}#grid th:first-child{background:#eef5f4;z-index:2}
+#grid td.pass{background:#dff1ea;color:#0d5b4f}#grid td.missing{background:#f6dede;color:#8c2b22}#grid td.demo{background:#fff3d6;color:#7a5a12}
+#grid tr:hover td{filter:brightness(.97)}#grid tr.mark td{outline:2px solid #116862;outline-offset:-2px}
+.legend{display:flex;gap:14px;flex-wrap:wrap;margin-top:6px;font-size:13px}.key{display:inline-block;width:14px;height:14px;border-radius:3px;vertical-align:-2px;margin-right:5px}
+#detail{border-top:1px solid #dee7e7;margin-top:10px;padding-top:10px}
+#nums{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:10px 0}#nums div{padding:9px;background:#eff6f5;border-radius:6px}b{font:600 19px Consolas,monospace;display:block;margin-top:5px}#source,#hint{overflow-wrap:anywhere;white-space:pre-line}#hint{background:#fff5e7;border-left:3px solid #c97a31;padding:9px 11px;margin:10px 0}
+#list{max-height:250px;overflow:auto;margin-top:8px;border-top:1px solid #dce5e5}
+#list button{display:flex;justify-content:space-between;text-align:left;width:100%;gap:5px;border:none;border-radius:0;border-bottom:1px solid #e0e9e9;padding:8px 5px;font-size:13px;overflow-wrap:anywhere}
+#list button span{color:#4d6c74;text-align:right}#list button:hover,#list button.mark{background:#e3f4ef;color:#065b51}
+#query{width:100%;cursor:text}#reason{width:100%;margin-bottom:7px}#name{overflow-wrap:anywhere}#prev,#next{font-size:17px;padding:1px 11px}
+code{background:#f1f6f5;padding:2px 5px;border-radius:4px;font:12px Consolas,monospace}
+@media(max-width:980px){article{grid-template-columns:1fr}main{padding:10px}section,aside{padding:11px}#summary{grid-template-columns:1fr 1fr}#list{max-height:215px}}
+</style>
+<main>
+<header><div><small id="head"></small><h1>批跑与复赛交接</h1></div><span>已自检 · 待人工验收</span></header>
+<nav id="tabs"></nav>
+<section>
+<div class="row"><div><h2 id="title">五题矩阵</h2><small id="sub"></small></div><a id="script" href="commands.ps1">复现命令</a></div>
+<div id="summary"></div>
+<div id="matrix-wrap"><table id="grid"><thead></thead><tbody></tbody></table></div>
+<div class="legend"><span><i class="key" style="background:#dff1ea"></i>通过</span><span><i class="key" style="background:#f6dede"></i>缺失</span><span><i class="key" style="background:#fff3d6"></i>样例</span></div>
+<p id="caption" class="sub"></p>
+</section>
+<aside><div class="row"><h2 id="name"></h2><div class="tools"><button id="prev" aria-label="上一条">‹</button><button id="next" aria-label="下一条">›</button></div></div>
+<div id="detail"><div id="nums"></div><p id="source"></p><p id="hint"></p></div>
+<select id="reason" aria-label="按类别筛选"></select><input type="search" id="query" placeholder="查题号、阶段或缺口" aria-label="查题号、阶段或缺口">
+<div id="list"></div><small id="count"></small>
+</aside></article>
+<footer><a href="matrix.json">矩阵与输入</a><a href="handoff.json">交接清单</a><a href="report.json">批次记录</a><a href="commands.ps1">命令脚本</a><a href="demo.json">手算用例</a></footer>
+<p id="note" class="sub"></p></main>
+<script>
+const data=/*DATA*/, $=s=>document.querySelector(s), rpt=data.report;
+const MATRIX=data.matrix, INPUTS=data.inputs, GAPS=data.gaps, DEMO=data.demo;
+const STAGES=MATRIX[0].stages.map(s=>s.stage);
+const groups={matrix:MATRIX,handoff:GAPS,inputs:INPUTS,demo:DEMO};
+const labels={matrix:'矩阵',handoff:'交接',inputs:'输入',demo:'手算'};
+const stageName={'P01':'P01 输入','P02':'P02 直线','P03':'P03 单位','P04':'P04 图块','P05':'P05 分框','P06':'P06 轴网','P07':'P07 对齐','P08-P10':'P08–P10 样例','P11':'P11 柱','P12':'P12 梁板','P13':'P13 基础屋面','P14':'P14 墙边','P15':'P15 墙段','P16':'P16 门窗','P17':'P17 幕墙','P18':'P18 楼梯','P19':'P19 合并','P20':'P20 盘点'};
+let mode='matrix',chosen,filtered=[];
+$('#head').textContent='CAD2BIM　/　P21　·　'+rpt.pack_id+'　五题批跑';
+$('#note').textContent='只读现有批次并复核 15 份输入 SHA-256；001 全链路到 P20，仍有 45 个结构漏建；002–005 只到 P07。未重跑上游，未生成 IFC，未读参考模型。';
+const fmt=n=>Number(Number(n).toFixed(3));
+Object.entries(labels).forEach(([key,name])=>{const btn=document.createElement('button');btn.id=key;btn.textContent=name+' '+groups[key].length;btn.onclick=()=>switchTo(key);$('#tabs').append(btn)});
+function summary(){const items=[['题数',rpt.cases],['全链路',rpt.full_chain],['仅上游',rpt.upstream_only],['结构漏建',rpt.p20_missing],['输入校验',rpt.input_files]];$('#summary').innerHTML=items.map(([k,v])=>'<div>'+k+'<b>'+v+'</b></div>').join('')}
+function renderMatrix(){
+ const head='<tr><th>题号</th>'+STAGES.map(s=>'<th>'+stageName[s]+'</th>').join('')+'</tr>';
+ $('#grid thead').innerHTML=head;
+ $('#grid tbody').innerHTML=MATRIX.map((row,index)=>'<tr data-i="'+index+'"><td><b>'+row.case_key+'</b><br><small>'+(row.blocked_at?'阻塞 '+row.blocked_at:'全链路')+'</small></td>'+row.stages.map(st=>'<td class="'+(st.status==='通过'?'pass':st.status==='样例'?'demo':'missing')+'" title="'+(st.batch||'')+'">'+st.status+'</td>').join('')+'</tr>').join('');
+ document.querySelectorAll('#grid tbody tr').forEach(tr=>tr.onclick=()=>pick(MATRIX[Number(tr.dataset.i)]))
+}
+function rowName(e){if(mode==='matrix')return e.case_key+' · '+(e.blocked_at?'阻塞 '+e.blocked_at:'全链路通过');if(mode==='handoff')return e.id+' · '+e.kind;if(mode==='inputs')return e.case_key+' · 输入校验';return e.id+' · '+e.title}
+function details(e){$('#name').textContent=rowName(e);$('#nums').replaceChildren();const stat=(key,num,unit='')=>{let a=document.createElement('div'),b=document.createElement('b');a.textContent=key;b.textContent=num===null||num===undefined?'—':fmt(num)+unit;a.append(b);$('#nums').append(a)};let src=[],hint='';
+ if(mode==='matrix'){stat('通过阶段',e.passed);stat('缺失阶段',e.missing);src.push('题号　'+e.case_key,'状态　'+(e.blocked_at?'阻塞于 '+e.blocked_at:'全链路通过'),'通过阶段　'+e.stages.filter(s=>s.status==='通过').map(s=>s.stage).join('、'));hint=e.blocked_at?'P11–P20 只覆盖 001，需先补该题结构、围护与楼梯批次。':'001 已到 P20，但仍有 45 个结构漏建，见交接页。'}
+ else if(mode==='handoff'){stat('数量',e.count);src.push('类型　'+e.kind,'编号　'+e.id);hint=e.note}
+ else if(mode==='inputs'){stat('文件',e.checked);stat('错误',e.errors.length);src.push('题号　'+e.case_key,'结论　'+(e.ok?'15 份输入中该题 3 份全部通过':'存在错误'));hint=e.errors.length?e.errors.map(x=>x.file+' '+x.reason).join('；'):'architecture.dxf、structure.dxf、instruction.md 的字节数与 SHA-256 均一致。'}
+ else {src.push('预期　'+JSON.stringify(e.expect));hint=e.note}
+ $('#source').textContent=src.join('\n');$('#hint').textContent=hint}
+function pick(e,zoom=true){chosen=e;details(e);if(mode==='matrix'){document.querySelectorAll('#grid tbody tr').forEach(tr=>tr.classList.toggle('mark',Number(tr.dataset.i)===MATRIX.indexOf(e)))}const nodes=$('#list').children;for(const b of nodes)b.classList.toggle('mark',b.dataset.i===String(filtered.indexOf(e)));const el=$('#list .mark');if(el)$('#list').scrollTop=el.offsetTop-$('#list').offsetTop-60}
+function reasonOf(e){if(mode==='matrix')return e.blocked_at?'阻塞 '+e.blocked_at:'全链路';if(mode==='handoff')return e.kind;if(mode==='inputs')return e.ok?'通过':'错误';return '手算'}
+function list(){const val=$('#query').value.trim().toLowerCase(),why=$('#reason').value;filtered=groups[mode].filter(e=>(!why||reasonOf(e)===why)&&(!val||(rowName(e)+' '+JSON.stringify(e)).toLowerCase().includes(val)));const el=$('#list');el.replaceChildren();$('#count').textContent='当前 '+filtered.length+' / '+groups[mode].length+' 条';filtered.forEach((e,i)=>{let btn=document.createElement('button'),s=document.createElement('span');btn.dataset.i=i;btn.textContent=rowName(e);s.textContent=mode==='matrix'?e.passed+'/'+(e.passed+e.missing):mode==='handoff'?e.count:mode==='inputs'?(e.ok?'通过':'错误'):'手算';btn.append(s);btn.onclick=()=>pick(e);el.append(btn)});if(filtered.length)pick(filtered[0],false);else{chosen=null;$('#name').textContent='无匹配记录';for(let id of ['#nums','#source','#hint'])$(id).textContent=''}}
+function switchTo(k){mode=k;$('#query').value='';$('#reason').replaceChildren(new Option('全部类别',''));const choices=new Set(groups[k].map(reasonOf));for(const why of choices)$('#reason').add(new Option(why,why));$('#reason').hidden=!choices.size;for(const b of document.querySelectorAll('nav button'))b.setAttribute('aria-pressed',b.id===mode);$('#title').textContent=labels[k];$('#sub').textContent=k==='matrix'?'题号 × 阶段':k==='handoff'?'缺口与下一步':k==='inputs'?'15 份输入 SHA-256':'独立手算';$('#caption').textContent=k==='matrix'?'001 通过 17/17 个可跑阶段；002–005 各通过 7 个上游阶段，P11 起缺失。':k==='handoff'?'45 个结构漏建、4 题只到 P07、F1/F3 无围护、6 个未决洞口、2 个假设、1 项 IFC 待交付。':k==='inputs'?'五题各 3 份输入，字节数与 SHA-256 全部一致。':'';list();summary()}
+$('#query').oninput=list;$('#reason').onchange=list;for(let [id,step] of [['#prev',-1],['#next',1]])$(id).onclick=()=>{if(filtered.length)pick(filtered[(filtered.indexOf(chosen)+step+filtered.length)%filtered.length])};
+renderMatrix();summary();switchTo('matrix');
+</script></html>

@@ -3,7 +3,7 @@ ezdxf
 matplotlib
 numpy
 scipy
-shapely>=2
+shapely>=2.1
 jsonschema>=4.18
 pillow
 networkx
