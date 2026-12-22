@@ -13,9 +13,13 @@ CAD2BIM v0.1 批量跑通与可选隔离评测入口。
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor, as_completed
 import json
+import os
 import sys
+import time
 import traceback
+import zipfile
 from pathlib import Path
 
 from cad2bim.defaults import IGNORED_REFERENCE_FILENAME
@@ -23,11 +27,94 @@ from cad2bim.io.manifest import scan_case_dirs
 from cad2bim.pipeline_v01 import run_pipeline_v01
 
 
+def _run_one(payload: dict) -> dict:
+    """单题执行体：供串行与多进程批跑共用。"""
+    entry = payload["entry"]
+    out_path = Path(payload["out_path"])
+    do_eval = payload["do_eval"]
+    cid = entry["case_id"]
+    cdir = Path(entry["case_dir"])
+    odir = out_path / cid
+    row: dict = {
+        "case_id": cid,
+        "case_key": entry["case_key"],
+        "status": "failed",
+    }
+    t0 = time.perf_counter()
+    try:
+        summary = run_pipeline_v01(cdir, odir)
+        row.update({
+            "status": "ok",
+            "elapsed_seconds": summary["elapsed_seconds"],
+            "views_detected": summary["views_detected"],
+            "storey_count": len(summary.get("storeys", [])),
+            "storeys_mm": {s["storey_id"]: s["elevation_mm"] for s in summary.get("storeys", [])},
+            "elevation_source": summary.get("elevation_source"),
+            "alignment_summary": summary.get("alignment_summary"),
+            "f1_spacing_checks": summary.get("f1_spacing_checks", []),
+            "valid_element_count": summary["verify_readback"]["valid_element_count"],
+            "failed_element_count": summary["verify_readback"]["failed_element_count"],
+            "total_watertight_volume_m3": summary["verify_readback"]["total_watertight_volume_m3"],
+            "ifc_path": summary["ifc_path"],
+        })
+
+        if do_eval:
+            ref_ifc = cdir / IGNORED_REFERENCE_FILENAME
+            if ref_ifc.exists():
+                from cad2bim.eval.compare_v01 import compare_v01
+
+                ev = compare_v01(summary["ifc_path"], ref_ifc, odir)
+                cats = ev["categories"]
+                row["eval"] = {
+                    "approx_total_score_100": ev["approx_total_score_100"],
+                    "wall_p": cats["wall"]["precision"],
+                    "wall_r": cats["wall"]["recall"],
+                    "wall_f1": cats["wall"]["f1"],
+                    "slab_f1": cats["slab"]["f1"],
+                    "column_f1": cats["column"]["f1"],
+                    "beam_f1": cats["beam"]["f1"],
+                    "door_f1": cats["door"]["f1"],
+                    "window_f1": cats["window"]["f1"],
+                    "stair_f1": cats["stair"]["f1"],
+                    "railing_f1": cats["railing"]["f1"],
+                }
+            row["category_counts"] = summary.get("category_counts", {})
+    except Exception as exc:
+        row["error"] = f"{type(exc).__name__}: {exc}"
+        row["traceback"] = traceback.format_exc()
+    row["wall_seconds"] = round(time.perf_counter() - t0, 2)
+    return row
+
+
+def package_submission(out_root: str | Path, zip_path: str | Path, expected_ids: list[str]) -> dict:
+    """把各题 IFC 直接放在 zip 根目录，并校验文件数/命名/可解析性。"""
+    out_path = Path(out_root).resolve()
+    zip_file = Path(zip_path).resolve()
+    missing = [cid for cid in expected_ids if not (out_path / cid / f"{cid}.ifc").is_file()]
+    if missing:
+        raise ValueError(f"缺少题号结果：{missing}")
+    zip_file.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(zip_file, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        for cid in expected_ids:
+            zf.write(out_path / cid / f"{cid}.ifc", arcname=f"{cid}.ifc")
+    with zipfile.ZipFile(zip_file) as zf:
+        names = zf.namelist()
+        if names != [f"{cid}.ifc" for cid in expected_ids]:
+            raise ValueError(f"zip 根目录结构不符：{names}")
+        for cid in expected_ids:
+            info = zf.getinfo(f"{cid}.ifc")
+            if info.file_size < 100:
+                raise ValueError(f"{cid}.ifc 过小，疑似空文件")
+    return {"zip_path": str(zip_file), "files": len(expected_ids), "bytes": zip_file.stat().st_size}
+
+
 def run_batch_v01(
     pack_dir: str | Path,
     out_root: str | Path,
     do_eval: bool = False,
     cases_filter: list[str] | None = None,
+    workers: int = 1,
+    package_zip: str | Path | None = None,
 ) -> dict:
     pack_path = Path(pack_dir).resolve()
     out_path = Path(out_root).resolve()
@@ -39,58 +126,43 @@ def run_batch_v01(
         wanted = set(cases_filter)
         case_entries = [c for c in case_entries if c["case_id"] in wanted]
 
-    results: list[dict] = []
-    for entry in case_entries:
-        cid = entry["case_id"]
-        cdir = Path(entry["case_dir"])
-        odir = out_path / cid
-        row: dict = {
-            "case_id": cid,
-            "case_key": entry["case_key"],
-            "status": "failed",
-        }
-        try:
-            summary = run_pipeline_v01(cdir, odir)
-            row.update({
-                "status": "ok",
-                "elapsed_seconds": summary["elapsed_seconds"],
-                "views_detected": summary["views_detected"],
-                "storey_count": len(summary.get("storeys", [])),
-                "storeys_mm": {s["storey_id"]: s["elevation_mm"] for s in summary.get("storeys", [])},
-                "elevation_source": summary.get("elevation_source"),
-                "alignment_summary": summary.get("alignment_summary"),
-                "f1_spacing_checks": summary.get("f1_spacing_checks", []),
-                "valid_element_count": summary["verify_readback"]["valid_element_count"],
-                "failed_element_count": summary["verify_readback"]["failed_element_count"],
-                "total_watertight_volume_m3": summary["verify_readback"]["total_watertight_volume_m3"],
-                "ifc_path": summary["ifc_path"],
-            })
-
-            if do_eval:
-                ref_ifc = cdir / IGNORED_REFERENCE_FILENAME
-                if ref_ifc.exists():
-                    from cad2bim.eval.compare_v01 import compare_v01
-
-                    ev = compare_v01(summary["ifc_path"], ref_ifc, odir)
-                    cats = ev["categories"]
-                    row["eval"] = {
-                        "approx_total_score_100": ev["approx_total_score_100"],
-                        "wall_p": cats["wall"]["precision"],
-                        "wall_r": cats["wall"]["recall"],
-                        "wall_f1": cats["wall"]["f1"],
-                        "slab_f1": cats["slab"]["f1"],
-                        "column_f1": cats["column"]["f1"],
-                        "beam_f1": cats["beam"]["f1"],
-                        "door_f1": cats["door"]["f1"],
-                        "window_f1": cats["window"]["f1"],
-                        "stair_f1": cats["stair"]["f1"],
-                        "railing_f1": cats["railing"]["f1"],
+    payloads = [
+        {"entry": entry, "out_path": str(out_path), "do_eval": do_eval}
+        for entry in case_entries
+    ]
+    if workers <= 1 or len(payloads) <= 1:
+        results = []
+        for i, payload in enumerate(payloads, 1):
+            row = _run_one(payload)
+            results.append(row)
+            print(f"[{i}/{len(payloads)}] {row['case_id']} {row['status']} {row['wall_seconds']}s", flush=True)
+    else:
+        results = [None] * len(payloads)  # type: ignore[list-item]
+        # 控制 BLAS/OpenMP 线程，避免多进程互相抢核；单题仍保持可复现。
+        os.environ.setdefault("OMP_NUM_THREADS", "1")
+        os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+        os.environ.setdefault("MKL_NUM_THREADS", "1")
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(_run_one, p): i for i, p in enumerate(payloads)}
+            for fut in as_completed(futures):
+                idx = futures[fut]
+                try:
+                    row = fut.result()
+                except Exception as exc:  # 子进程异常也不吞掉整批
+                    entry = case_entries[idx]
+                    row = {
+                        "case_id": entry["case_id"],
+                        "case_key": entry["case_key"],
+                        "status": "failed",
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "wall_seconds": 0.0,
                     }
-                row["category_counts"] = summary.get("category_counts", {})
-        except Exception as exc:
-            row["error"] = f"{type(exc).__name__}: {exc}"
-            row["traceback"] = traceback.format_exc()
-        results.append(row)
+                results[idx] = row
+                print(
+                    f"[{sum(r is not None for r in results)}/{len(payloads)}] {row['case_id']} {row['status']} {row.get('wall_seconds', 0)}s",
+                    flush=True,
+                )
+        results = [r for r in results if r is not None]
 
     ok_rows = [r for r in results if r["status"] == "ok"]
     eval_rows = [r for r in ok_rows if "eval" in r]
@@ -111,7 +183,11 @@ def run_batch_v01(
             else None
         ),
         "cases": results,
+        "workers": workers,
     }
+    if package_zip:
+        expected_ids = [entry["case_id"] for entry in case_entries]
+        summary_doc["submission"] = package_submission(out_path, package_zip, expected_ids)
     (out_path / "batch_v01_summary.json").write_text(
         json.dumps(summary_doc, ensure_ascii=False, indent=2),
         encoding="utf-8",
@@ -150,6 +226,9 @@ def _print_table(summary_doc: dict) -> None:
             f"全包均值：墙 F1 = {summary_doc['avg_wall_f1']*100:.1f}% | "
             f"八类近似总分 = {summary_doc['avg_approx_score_100']:.2f}/100"
         )
+    if summary_doc.get("submission"):
+        sub = summary_doc["submission"]
+        print(f"提交包：{sub['zip_path']}（{sub['files']} 个文件，{sub['bytes']/1024/1024:.2f} MB）")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -158,9 +237,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-root", required=True, help="批量输出根目录")
     parser.add_argument("--eval", action="store_true", help="隔离评测：仅对含 reference.ifc 的题目生成对比报告与图")
     parser.add_argument("--cases", nargs="+", help="可选：只运行指定题号，例如 001 002")
+    parser.add_argument("--workers", type=int, default=1, help="并行进程数（默认 1；建议 3–4，避免内存不足）")
+    parser.add_argument("--package-zip", type=Path, help="可选：把 IFC 打包为提交 zip（根目录 001.ifc…）")
     args = parser.parse_args(argv)
 
-    summary_doc = run_batch_v01(args.pack_dir, args.out_root, do_eval=args.eval, cases_filter=args.cases)
+    summary_doc = run_batch_v01(
+        args.pack_dir,
+        args.out_root,
+        do_eval=args.eval,
+        cases_filter=args.cases,
+        workers=max(1, args.workers),
+        package_zip=args.package_zip,
+    )
     _print_table(summary_doc)
     return 0 if summary_doc["failed_cases"] == 0 else 1
 

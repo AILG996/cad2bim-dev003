@@ -83,7 +83,10 @@ def parse_instruction(instruction_path: str | Path) -> dict:
 
         # 2. 图纸单位声明（如“图纸单位为毫米。”）
         if unit_info is None:
-            m_unit = re.search(r"图纸单位为\s*(毫米|米|厘米|mm|m|cm)", s)
+            # 公开样题写“图纸单位为毫米”；初赛题写“输入 DXF 按 1:1 绘制，单位为毫米”。
+            m_unit = re.search(
+                r"(?:图纸|输入\s*DXF|DXF|1:1)[^。；\n]{0,40}?单位为\s*(毫米|米|厘米|mm|m|cm)", s
+            ) or re.search(r"(?:图纸单位|单位)\s*[:：]\s*(毫米|米|厘米|mm|m|cm)", s)
             if m_unit:
                 token = m_unit.group(1)
                 norm = {"毫米": "mm", "米": "m", "厘米": "cm"}.get(token, token)
@@ -97,7 +100,7 @@ def parse_instruction(instruction_path: str | Path) -> dict:
         # 3. 原点轴交点定义（如“以首层建筑平面 1 轴与 A 轴的交点为平面原点”）
         if origin_info is None:
             m_orig = re.search(
-                r"以([^，。；]*?)([0-9A-Za-z]+)\s*轴与\s*([0-9A-Za-z]+)\s*轴的交点为平面原点",
+                r"以([^，。；]*?)([0-9A-Za-z][0-9A-Za-z/\-]*)\s*轴与\s*([0-9A-Za-z][0-9A-Za-z/\-]*)\s*轴的交点为平面原点",
                 s,
             )
             if m_orig:
@@ -110,7 +113,7 @@ def parse_instruction(instruction_path: str | Path) -> dict:
                 }
 
         # 4. 正 X / 正 Y 方向（如“正 X 由 1 轴指向 3 轴，正 Y 由 A 轴指向 F 轴”）
-        m_px = re.search(r"正\s*X\s*由\s*([0-9A-Za-z]+)\s*轴指向\s*([0-9A-Za-z]+)\s*轴", s)
+        m_px = re.search(r"正\s*X\s*由\s*([0-9A-Za-z][0-9A-Za-z/\-]*)\s*轴指向\s*([0-9A-Za-z][0-9A-Za-z/\-]*)\s*轴", s)
         if m_px and pos_x_info is None:
             pos_x_info = {
                 "from_axis": m_px.group(1).strip(),
@@ -119,7 +122,7 @@ def parse_instruction(instruction_path: str | Path) -> dict:
                 "raw_text": s,
             }
 
-        m_py = re.search(r"正\s*Y\s*由\s*([0-9A-Za-z]+)\s*轴指向\s*([0-9A-Za-z]+)\s*轴", s)
+        m_py = re.search(r"正\s*Y\s*由\s*([0-9A-Za-z][0-9A-Za-z/\-]*)\s*轴指向\s*([0-9A-Za-z][0-9A-Za-z/\-]*)\s*轴", s)
         if m_py and pos_y_info is None:
             pos_y_info = {
                 "from_axis": m_py.group(1).strip(),
@@ -130,7 +133,7 @@ def parse_instruction(instruction_path: str | Path) -> dict:
 
         # 5. 参考轴距（用于自动对齐后的独立误差复核）
         for m_sp in re.finditer(
-            r"([0-9A-Za-z]+)\s*轴?至\s*([0-9A-Za-z]+)\s*轴间距\s*([0-9]+(?:\.[0-9]+)?)\s*(毫米|米|mm|m)",
+            r"([0-9A-Za-z][0-9A-Za-z/\-]*)\s*轴?至\s*([0-9A-Za-z][0-9A-Za-z/\-]*)\s*轴间距\s*([0-9]+(?:\.[0-9]+)?)\s*(毫米|米|mm|m)",
             s,
         ):
             axis_spacings.append({

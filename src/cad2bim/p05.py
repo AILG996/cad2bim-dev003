@@ -1,6 +1,7 @@
 """P05 图纸分区与楼层目录。读取同批次 P04 全图和 P01 题规，生成双图对照页。"""
 
 import argparse
+import os
 from datetime import datetime
 import logging
 from pathlib import Path
@@ -96,17 +97,20 @@ def draw_boxes(folder, doc, paths):
     height = round((top - bottom) * scale) + 165
     img = Image.new("RGB", (width, height), "#f7f9fc")
     paint = ImageDraw.Draw(img, "RGBA")
-    face = next(
-        (
-            str(f)
-            for f in (
-                Path("C:/Windows/Fonts/msyh.ttc"),
-                Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
-            )
-            if f.is_file()
-        ),
-        "DejaVuSans.ttf",
-    )
+    candidates = [
+        os.environ.get("CAD2BIM_CJK_FONT", ""),
+        "C:/Windows/Fonts/msyh.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/Library/Fonts/Arial Unicode.ttf",
+    ]
+    face = next((f for f in candidates if f and Path(f).is_file()), None)
+    if face is None:
+        raise RuntimeError(
+            "未找到可用中文字体；请设置环境变量 CAD2BIM_CJK_FONT 指向 .ttf/.ttc 字体文件"
+        )
 
     def xy(x, y):
         return round((x - left) * scale) + 48, round((top - y) * scale) + 110
