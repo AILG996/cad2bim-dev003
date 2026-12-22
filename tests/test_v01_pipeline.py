@@ -12,6 +12,9 @@ from cad2bim.ifc_engine.builder import export_elements_to_ifc, validate_canonica
 from cad2bim.ifc_engine.verifier import verify_ifc_independent
 from cad2bim.pipeline_v01 import run_pipeline_v01
 
+ROOT = Path(__file__).resolve().parents[1]
+SAMPLE_001 = ROOT / "data" / "sample" / "001"
+
 
 def test_pair_wall_edges_invariant_to_endpoint_swap():
     """合成验证：对调 seg_b 起终点，墙厚、重叠长与中线应完全不变。"""
@@ -76,7 +79,9 @@ def test_validate_canonical_rejects_bad_elevation():
 
 def test_pipeline_v01_runs_without_reference_ifc(tmp_path: Path):
     """物理隔离测试：在彻底不含 reference.ifc 的副本目录上照常跑通生成 001.ifc。"""
-    src = Path(r"d:\开发003\data\sample\001")
+    if not SAMPLE_001.is_dir():
+        pytest.skip("公开样题包未解压到 data/sample")
+    src = SAMPLE_001
     isolated = tmp_path / "001"
     (isolated / "input").mkdir(parents=True)
     shutil.copy2(src / "input" / "architecture.dxf", isolated / "input" / "architecture.dxf")

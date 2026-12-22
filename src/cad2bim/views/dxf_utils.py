@@ -130,14 +130,18 @@ def block_contains_grid(doc, block_name: str, cache: dict[str, bool]) -> bool:
     if blk is None:
         cache[block_name] = False
         return False
+    grid_lines = 0
     grid_count = 0
     for ent in blk:
         ly = ent.dxf.layer
-        if is_grid_line_layer(ly) or is_grid_bubble_layer(ly):
+        if is_grid_line_layer(ly):
+            grid_lines += 1
             grid_count += 1
-            if grid_count >= 3:
-                cache[block_name] = True
-                return True
+        elif is_grid_bubble_layer(ly):
+            grid_count += 1
+        if grid_lines >= 1 and grid_count >= 3:
+            cache[block_name] = True
+            return True
     cache[block_name] = False
     return False
 
@@ -149,17 +153,37 @@ def iter_grid_entities(doc, max_depth: int = 2) -> Iterator:
     约定：
     - 遇到含轴网图元的 INSERT 时，先产出 INSERT 本身（兼容带 attribs 的属性轴号块），
       再在深度允许范围内递归产出其 virtual_entities()；
-    - 异常或无效图块自动跳过，绝不中断主流程。
+    - 异常或无效图块自动跳过，绝不中断主流程；
+    - 同一文档对象上按 (max_depth) 缓存展开结果：轴网提取会对同一张结构图按视图
+      重复调用，重复展开嵌套块是主要耗时来源。缓存挂在文档对象上，文档释放即回收。
     """
-    cache: dict[str, bool] = {}
+    cache_attr = "_cad2bim_grid_entity_cache"
+    cached = getattr(doc, cache_attr, None)
+    if cached is not None and cached[0] == max_depth:
+        return iter(cached[1])
+
+    block_cache: dict[str, bool] = {}
+
+    def _relevant(ent) -> bool:
+        et = ent.dxftype()
+        ly = ent.dxf.layer
+        if et in ("LINE", "LWPOLYLINE"):
+            return is_grid_line_layer(ly)
+        if et == "CIRCLE":
+            return is_grid_bubble_layer(ly)
+        # 文字/多行文字用于轴号；INSERT 用于属性轴号块与图框；其余 DIMENSION/HATCH/ARC 等
+        # 对轴网提取无用，展开后直接丢弃（004 结构图可少遍历约 3/4 图元）。
+        return et in ("TEXT", "MTEXT", "INSERT")
 
     def _walk(entities, depth: int) -> Iterator:
         for ent in entities:
+            if not _relevant(ent):
+                continue
             if ent.dxftype() == "INSERT":
                 yield ent
                 if depth < max_depth:
                     blk_name = ent.dxf.get("name", "")
-                    if blk_name and block_contains_grid(doc, blk_name, cache):
+                    if blk_name and block_contains_grid(doc, blk_name, block_cache):
                         try:
                             children = list(ent.virtual_entities())
                         except Exception:
@@ -168,7 +192,12 @@ def iter_grid_entities(doc, max_depth: int = 2) -> Iterator:
             else:
                 yield ent
 
-    yield from _walk(doc.modelspace(), 0)
+    flattened = list(_walk(doc.modelspace(), 0))
+    try:
+        setattr(doc, cache_attr, (max_depth, flattened))
+    except Exception:
+        pass
+    return iter(flattened)
 
 
 def iter_filtered_entities(

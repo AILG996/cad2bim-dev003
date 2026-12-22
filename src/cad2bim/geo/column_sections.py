@@ -134,10 +134,17 @@ def axes_for(grid,intersection):
     return axes
 
 
-def recognize(rows,grid,view,pair,levels,origin_labels):
+def recognize(rows,grid,view,pair,levels,origin_labels, margin_mm=1000.0):
     require(pair["ready_3d"] and pair["xy_status"]=="通过" and not grid["hold_reason"],"P07 或 P06 暂缓")
     matrix=pair["struct_to_global"]
     verify_transform(matrix)
+    # 一张结构图往往包含多个图框/多张柱表：只保留当前视图范围内的记录，
+    # 否则同柱号会在其他图框里匹配到多份柱表（如 KZ4 在三个图框各有一份）。
+    bbox=grid.get("bbox_mm") or view.get("bbox_mm")
+    if bbox:
+        x0,y0,x1,y1=[float(v) for v in bbox[:4]]
+        rows=[r for r in rows if (x0-margin_mm<=r["bbox_mm"][0]<=x1+margin_mm
+                                  and y0-margin_mm<=r["bbox_mm"][1]<=y1+margin_mm)]
     span,ends=levels_for_view(view,levels)
     origin=one((p for p in grid["intersections"] if p["labels"]==origin_labels),"题面原点")
     require(close(transform(matrix,origin["point_mm"]),[0,0]),"轴网原点不符")

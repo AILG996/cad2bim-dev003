@@ -7,6 +7,9 @@ import pytest
 
 from cad2bim.io.manifest import make_case_key, scan_case_dirs
 
+ROOT = Path(__file__).resolve().parents[1]
+SAMPLE = ROOT / "data" / "sample"
+
 
 def test_make_case_key_prevents_collision():
     """公开包与初赛包的同名 001 必须生成不同的唯一编号。"""
@@ -46,8 +49,9 @@ def test_scan_case_dirs_missing_root_raises(tmp_path: Path):
 
 def test_scan_real_sample_pack():
     """真实公开样题包对照：恰好扫出 sample:001–005，且说明.md 被透明记录。"""
-    sample_root = Path(r"d:\开发003\data\sample")
-    result = scan_case_dirs(sample_root, pack_id="sample")
+    if not SAMPLE.is_dir():
+        pytest.skip("公开样题包未解压到 data/sample")
+    result = scan_case_dirs(SAMPLE, pack_id="sample")
 
     assert [c["case_key"] for c in result["cases"]] == [
         "sample:001",
