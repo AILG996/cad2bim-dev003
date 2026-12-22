@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import math
+import re
 
 import numpy as np
 from ezdxf import bbox as ezbbox
@@ -21,7 +22,7 @@ from shapely.ops import polygonize
 from shapely.strtree import STRtree
 
 from cad2bim.geo.grid_aligner import apply_transform_2d
-from cad2bim.views.dxf_utils import iter_filtered_entities
+from cad2bim.views.dxf_utils import get_text_anchor_xy, get_text_content, iter_filtered_entities
 
 
 def _is_column_layer(layer_name: str, allow_hatch_layer: bool = False) -> bool:
@@ -183,7 +184,7 @@ def _extract_column_polygons(
                 if vp is not None:
                     raw_polys.append((vp, ent.dxf.handle))
 
-    # 对散线段执行 polygonize 自动闭合柱矩形
+    # 对散线段执行 polygonize 自动闭合柱矩形（保留真实来源句柄，禁止伪造 "polygonized"）
     if loose_lines:
         try:
             # 轻度量化避免 0.1 mm 端点微小缝隙导致闭合失败
@@ -191,10 +192,24 @@ def _extract_column_polygons(
                 LineString([(round(c[0], 0), round(c[1], 0)) for c in ln.coords])
                 for ln, _ in loose_lines
             ]
+            line_handles = [
+                str(hdl).strip() if (hdl is not None and str(hdl).strip()) else None
+                for _, hdl in loose_lines
+            ]
+            line_tree = STRtree(snapped_lines)
             for poly in polygonize(snapped_lines):
                 vp = _valid_col_poly(poly)
                 if vp is not None:
-                    raw_polys.append((vp, "polygonized"))
+                    edge_buf = vp.exterior.buffer(5.0)
+                    matched_handles: list[str] = []
+                    seen_h: set[str] = set()
+                    for li in line_tree.query(edge_buf):
+                        li_int = int(li)
+                        lh = line_handles[li_int]
+                        if lh and lh not in seen_h and snapped_lines[li_int].intersects(edge_buf):
+                            seen_h.add(lh)
+                            matched_handles.append(lh)
+                    raw_polys.append((vp, matched_handles[0] if matched_handles else None))
         except Exception:
             pass
 
@@ -247,7 +262,7 @@ def _dedupe_column_polys(
 
 def _poly_to_col_elem(
     poly: Polygon,
-    handle: str,
+    handle: str | list[str] | None,
     storey_id: str,
     storey_name: str,
     z_bottom_mm: float,
@@ -255,10 +270,30 @@ def _poly_to_col_elem(
     seq: int,
     source_file: str,
     view_id: str,
+    *,
+    fallback_reasons: list[str] | None = None,
+    prov_extra: dict | None = None,
 ) -> dict:
     # 保证输出简洁闭合多边形（不含重复末点）
     simp = poly.simplify(5.0, preserve_topology=True)
     coords = [[round(float(x), 2), round(float(y), 2)] for x, y in list(simp.exterior.coords)[:-1]]
+    raw_handles = [handle] if isinstance(handle, str) else list(handle or [])
+    clean_h = [
+        str(h).strip()
+        for h in raw_handles
+        if h is not None and str(h).strip().lower() not in ("", "none", "null", "polygonized")
+    ]
+    prov = {
+        "file": source_file,
+        "view_id": view_id,
+        "handles": clean_h,
+        "source_type": "column_contour",
+    }
+    if prov_extra:
+        prov.update(prov_extra)
+    reasons = list(dict.fromkeys(fallback_reasons or []))
+    if reasons:
+        prov["fallback_reasons"] = reasons
     return {
         "element_id": f"C-{storey_id}-{seq:03d}",
         "category": "column",
@@ -272,12 +307,8 @@ def _poly_to_col_elem(
         "z_top_mm": round(float(z_top_mm), 2),
         "host_id": None,
         "parent_id": None,
-        "provenance": {
-            "file": source_file,
-            "view_id": view_id,
-            "handles": [handle],
-            "source_type": "column_contour",
-        },
+        "provenance": prov,
+        "fallback_reasons": reasons,
         "confidence": 0.75 if source_file == "structure.dxf" else 0.7,
         "warnings": [],
     }
@@ -333,15 +364,24 @@ def extend_columns_z_extents(
         return stats
 
     sorted_sids = sorted(storey_elev_map.keys(), key=lambda s: float(storey_elev_map[s]["elevation_mm"] if "elevation_mm" in storey_elev_map[s] else storey_elev_map[s]["z_bottom_mm"]))
-    # 1) 最低楼层柱底延伸至基础顶标高
+    # 1) 最低楼层柱底延伸至基础顶标高（已由显式结构标高锚定，清除 level_fallback:struct_bottom）
     if foundation_top_z_mm is not None:
         lowest_sid = sorted_sids[0]
         lowest_z = float(storey_elev_map[lowest_sid]["z_bottom_mm"])
         if foundation_top_z_mm < lowest_z - 50.0:
             for col in columns_by_storey.get(lowest_sid, []):
-                if abs(float(col["z_bottom_mm"]) - lowest_z) <= 50.0:
+                col_zb = float(col["z_bottom_mm"])
+                if abs(col_zb - lowest_z) <= 150.0 or (
+                    col.get("provenance", {}).get("level_fallback_bottom") and abs(col_zb - float(storey_elev_map[lowest_sid].get("struct_top_z_mm", lowest_z))) <= 150.0
+                ):
                     col["z_bottom_mm"] = round(float(foundation_top_z_mm), 2)
-                    col.setdefault("provenance", {})["z_bottom_extended_to_foundation"] = round(float(foundation_top_z_mm), 1)
+                    prov = col.setdefault("provenance", {})
+                    prov["z_bottom_extended_to_foundation"] = round(float(foundation_top_z_mm), 1)
+                    prov.pop("level_fallback_bottom", None)
+                    if isinstance(col.get("fallback_reasons"), list):
+                        col["fallback_reasons"] = [r for r in col["fallback_reasons"] if r != "level_fallback:struct_bottom"]
+                    if isinstance(prov.get("fallback_reasons"), list):
+                        prov["fallback_reasons"] = [r for r in prov["fallback_reasons"] if r != "level_fallback:struct_bottom"]
                     stats["extended_bottom"] += 1
 
     # 2) 最高非屋顶层柱顶向坡屋面高程曲面延伸
@@ -382,6 +422,10 @@ def detect_columns_from_struct(
     struct_info: dict,
     storey_elev_map: dict[str, dict],
     existing_cols_by_storey: dict[str, list[dict]],
+    *,
+    negative_zones_by_storey: dict[str, list[tuple[Polygon, str]]] | None = None,
+    held_out: list[dict] | None = None,
+    fill_gaps: bool = True,
 ) -> dict[str, list[dict]]:
     """
     从已对齐的结构柱图提取各层 `IfcColumn`（返回按楼层分组的新增结构柱字典）。
@@ -481,15 +525,21 @@ def detect_columns_from_struct(
             target_sids = raw_sids
 
         if not target_sids:
-            if (
-                is_ded
-                and explicit_z_top is None
-                and not dedicated_sids
-                and not any(k in t_title_chk for k in ("基础", "承台", "筏板"))
-            ):
-                target_sids = [sid for sid in storey_elev_map if not sid.startswith("B") and sid != "RF"]
-            else:
-                continue
+            # P1 反幻觉：禁止在楼层归属证据缺失时把整张柱图广播到所有地上层，改为显式暂缓
+            if held_out is not None:
+                held_out.append({
+                    "element_id": None,
+                    "category": "column",
+                    "storey_id": "UNRESOLVED",
+                    "reason_code": "column_plan_storey_unresolved",
+                    "evidence_summary": {
+                        "view_id": plan.get("view_id"),
+                        "titles": list(plan.get("titles", []))[:3],
+                        "candidate_column_count": len(raw),
+                        "is_dedicated_col_plan": is_ded,
+                    },
+                })
+            continue
         if not is_ded:
             filtered_sids: list[str] = []
             for sid in target_sids:
@@ -518,8 +568,25 @@ def detect_columns_from_struct(
         top_target_sid = ordered_target_sids[-1]
         for sid in ordered_target_sids:
             elev = storey_elev_map[sid]
-            col_zb = float(elev["z_bottom_mm"])
-            col_zt = float(elev["z_top_mm"])
+            raw_zb = float(elev.get("struct_top_z_mm", elev["z_bottom_mm"]))
+            raw_zt = float(elev.get("struct_next_top_z_mm", elev["z_top_mm"]))
+            if raw_zt > raw_zb + 100.0:
+                col_zb, col_zt = raw_zb, raw_zt
+                used_fallback_b = bool(elev.get("struct_level_fallback"))
+                used_fallback_t = bool(elev.get("struct_next_level_fallback"))
+            else:
+                col_zb = float(elev["z_bottom_mm"])
+                col_zt = float(elev["z_top_mm"])
+                used_fallback_b = True
+                used_fallback_t = True
+            col_fb_reasons: list[str] = []
+            col_prov_extra: dict = {}
+            if used_fallback_b:
+                col_fb_reasons.append("level_fallback:struct_bottom")
+                col_prov_extra["level_fallback_bottom"] = True
+            if used_fallback_t:
+                col_fb_reasons.append("level_fallback:struct_top")
+                col_prov_extra["level_fallback_top"] = True
             if (
                 is_ded
                 and sid == top_target_sid
@@ -528,6 +595,8 @@ def detect_columns_from_struct(
                 and abs(float(explicit_z_top) - col_zt) <= 1500.0
             ):
                 col_zt = float(explicit_z_top)
+                col_fb_reasons = [r for r in col_fb_reasons if r != "level_fallback:struct_top"]
+                col_prov_extra.pop("level_fallback_top", None)
             exist_polys = [
                 Polygon(c["profile_mm"])
                 for c in struct_cols_by_storey.get(sid, [])
@@ -540,22 +609,101 @@ def detect_columns_from_struct(
                     poly, hdl, sid, elev["storey_name"],
                     col_zb, col_zt,
                     base_seq + k, "structure.dxf", plan["view_id"],
+                    fallback_reasons=col_fb_reasons,
+                    prov_extra=col_prov_extra,
                 )
                 struct_cols_by_storey.setdefault(sid, []).append(elem)
-    fill_vertical_column_gaps(struct_cols_by_storey, storey_elev_map)
+    _annotate_column_marks(doc_struct, plans, struct_cols_by_storey)
+    if fill_gaps:
+        fill_vertical_column_gaps(
+            struct_cols_by_storey, storey_elev_map,
+            negative_zones_by_storey=negative_zones_by_storey, held_out=held_out,
+        )
     return struct_cols_by_storey
+
+
+_COL_MARK_RE = re.compile(r"^\s*(?:KZ|GZ|Z|KZZ|ZH|YBZ|AZ|LZ|TZ)\d+[A-Za-z]?\s*$", re.IGNORECASE)
+_COL_SECTION_RE = re.compile(r"(\d{3,4})\s*[xX×\*]\s*(\d{3,4})")
+
+
+def _annotate_column_marks(doc_struct, plans: list[dict], cols_by_storey: dict[str, list[dict]]) -> None:
+    """
+    柱号/截面标注核验（只读核验，不改几何）：在柱轮廓周围 800 mm 内查找柱编号文字与 `BxH` 截面文字，
+    写入 `provenance.col_mark` / `section_label` / `section_label_match`；截面标注与实测包围盒偏差 > 50 mm 时追加警告。
+    """
+    if doc_struct is None or not cols_by_storey:
+        return
+    try:
+        texts = [e for e in doc_struct.modelspace() if e.dxftype() in ("TEXT", "MTEXT")]
+    except Exception:
+        return
+    if not texts:
+        return
+    plan_by_view = {p.get("view_id"): p for p in plans}
+    pts_by_view: dict[str, list[tuple[float, float, str]]] = {}
+    for vid, plan in plan_by_view.items():
+        x0, y0, x1, y1 = plan["bbox_mm"]
+        mat = plan["frame"]["transform_2d"]
+        lst: list[tuple[float, float, str]] = []
+        for e in texts:
+            try:
+                tx, ty = get_text_anchor_xy(e)
+            except Exception:
+                continue
+            if not (x0 <= tx <= x1 and y0 <= ty <= y1):
+                continue
+            txt = get_text_content(e).replace("\n", " ").strip()
+            if not txt or len(txt) > 40:
+                continue
+            if _COL_MARK_RE.match(txt) or _COL_SECTION_RE.search(txt):
+                gx, gy = apply_transform_2d((tx, ty), mat)
+                lst.append((gx, gy, txt))
+        pts_by_view[vid] = lst
+    for cols in cols_by_storey.values():
+        for c in cols:
+            prov = c.get("provenance") or {}
+            lst = pts_by_view.get(prov.get("view_id")) or []
+            prof = c.get("profile_mm") or []
+            if not lst or len(prof) < 3:
+                continue
+            poly = Polygon(prof)
+            cx, cy = poly.centroid.x, poly.centroid.y
+            minx, miny, maxx, maxy = poly.bounds
+            w_mm, h_mm = maxx - minx, maxy - miny
+            near = [(math.hypot(x - cx, y - cy), t) for x, y, t in lst if math.hypot(x - cx, y - cy) <= 800.0]
+            near.sort()
+            for _, t in near:
+                if _COL_MARK_RE.match(t) and "col_mark" not in prov:
+                    prov["col_mark"] = t.strip()
+                ms = _COL_SECTION_RE.search(t)
+                if ms and "section_label" not in prov:
+                    lb_a, lb_b = float(ms.group(1)), float(ms.group(2))
+                    prov["section_label"] = t.strip()
+                    ok = (
+                        (abs(lb_a - w_mm) <= 50.0 and abs(lb_b - h_mm) <= 50.0)
+                        or (abs(lb_a - h_mm) <= 50.0 and abs(lb_b - w_mm) <= 50.0)
+                    )
+                    prov["section_label_match"] = bool(ok)
+                    if not ok:
+                        c.setdefault("warnings", []).append("column_section_label_mismatch")
+            c["provenance"] = prov
 
 
 def fill_vertical_column_gaps(
     columns_by_storey: dict[str, list[dict]],
     storey_elev_map: dict[str, dict],
+    *,
+    negative_zones_by_storey: dict[str, list[tuple[Polygon, str]]] | None = None,
+    held_out: list[dict] | None = None,
 ) -> int:
     """
-    竖向柱连续性补缺：若某一中间楼层缺失某柱，而紧邻下层与上层在平面 ≤300 mm 处
-    均存在对应柱，自动沿用上层柱截面补齐当前楼层，杜绝柱子悬空断层。
+    竖向柱连续性补缺（T3_HEURISTIC + `vertical_continuity_fill`，strict 禁出）：若某中间楼层缺失某柱，而紧邻下层与上层在平面
+    ≤300 mm 处均存在对应柱，才沿用上层截面补齐。
+    负证据过滤：若本层对应位置命中 `negative_zones_by_storey`（楼梯井 / 大跨挑空 / 转换梁区）则禁止补柱并转入 `held_out`。
     """
     if not columns_by_storey or not storey_elev_map:
         return 0
+    neg = negative_zones_by_storey or {}
     non_roof_sids = sorted(
         [s for s in storey_elev_map if s != "RF"],
         key=lambda s: float(storey_elev_map[s]["z_bottom_mm"]),
@@ -580,15 +728,35 @@ def fill_vertical_column_gaps(
                 continue
             if any(pa.distance(pc) <= 350.0 for pc in curr_pts):
                 continue
+            blocked = next((code for poly_z, code in neg.get(s_curr, []) if poly_z.contains(pa) or poly_z.distance(pa) <= 1.0), None)
+            if blocked is not None:
+                if held_out is not None:
+                    held_out.append({
+                        "element_id": None,
+                        "category": "column",
+                        "storey_id": s_curr,
+                        "reason_code": f"vertical_fill_blocked_{blocked}",
+                        "evidence_summary": {
+                            "source_column": ca.get("element_id"),
+                            "position_mm": [round(float(pa.x), 1), round(float(pa.y), 1)],
+                            "negative_evidence": blocked,
+                        },
+                    })
+                continue
             new_col = dict(ca)
             new_col["element_id"] = f"C-{s_curr}-VF{len(curr_cols) + 1:03d}"
             new_col["storey_id"] = s_curr
             new_col["storey_name"] = elev["storey_name"]
             new_col["z_bottom_mm"] = round(float(elev["z_bottom_mm"]), 2)
             new_col["z_top_mm"] = round(float(elev["z_top_mm"]), 2)
+            vf_reasons = list(dict.fromkeys([*(ca.get("fallback_reasons") or []), "vertical_continuity_fill"]))
+            new_col["evidence_tier"] = "T3_HEURISTIC"
+            new_col["fallback_reasons"] = vf_reasons
             new_col["provenance"] = {
                 **ca.get("provenance", {}),
                 "source_type": "vertical_continuity_fill",
+                "evidence_tier": "T3_HEURISTIC",
+                "fallback_reasons": vf_reasons,
             }
             columns_by_storey.setdefault(s_curr, []).append(new_col)
             curr_cols = columns_by_storey[s_curr]

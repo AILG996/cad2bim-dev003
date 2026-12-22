@@ -317,6 +317,8 @@ def detect_floor_plan_views(
     min_frame_w_mm: float = 15000.0,
     min_frame_h_mm: float = 10000.0,
     min_grid_lines: int = 4,
+    exclusion_keywords: list[str] | None = None,
+    excluded_out: list[dict] | None = None,
 ) -> list[dict]:
     """
     自动切分 DXF 模型空间中的各楼层平面图视图边界。
@@ -331,10 +333,21 @@ def detect_floor_plan_views(
     # 1. 双来源提取候选图框
     unique_frames = _collect_candidate_frames(msp, min_frame_w_mm, min_frame_h_mm)
 
-    # 2. 收集全部楼层平面图标题文本
+    # 2. 收集全部楼层平面图标题文本（以及排除关键词命中的图内短标题）
+    excl_kws = [str(k).strip() for k in (exclusion_keywords or []) if str(k).strip()]
     titles: list[dict] = []
+    excl_hits: list[dict] = []
     for ent in msp.query("TEXT MTEXT"):
         txt = get_text_content(ent)
+        if excl_kws and txt and len(txt) <= 32:
+            matched_kw = next((kw for kw in excl_kws if kw in txt), None)
+            if (
+                matched_kw is not None
+                and any(tag in txt for tag in ("平面", "详图", "大样", "布置图", "工艺图"))
+                and not any(sk in txt for sk in ("说明", "接至", "排至", "参见", "详见"))
+            ):
+                tx, ty = get_text_anchor_xy(ent)
+                excl_hits.append({"text": txt, "keyword": matched_kw, "x": tx, "y": ty})
         parsed = parse_floor_plan_title(txt)
         if parsed is None:
             continue
@@ -367,6 +380,21 @@ def detect_floor_plan_views(
     # 4. 筛选并切分图框，每个 view_id 选轴网特征最丰富的子框
     best_by_view: dict[str, dict] = {}
     for x0, y0, x1, y1, layer in unique_frames:
+        frame_excl = [h for h in excl_hits if x0 <= h["x"] <= x1 and y0 <= h["y"] <= y1] if excl_kws else []
+        if frame_excl:
+            if excluded_out is not None:
+                excluded_out.append({
+                    "element_id": None,
+                    "category": "arch_view",
+                    "storey_id": "EXCLUDED",
+                    "reason_code": "excluded_by_spec",
+                    "evidence_summary": {
+                        "titles": [h["text"] for h in frame_excl[:3]],
+                        "matched_keyword": frame_excl[0]["keyword"],
+                        "bbox_mm": [round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)],
+                    },
+                })
+            continue
         inside_raw = [t for t in titles if x0 <= t["x"] <= x1 and y0 <= t["y"] <= y1]
         if not inside_raw:
             continue

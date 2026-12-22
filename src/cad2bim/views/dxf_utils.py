@@ -245,7 +245,26 @@ def iter_filtered_entities(
         cache[key] = False
         return False
 
-    def _walk(entities, depth: int, inherited_layer: str | None = None) -> Iterator:
+    def _resolve_virtual_handle(ent, insert_path: tuple[str, ...]) -> str | None:
+        raw_h = ent.dxf.get("handle", None)
+        if raw_h is not None and str(raw_h).strip():
+            return str(raw_h).strip()
+        src = getattr(ent, "source_of_copy", None)
+        if src is not None:
+            sh = src.dxf.get("handle", None)
+            if sh is not None and str(sh).strip():
+                return str(sh).strip()
+        blk_ref = getattr(ent, "source_block_reference", None)
+        if blk_ref is not None:
+            bh = blk_ref.dxf.get("handle", None)
+            if bh is not None and str(bh).strip():
+                return str(bh).strip()
+        for ph in reversed(insert_path):
+            if ph:
+                return ph
+        return None
+
+    def _walk(entities, depth: int, inherited_layer: str | None = None, insert_path: tuple[str, ...] = ()) -> Iterator:
         for ent in entities:
             et = ent.dxftype()
             ent_ly = ent.dxf.layer
@@ -260,15 +279,30 @@ def iter_filtered_entities(
                             children = list(ent.virtual_entities())
                         except Exception:
                             continue
-                        yield from _walk(children, depth + 1, eff_ly)
+                        ins_h = ent.dxf.get("handle", None)
+                        ins_tok = str(ins_h).strip() if ins_h is not None and str(ins_h).strip() else ""
+                        next_path = (*insert_path, ins_tok) if ins_tok else insert_path
+                        yield from _walk(children, depth + 1, eff_ly, next_path)
             else:
                 if layer_pred(eff_ly):
-                    if depth > 0 and ent_ly == "0" and inherited_layer and ent_ly != eff_ly:
-                        try:
-                            ent.dxf.layer = eff_ly
-                        except Exception:
-                            pass
+                    if depth > 0:
+                        if ent_ly == "0" and inherited_layer and ent_ly != eff_ly:
+                            try:
+                                ent.dxf.layer = eff_ly
+                            except Exception:
+                                pass
+                        resolved_h = _resolve_virtual_handle(ent, insert_path)
+                        if resolved_h is not None and ent.dxf.get("handle", None) is None:
+                            try:
+                                ent.dxf.handle = resolved_h
+                            except Exception:
+                                pass
+                        if insert_path:
+                            try:
+                                setattr(ent, "_cad2bim_insert_path", [h for h in insert_path if h])
+                            except Exception:
+                                pass
                     yield ent
 
-    yield from _walk(doc.modelspace(), 0, None)
+    yield from _walk(doc.modelspace(), 0, None, ())
 

@@ -22,6 +22,7 @@ import traceback
 import zipfile
 from pathlib import Path
 
+from cad2bim.adapters.codex_bridge import EVIDENCE_POLICIES
 from cad2bim.defaults import IGNORED_REFERENCE_FILENAME
 from cad2bim.io.manifest import scan_case_dirs
 from cad2bim.pipeline_v01 import run_pipeline_v01
@@ -32,6 +33,7 @@ def _run_one(payload: dict) -> dict:
     entry = payload["entry"]
     out_path = Path(payload["out_path"])
     do_eval = payload["do_eval"]
+    evidence_policy = payload.get("evidence_policy", "balanced")
     cid = entry["case_id"]
     cdir = Path(entry["case_dir"])
     odir = out_path / cid
@@ -39,10 +41,11 @@ def _run_one(payload: dict) -> dict:
         "case_id": cid,
         "case_key": entry["case_key"],
         "status": "failed",
+        "evidence_policy": evidence_policy,
     }
     t0 = time.perf_counter()
     try:
-        summary = run_pipeline_v01(cdir, odir)
+        summary = run_pipeline_v01(cdir, odir, evidence_policy=evidence_policy)
         row.update({
             "status": "ok",
             "elapsed_seconds": summary["elapsed_seconds"],
@@ -52,6 +55,8 @@ def _run_one(payload: dict) -> dict:
             "elevation_source": summary.get("elevation_source"),
             "alignment_summary": summary.get("alignment_summary"),
             "f1_spacing_checks": summary.get("f1_spacing_checks", []),
+            "anti_hallucination": summary.get("anti_hallucination", {}),
+            "held_count": summary.get("held_count", 0),
             "valid_element_count": summary["verify_readback"]["valid_element_count"],
             "failed_element_count": summary["verify_readback"]["failed_element_count"],
             "total_watertight_volume_m3": summary["verify_readback"]["total_watertight_volume_m3"],
@@ -77,6 +82,14 @@ def _run_one(payload: dict) -> dict:
                     "window_f1": cats["window"]["f1"],
                     "stair_f1": cats["stair"]["f1"],
                     "railing_f1": cats["railing"]["f1"],
+                    "categories_prf": {
+                        k: {
+                            "precision": cats[k]["precision"],
+                            "recall": cats[k]["recall"],
+                            "f1": cats[k]["f1"],
+                        }
+                        for k in ("wall", "slab", "column", "beam", "door", "window", "stair", "railing")
+                    },
                 }
             row["category_counts"] = summary.get("category_counts", {})
     except Exception as exc:
@@ -115,7 +128,10 @@ def run_batch_v01(
     cases_filter: list[str] | None = None,
     workers: int = 1,
     package_zip: str | Path | None = None,
+    evidence_policy: str = "balanced",
 ) -> dict:
+    if evidence_policy not in EVIDENCE_POLICIES:
+        raise ValueError(f"不支持的证据策略: {evidence_policy!r}，仅允许 {EVIDENCE_POLICIES}")
     pack_path = Path(pack_dir).resolve()
     out_path = Path(out_root).resolve()
     out_path.mkdir(parents=True, exist_ok=True)
@@ -127,7 +143,7 @@ def run_batch_v01(
         case_entries = [c for c in case_entries if c["case_id"] in wanted]
 
     payloads = [
-        {"entry": entry, "out_path": str(out_path), "do_eval": do_eval}
+        {"entry": entry, "out_path": str(out_path), "do_eval": do_eval, "evidence_policy": evidence_policy}
         for entry in case_entries
     ]
     if workers <= 1 or len(payloads) <= 1:
@@ -169,6 +185,7 @@ def run_batch_v01(
     summary_doc = {
         "pack_dir": str(pack_path),
         "out_root": str(out_path),
+        "evidence_policy": evidence_policy,
         "total_cases": len(results),
         "ok_cases": len(ok_rows),
         "failed_cases": len(results) - len(ok_rows),
@@ -239,6 +256,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cases", nargs="+", help="可选：只运行指定题号，例如 001 002")
     parser.add_argument("--workers", type=int, default=1, help="并行进程数（默认 1；建议 3–4，避免内存不足）")
     parser.add_argument("--package-zip", type=Path, help="可选：把 IFC 打包为提交 zip（根目录 001.ifc…）")
+    parser.add_argument(
+        "--evidence-policy",
+        choices=list(EVIDENCE_POLICIES),
+        default="balanced",
+        help="证据门禁策略：strict 仅导出 T1+T2，balanced 允许高置信 T1+T2 与带告警的必要 T3",
+    )
     args = parser.parse_args(argv)
 
     summary_doc = run_batch_v01(
@@ -248,6 +271,7 @@ def main(argv: list[str] | None = None) -> int:
         cases_filter=args.cases,
         workers=max(1, args.workers),
         package_zip=args.package_zip,
+        evidence_policy=args.evidence_policy,
     )
     _print_table(summary_doc)
     return 0 if summary_doc["failed_cases"] == 0 else 1

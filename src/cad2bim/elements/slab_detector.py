@@ -14,6 +14,7 @@ from shapely.geometry.polygon import orient
 from shapely.ops import nearest_points, polygonize, unary_union
 
 from cad2bim.geo.grid_aligner import apply_transform_2d
+from cad2bim.views.dxf_utils import iter_filtered_entities
 
 
 def _is_foundation_layer(layer_name: str) -> bool:
@@ -27,6 +28,12 @@ def _is_foundation_layer(layer_name: str) -> bool:
     )
 
 
+def _footing_in_bbox(poly: Polygon, bbox: list[float]) -> bool:
+    x0, y0, x1, y1 = bbox
+    c = poly.centroid
+    return x0 <= c.x <= x1 and y0 <= c.y <= y1
+
+
 def _extract_footings_from_struct(
     doc_struct,
     struct_info: dict | None,
@@ -36,58 +43,144 @@ def _extract_footings_from_struct(
     slab_thickness_mm: float,
     b1_footprint: Polygon | None = None,
     f1_z_mm: float = 0.0,
+    held_out: list[dict] | None = None,
 ) -> list[dict]:
+    """
+    从结构基础平面图提取真实基础轮廓（含块内展开的封闭多段线）。
+
+    分阶基础（P1 反幻觉，参考只读 `geo/subroof.foundation()`）：
+    - 面积降序，若后者被前者（容差 30 mm）完全包含且面积 < 85% => 上阶；
+    - 自下而上累计层高（每阶 = 总厚 / 阶数，记录 `foundation_step_height_equal_split`），无重叠叠放；
+    - 与已收录轮廓重叠 > 50% 但“上阶越出下阶” => 转入 held（`foundation_step_not_contained`）。
+    """
     if doc_struct is None or not struct_info:
         return []
     f_plans = struct_info.get("foundation_plans") or []
     if not f_plans:
         return []
 
-    footings: list[dict] = []
-    seen_polys: list[Polygon] = []
+    plans = [
+        p for p in f_plans
+        if any(k in " ".join(p.get("titles", [])) for k in ("基础", "承台"))
+    ]
+    if not plans:
+        return []
+    f_ents = [
+        e for e in iter_filtered_entities(doc_struct, _is_foundation_layer)
+        if e.dxftype() == "LWPOLYLINE" and e.closed
+    ]
 
-    for plan in f_plans:
-        # 仅接纳标题确认为基础图的平面
-        t_join = " ".join(plan.get("titles", []))
-        if not any(k in t_join for k in ("基础", "承台")):
-            continue
-        x0, y0, x1, y1 = plan["bbox_mm"]
+    cands: list[dict] = []
+    for plan in plans:
         mat = plan["frame"]["transform_2d"]
-        for ent in doc_struct.modelspace():
-            if ent.dxftype() != "LWPOLYLINE" or not ent.closed:
-                continue
-            if not _is_foundation_layer(ent.dxf.layer):
-                continue
+        bbox = plan["bbox_mm"]
+        for ent in f_ents:
             pts = [(float(p[0]), float(p[1])) for p in ent.get_points()]
             if len(pts) < 4:
                 continue
             mx = sum(p[0] for p in pts) / len(pts)
             my = sum(p[1] for p in pts) / len(pts)
-            if not (x0 <= mx <= x1 and y0 <= my <= y1):
+            if not (bbox[0] <= mx <= bbox[2] and bbox[1] <= my <= bbox[3]):
                 continue
-            gpts = [apply_transform_2d(p, mat) for p in pts]
-            poly = Polygon(gpts)
+            poly = Polygon([apply_transform_2d(p, mat) for p in pts])
             if not poly.is_valid or not (360000.0 <= poly.area <= 36000000.0):
                 continue
             minx, miny, maxx, maxy = poly.bounds
             if max(maxx - minx, maxy - miny) > 8000.0 or min(maxx - minx, maxy - miny) < 500.0:
                 continue
-            if any(sp.intersects(poly) and sp.intersection(poly).area / min(sp.area, poly.area) > 0.5 for sp in seen_polys):
+            raw_h = ent.dxf.get("handle", None)
+            handle = str(raw_h).strip() if (raw_h is not None and str(raw_h).strip()) else None
+            cands.append({
+                "poly": poly, "handle": handle, "view_id": plan["view_id"],
+                "insert_path": list(getattr(ent, "_cad2bim_insert_path", []) or []),
+            })
+
+    cands.sort(key=lambda c: -c["poly"].area)
+    kept: list[dict] = []
+    for c in cands:
+        poly = c["poly"]
+        parent = None
+        skip = False
+        for k in kept:
+            kp = k["poly"]
+            if not kp.intersects(poly):
                 continue
-            seen_polys.append(poly)
-            simp = poly.simplify(10.0, preserve_topology=True)
+            inter = kp.intersection(poly).area
+            if inter / min(kp.area, poly.area) <= 0.5:
+                continue
+            if poly.area >= 0.85 * kp.area:
+                skip = True  # 近似重复轮廓
+                break
+            if kp.buffer(30.0).covers(poly):
+                if parent is None or k["level"] + 1 > c.get("level", 0):
+                    parent = k
+                    c["level"] = k["level"] + 1
+            else:
+                skip = True
+                if held_out is not None:
+                    held_out.append({
+                        "element_id": None,
+                        "category": "slab",
+                        "storey_id": lowest_storey_id,
+                        "reason_code": "foundation_step_not_contained",
+                        "evidence_summary": {
+                            "view_id": c["view_id"],
+                            "handles": [c["handle"]] if c["handle"] else [],
+                            "overlap_ratio_of_smaller": round(inter / min(kp.area, poly.area), 3),
+                        },
+                    })
+                break
+        if skip:
+            continue
+        c.setdefault("level", 0)
+        c["root"] = (parent["root"] if parent else c)
+        kept.append(c)
+
+    # 按 root 分组，自下而上累计层高
+    groups: dict[int, list[dict]] = {}
+    for c in kept:
+        groups.setdefault(id(c["root"]), []).append(c)
+
+    footings: list[dict] = []
+    for _, grp in groups.items():
+        root_poly = grp[0]["root"]["poly"]
+        if b1_footprint is not None and b1_footprint.intersects(root_poly):
+            z_top_all = float(lowest_z_mm) - float(slab_thickness_mm)
+        elif lowest_storey_id.startswith("B"):
+            z_top_all = float(f1_z_mm) - 500.0
+        else:
+            z_top_all = float(lowest_z_mm) - float(slab_thickness_mm)
+        total_thk = 600.0
+        z_base = z_top_all - total_thk
+        n_levels = max(int(c["level"]) for c in grp) + 1
+        step_thk = total_thk / n_levels
+        for c in sorted(grp, key=lambda g: g["level"]):
+            simp = c["poly"].simplify(10.0, preserve_topology=True)
             coords = [[round(float(x), 2), round(float(y), 2)] for x, y in list(simp.exterior.coords)[:-1]]
             if len(coords) < 3:
                 continue
-
-            if b1_footprint is not None and b1_footprint.intersects(poly):
-                z_top = float(lowest_z_mm) - float(slab_thickness_mm)
-            elif lowest_storey_id.startswith("B"):
-                z_top = float(f1_z_mm) - 500.0
+            lvl = int(c["level"])
+            if n_levels > 1:
+                z_bot = z_base + lvl * step_thk
+                z_top = z_bot + step_thk
+                detail = "struct_stepped_foundation"
+                reasons = ["foundation_step_height_equal_split", "foundation_thickness_default"]
             else:
-                z_top = float(lowest_z_mm) - float(slab_thickness_mm)
-            z_bot = z_top - 600.0
-
+                z_bot, z_top = z_base, z_top_all
+                detail = "struct_foundation_poly"
+                reasons = ["foundation_thickness_default"]
+            prov = {
+                "file": "structure.dxf",
+                "view_id": c["view_id"],
+                "handles": [c["handle"]] if c["handle"] else [],
+                "source_type": detail,
+                "fallback_reasons": list(reasons),
+            }
+            if n_levels > 1:
+                prov["step_level"] = lvl
+                prov["step_count"] = n_levels
+            if c.get("insert_path"):
+                prov["insert_path"] = list(c["insert_path"])
             footings.append({
                 "element_id": f"FT-{lowest_storey_id}-{len(footings) + 1:03d}",
                 "category": "slab",
@@ -101,12 +194,8 @@ def _extract_footings_from_struct(
                 "z_top_mm": round(z_top, 2),
                 "host_id": None,
                 "parent_id": None,
-                "provenance": {
-                    "file": "structure.dxf",
-                    "view_id": plan["view_id"],
-                    "handles": [ent.dxf.handle],
-                    "source_type": "struct_foundation_poly",
-                },
+                "provenance": prov,
+                "fallback_reasons": list(reasons),
                 "confidence": 0.65,
                 "warnings": [],
             })
@@ -122,6 +211,9 @@ def _poly_to_slab_records(
     z_top_mm: float,
     slab_thickness_mm: float,
     source_type: str,
+    *,
+    fallback_reasons: list[str] | None = None,
+    extra_prov: dict | None = None,
 ) -> list[dict]:
     if geom is None or geom.is_empty:
         return []
@@ -146,6 +238,16 @@ def _poly_to_slab_records(
                     holes_coords.append(hc)
 
         eid = element_id_prefix if len(polys) == 1 else f"{element_id_prefix}-{idx}"
+        reasons = list(dict.fromkeys(fallback_reasons or []))
+        prov = {
+            "file": "architecture.dxf",
+            "view_id": storey_id,
+            "source_type": source_type,
+        }
+        if reasons:
+            prov["fallback_reasons"] = reasons
+        if extra_prov:
+            prov.update(extra_prov)
         rec = {
             "element_id": eid,
             "category": "slab",
@@ -160,11 +262,8 @@ def _poly_to_slab_records(
             "z_top_mm": round(z_top_mm, 2),
             "host_id": None,
             "parent_id": None,
-            "provenance": {
-                "file": "architecture.dxf",
-                "view_id": storey_id,
-                "source_type": source_type,
-            },
+            "provenance": prov,
+            "fallback_reasons": reasons,
             "confidence": 0.5 if holes_coords else 0.4,
             "warnings": [],
         }
@@ -262,6 +361,93 @@ def _ear_clip_triangulate_ccw(pts_2d: list[tuple[float, float]]) -> list[tuple[i
     return tris
 
 
+def _validate_roof_facets(
+    snapped: list[LineString],
+    facets: list[Polygon],
+    facet_infos: list[dict],
+    eave_ring,
+    spots: list[tuple[float, float, float]] | None,
+    eave_z: float,
+    *,
+    slope_from_controls: bool,
+    residual_tol_mm: float,
+) -> tuple[list[str], dict]:
+    """P13 式坡屋面强几何约束（参考只读 geo/subroof.facets/solve）：棱线网络无悬挂端点、每片具备唯一水平檐边、
+    坡片平面度与控制点残差 <= residual_tol_mm。返回 (issues, metrics)。"""
+    from collections import Counter
+
+    issues: list[str] = []
+    metrics: dict = {}
+
+    noded = unary_union(snapped)
+    segs = list(noded.geoms) if hasattr(noded, "geoms") else [noded]
+    deg: Counter = Counter()
+    for sg in segs:
+        cs = list(sg.coords)
+        deg[(round(cs[0][0]), round(cs[0][1]))] += 1
+        deg[(round(cs[-1][0]), round(cs[-1][1]))] += 1
+    dangling = [n for n, d in deg.items() if d == 1]
+    metrics["roof_dangling_endpoints"] = len(dangling)
+    if dangling:
+        issues.append(f"ridge_network_not_closed:{len(dangling)}_dangling_endpoints")
+
+    if not slope_from_controls:
+        issues.append("slope_default_no_control_points")
+
+    max_plane = 0.0
+    max_ctrl = 0.0
+    n_ctrl = 0
+    for idx, fi in enumerate(facet_infos, start=1):
+        f = fi["facet"]
+        rc = list(f.exterior.coords)
+        eave_edges = []
+        for pa, pb in zip(rc, rc[1:]):
+            if math.hypot(pb[0] - pa[0], pb[1] - pa[1]) < 500.0:
+                continue
+            mid = Point((pa[0] + pb[0]) * 0.5, (pa[1] + pb[1]) * 0.5)
+            if (
+                Point(pa).distance(eave_ring) <= 100.0
+                and Point(pb).distance(eave_ring) <= 100.0
+                and mid.distance(eave_ring) <= 100.0
+            ):
+                eave_edges.append((pa, pb))
+        if not eave_edges:
+            issues.append(f"facet_{idx}_no_eave_edge")
+        elif len(eave_edges) > 1:
+            (a0, a1) = eave_edges[0]
+            ang0 = math.atan2(a1[1] - a0[1], a1[0] - a0[0])
+            for (b0, b1) in eave_edges[1:]:
+                ang = math.atan2(b1[1] - b0[1], b1[0] - b0[0])
+                d_ang = abs(((ang - ang0 + math.pi / 2) % math.pi) - math.pi / 2)
+                off = LineString([a0, a1]).distance(Point(b0))
+                if d_ang > math.radians(2.0) or off > 50.0:
+                    issues.append(f"facet_{idx}_multiple_non_collinear_eave_edges")
+                    break
+
+        tv = np.asarray(fi["top_verts"], dtype=float)
+        if len(tv) >= 3:
+            A = np.c_[tv[:, 0], tv[:, 1], np.ones(len(tv))]
+            coef, *_ = np.linalg.lstsq(A, tv[:, 2], rcond=None)
+            res = np.abs(A @ coef - tv[:, 2])
+            max_plane = max(max_plane, float(res.max()))
+            for sx, sy, sz in (spots or []):
+                if float(sz) <= eave_z + 300.0:
+                    continue
+                if not f.buffer(1.0).contains(Point(float(sx), float(sy))):
+                    continue
+                zc = float(coef[0] * float(sx) + coef[1] * float(sy) + coef[2])
+                max_ctrl = max(max_ctrl, abs(zc - float(sz)))
+                n_ctrl += 1
+    metrics["roof_planarity_residual_mm"] = round(max_plane, 3)
+    metrics["roof_control_residual_mm"] = round(max_ctrl, 3)
+    metrics["roof_control_points"] = n_ctrl
+    if max_plane > residual_tol_mm:
+        issues.append(f"facet_not_planar:max_residual_{max_plane:.2f}mm")
+    if n_ctrl > 0 and max_ctrl > residual_tol_mm:
+        issues.append(f"control_point_slope_residual:{max_ctrl:.2f}mm")
+    return issues, metrics
+
+
 def build_pitched_roof_from_facets(
     roof_lines_mm: list[tuple[tuple[float, float], tuple[float, float]]],
     roof_spot_pts_mm: list[tuple[float, float, float]] | None,
@@ -269,6 +455,10 @@ def build_pitched_roof_from_facets(
     storey_name: str,
     top_eave_z_mm: float,
     roof_thickness_mm: float = 220.0,
+    *,
+    strict: bool = False,
+    held_out: list[dict] | None = None,
+    residual_tol_mm: float = 1.0,
 ) -> list[dict]:
     """
     基于屋顶平面 `ROOF` 图层坡线/屋脊/檐口矢量线做精确直骨架坡面重构：
@@ -342,6 +532,7 @@ def build_pitched_roof_from_facets(
         slope = 0.35
 
     roof_elems: list[dict] = []
+    facet_infos: list[dict] = []
     thick = float(roof_thickness_mm)
     for k, fk in enumerate(facets, start=1):
         f_ccw = orient(fk, sign=1.0)
@@ -395,6 +586,24 @@ def build_pitched_roof_from_facets(
             "confidence": 0.85,
             "warnings": [],
         })
+        facet_infos.append({"facet": fk, "top_verts": top_verts, "coords_2d": coords_2d, "elem": roof_elems[-1]})
+    if strict:
+        issues, metrics = _validate_roof_facets(
+            snapped, facets, facet_infos, eave_ring, roof_spot_pts_mm, float(top_eave_z_mm),
+            slope_from_controls=bool(cand_slopes), residual_tol_mm=residual_tol_mm,
+        )
+        for fi in facet_infos:
+            fi["elem"]["provenance"].update({k: v for k, v in metrics.items() if k.startswith("roof_")})
+        if issues:
+            if held_out is not None:
+                held_out.append({
+                    "element_id": None,
+                    "category": "slab",
+                    "storey_id": storey_id,
+                    "reason_code": "pitched_roof_geometry_invalid",
+                    "evidence_summary": {"issues": issues, **metrics, "facet_count": len(facets)},
+                })
+            return []
     return roof_elems
 
 
@@ -517,10 +726,59 @@ def build_pitched_roof_from_spots(
             "file": "architecture.dxf",
             "view_id": "RF",
             "source_type": "delaunay_pitched_roof",
+            "fallback_reasons": ["delaunay_pitched_roof_fallback"],
         },
+        "fallback_reasons": ["delaunay_pitched_roof_fallback"],
         "confidence": 0.65,
         "warnings": [],
     }
+
+
+def _polygonize_slab_region(
+    walls: list[dict], cols: list[dict], beams: list[dict], envelope: Polygon | object, *, min_ratio: float = 0.5,
+) -> tuple[object | None, dict]:
+    """
+    基于已对齐结构梁边 + 柱廓 + 墙廓 `polygonize` 生成紧凑真实板区（P1 反幻觉）：
+    各构件轮廓外扩 75 mm 弥合绘图缝隙后求并集，所有由梁/柱/墙围合的封闭格室（并集内环）一并填实，
+    不再使用 +900/-900 形态学闭运算跨越 1.8 m 空隙。
+    返回 (geom | None, info)；封闭度（紧凑板区 / 外包络）< min_ratio 视为梁网未闭合，交由调用方降级。
+    """
+    parts: list[Polygon] = []
+    for src in (walls, cols, beams):
+        for e in src:
+            prof = e.get("profile_mm") or []
+            if len(prof) < 3:
+                continue
+            pg = Polygon(prof)
+            if pg.is_valid and pg.area > 0:
+                parts.append(pg.buffer(75.0, join_style=2))
+    if not parts:
+        return None, {"closure_ratio": 0.0}
+    merged = unary_union(parts)
+    comps = [merged] if merged.geom_type == "Polygon" else list(getattr(merged, "geoms", []))
+    # polygonize 等价：并集外环围合的所有格室一并保留（楼梯井/设备洞由调用方单次扣减）
+    filled = unary_union([Polygon(c.exterior) for c in comps if c.geom_type == "Polygon"]).buffer(-75.0, join_style=2)
+    if filled.is_empty:
+        return None, {"closure_ratio": 0.0}
+    env_area = float(envelope.area) if envelope is not None and not envelope.is_empty else 0.0
+    ratio = (float(filled.area) / env_area) if env_area > 0 else 0.0
+    gs = [filled] if filled.geom_type == "Polygon" else [g for g in getattr(filled, "geoms", []) if g.geom_type == "Polygon"]
+    if not gs:
+        return None, {"closure_ratio": round(ratio, 3)}
+    main_area = max(g.area for g in gs)
+    keep = [g for g in gs if g.is_valid and g.area >= max(10_000_000.0, 0.05 * main_area)]
+    if not keep:
+        keep = [max(gs, key=lambda g: g.area)]
+    geom = unary_union([Polygon(g.exterior) for g in keep])
+    info = {
+        "closure_ratio": round(ratio, 3),
+        "beam_count": len(beams),
+        "column_count": len(cols),
+        "wall_count": len(walls),
+    }
+    if ratio < min_ratio:
+        return None, info
+    return geom, info
 
 
 def build_approx_slabs_from_walls(
@@ -536,6 +794,12 @@ def build_approx_slabs_from_walls(
     is_pitched_roof: bool = False,
     top_eave_z_mm: float | None = None,
     roof_lines_mm: list[tuple[tuple[float, float], tuple[float, float]]] | None = None,
+    *,
+    allow_auto_pad_footing: bool = True,
+    allow_delaunay_fallback: bool = True,
+    strict_pitched_roof: bool = False,
+    polygonize_slabs: bool = True,
+    held_out: list[dict] | None = None,
 ) -> list[dict]:
     """
     基于每层墙体、柱与梁轮廓生成楼板/屋面板（含楼梯井扣洞及地上层 -50 mm 结构板面偏移），
@@ -578,9 +842,27 @@ def build_approx_slabs_from_walls(
                 for g in merged.geoms
                 if g.is_valid and g.area >= max(10_000_000.0, 0.12 * main_area)
             ]
-            slab_geom = unary_union(keep_wings) if keep_wings else Polygon(max(merged.geoms, key=lambda g: g.area).exterior)
+            envelope_geom = unary_union(keep_wings) if keep_wings else Polygon(max(merged.geoms, key=lambda g: g.area).exterior)
         else:
-            slab_geom = Polygon(merged.exterior)
+            envelope_geom = Polygon(merged.exterior)
+
+        slab_geom = envelope_geom
+        slab_src = "wall_col_beam_envelope_slab"
+        slab_fb: list[str] = []
+        slab_extra: dict = {}
+        if polygonize_slabs and len(beams) >= 8:
+            pz_geom, pz_info = _polygonize_slab_region(walls, cols, beams, envelope_geom)
+            if pz_geom is not None and not pz_geom.is_empty:
+                slab_geom = pz_geom
+                slab_src = "beam_col_polygonize_slab"
+                slab_extra = {"polygonize": pz_info}
+            else:
+                slab_fb.extend(["slab_envelope_fallback", "slab_polygonize_unclosed"])
+                slab_extra = {"polygonize": pz_info}
+        else:
+            slab_fb.append("slab_envelope_fallback")
+            if beams:
+                slab_fb.append("slab_beam_framing_insufficient")
         if s_idx == 0:
             lowest_slab_geom = slab_geom
         storey_outer_geoms[storey_id] = slab_geom
@@ -597,9 +879,13 @@ def build_approx_slabs_from_walls(
                 if not diff.is_empty and diff.area > slab_geom.area * 0.4:
                     slab_geom = diff
 
-        raw_z = float(elev["z_bottom_mm"])
-        # 与参考建筑标高对齐（去除原 -50 mm 人为偏移）
-        z_top = raw_z
+        floor_fb: list[str] = list(slab_fb)
+        if elev.get("struct_top_z_mm") is not None and not elev.get("struct_level_fallback"):
+            z_top = float(elev["struct_top_z_mm"])
+        else:
+            z_top = float(elev["z_bottom_mm"])
+            if elev.get("struct_level_fallback"):
+                floor_fb.append("level_fallback:struct_from_arch")
         slabs.extend(_poly_to_slab_records(
             slab_geom,
             f"S-{storey_id}-FLOOR",
@@ -608,11 +894,19 @@ def build_approx_slabs_from_walls(
             elev["storey_name"],
             z_top,
             slab_thickness_mm,
-            "wall_col_beam_envelope_slab",
+            slab_src,
+            fallback_reasons=floor_fb,
+            extra_prov=slab_extra,
         ))
 
         if elev.get("add_top_cap_slab"):
-            cap_top = float(elev["z_top_mm"])
+            cap_fb: list[str] = list(slab_fb)
+            if elev.get("cap_struct_top_z_mm") is not None and not elev.get("cap_struct_level_fallback"):
+                cap_top = float(elev["cap_struct_top_z_mm"])
+            else:
+                cap_top = float(elev["z_top_mm"])
+                if elev.get("cap_struct_level_fallback"):
+                    cap_fb.append("level_fallback:struct_from_arch")
             cap_geom = (
                 unary_union([Polygon(g.exterior) for g in slab_geom.geoms if g.geom_type == "Polygon"])
                 if slab_geom.geom_type == "MultiPolygon"
@@ -627,6 +921,8 @@ def build_approx_slabs_from_walls(
                 cap_top,
                 slab_thickness_mm,
                 "wall_col_beam_envelope_roof",
+                fallback_reasons=cap_fb,
+                extra_prov=slab_extra,
             ))
 
     # 通用退台/裙房屋面盖板：下层外包络超出上层 > 20 m² 的露空区域自动补建 ROOF 屋面板
@@ -645,6 +941,8 @@ def build_approx_slabs_from_walls(
             continue
         exposed = unary_union(exp_polys)
         s_high_zb = float(storey_elev_map[s_high]["z_bottom_mm"])
+        hi_elev = storey_elev_map[s_high]
+        setback_fb: list[str] = []
         beam_zs: list[float] = []
         for blist in beams_map.values():
             for b in blist:
@@ -662,7 +960,12 @@ def build_approx_slabs_from_walls(
             mid_i = len(beam_zs) // 2
             roof_z_top = beam_zs[mid_i] if (len(beam_zs) % 2 == 1) else 0.5 * (beam_zs[mid_i - 1] + beam_zs[mid_i])
         else:
-            roof_z_top = s_high_zb
+            if hi_elev.get("struct_top_z_mm") is not None and not hi_elev.get("struct_level_fallback"):
+                roof_z_top = float(hi_elev["struct_top_z_mm"])
+            else:
+                roof_z_top = s_high_zb
+                if hi_elev.get("struct_level_fallback"):
+                    setback_fb.append("level_fallback:struct_from_arch")
         slabs.extend(_poly_to_slab_records(
             exposed,
             f"S-{s_low}-SETBACK-ROOF",
@@ -672,6 +975,7 @@ def build_approx_slabs_from_walls(
             roof_z_top,
             slab_thickness_mm,
             "setback_podium_roof",
+            fallback_reasons=setback_fb,
         ))
 
     # 通用 3D 坡屋面生成：优先使用精确直骨架矢量坡面重构，缺矢量坡线时兜底 Delaunay 高程网
@@ -685,9 +989,27 @@ def build_approx_slabs_from_walls(
             storey_elev_map[top_sid]["storey_name"],
             top_eave_z_mm=eave_z,
             roof_thickness_mm=220.0,
+            strict=strict_pitched_roof,
+            held_out=held_out,
         )
         if facet_roofs:
             slabs.extend(facet_roofs)
+        elif not allow_delaunay_fallback:
+            already_held = held_out is not None and any(
+                h.get("reason_code") == "pitched_roof_geometry_invalid" for h in held_out
+            )
+            if held_out is not None and not already_held:
+                held_out.append({
+                    "element_id": None,
+                    "category": "slab",
+                    "storey_id": top_sid,
+                    "reason_code": "pitched_roof_skeleton_missing",
+                    "evidence_summary": {
+                        "roof_line_count": len(roof_lines_mm or []),
+                        "roof_spot_count": len(roof_spot_pts_mm or []),
+                        "delaunay_fallback": "disabled",
+                    },
+                })
         elif roof_spot_pts_mm and len(roof_spot_pts_mm) >= 4:
             top_outer = storey_outer_geoms.get(top_sid)
             if top_outer is not None and not top_outer.is_empty:
@@ -769,9 +1091,24 @@ def build_approx_slabs_from_walls(
                 doc_struct, struct_info, low_sid, low_elev["storey_name"],
                 low_z, slab_thickness_mm,
                 b1_footprint=b1_footprint, f1_z_mm=f1_z,
+                held_out=held_out,
             )
             slabs.extend(extracted_ft)
-            if len(extracted_ft) < 4 and found_top_z is not None and float(found_top_z) < low_z - 200.0:
+            if len(extracted_ft) < 4 and found_top_z is not None and float(found_top_z) < low_z - 200.0 and not allow_auto_pad_footing:
+                if held_out is not None:
+                    held_out.append({
+                        "element_id": None,
+                        "category": "slab",
+                        "storey_id": low_sid,
+                        "reason_code": "missing_foundation_geometry" if not extracted_ft else "foundation_geometry_incomplete",
+                        "evidence_summary": {
+                            "extracted_footing_count": len(extracted_ft),
+                            "foundation_top_z_mm": float(found_top_z),
+                            "lowest_storey_column_count": len(cols_map.get(low_sid, [])),
+                            "auto_pad_footing": "disabled",
+                        },
+                    })
+            if len(extracted_ft) < 4 and found_top_z is not None and float(found_top_z) < low_z - 200.0 and allow_auto_pad_footing:
                 low_cols = cols_map.get(low_sid, [])
                 pad_polys: list[Polygon] = []
                 for col in low_cols:
@@ -811,7 +1148,9 @@ def build_approx_slabs_from_walls(
                                 "file": "structure.dxf",
                                 "view_id": low_sid,
                                 "source_type": "column_pad_footing_auto",
+                                "fallback_reasons": ["column_pad_footing_auto_heuristic"],
                             },
+                            "fallback_reasons": ["column_pad_footing_auto_heuristic"],
                             "confidence": 0.55,
                             "warnings": [],
                         })

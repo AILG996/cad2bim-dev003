@@ -19,7 +19,12 @@ from collections import Counter
 
 import numpy as np
 
-from cad2bim.geo.grid_aligner import _extract_axes_in_view, align_floor_view
+from cad2bim.geo.grid_aligner import (
+    ALIGNMENT_MAX_RESIDUAL_MM,
+    _extract_axes_in_view,
+    align_floor_view,
+    verify_frame_alignment_p07,
+)
 from cad2bim.views.dxf_utils import (
     get_text_anchor_xy,
     get_text_content,
@@ -498,6 +503,8 @@ def _try_grid_shift_alignment(
     ref_mat = np.array(arch_f1_frame["transform_2d"], dtype=float)
     sx = 1.0 if float(ref_mat[0, 0]) >= 0 else -1.0
     sy = 1.0 if float(ref_mat[1, 1]) >= 0 else -1.0
+    if sx * sy <= 0.0:
+        return None
 
     def _match_1d(loc_vals: list[float], ref_vals: list[float], sign: float) -> tuple[list[tuple[float, float]], float]:
         scaled = sorted(sign * lv for lv in loc_vals)
@@ -601,6 +608,8 @@ def _try_span_matched_alignment(
             if y_err <= 10.0 and abs(loc_x_span - ref_x_span) <= 50.0:
                 ref_mat = np.array(arch_f1_frame["transform_2d"], dtype=float)
                 sx = 1.0 if float(ref_mat[0, 0]) >= 0 else -1.0
+                if sx * sy <= 0.0:
+                    return None
                 # 对齐外跨左边界（若 sx=+1 则 min 对 min；若 sx=-1 则 max 对 min）
                 tx = ref_x_min - sx * (loc_x_min if sx > 0 else loc_x_max)
                 m = np.array([[sx, 0.0, tx], [0.0, sy, ty], [0.0, 0.0, 1.0]], dtype=float)
@@ -639,6 +648,8 @@ def _try_span_matched_alignment(
             if x_err <= 10.0 and abs(loc_y_span - ref_y_span) <= 50.0:
                 ref_mat = np.array(arch_f1_frame["transform_2d"], dtype=float)
                 sy = 1.0 if float(ref_mat[1, 1]) >= 0 else -1.0
+                if sx * sy <= 0.0:
+                    return None
                 ty = ref_y_min - sy * (loc_y_min if sy > 0 else loc_y_max)
                 m = np.array([[sx, 0.0, tx], [0.0, sy, ty], [0.0, 0.0, 1.0]], dtype=float)
                 return {
@@ -870,6 +881,17 @@ def _merge_same_row_titles(
     return merged_titles
 
 
+def has_struct_fill_to_arch_note(doc_struct) -> bool:
+    """检查结构图总说明是否显式声明‘结构标高与建筑不符’（回填轻质填料至建筑标高）。"""
+    if doc_struct is None:
+        return False
+    for ent in doc_struct.modelspace().query("TEXT MTEXT"):
+        txt = get_text_content(ent)
+        if txt and "结构标高与建筑不符" in txt:
+            return True
+    return False
+
+
 def extract_beam_struct_drop_mm(
     all_texts: list[tuple[float, float, str, str]],
     arch_storeys: list[dict],
@@ -928,6 +950,7 @@ def detect_and_align_struct_views(
     spec: dict,
     min_frame_w_mm: float = 15000.0,
     min_frame_h_mm: float = 10000.0,
+    exclusion_keywords: list[str] | None = None,
 ) -> dict:
     """
     识别并对齐 `structure.dxf` 中所有有效的梁、柱、基础、板平面图。
@@ -1072,6 +1095,8 @@ def detect_and_align_struct_views(
 
     # 筛选与角色纯化
     valid_raw: list[dict] = []
+    held_views: list[dict] = []
+    excl_kws = [str(k).strip() for k in (exclusion_keywords or []) if str(k).strip()]
     for idx, (x0, y0, x1, y1, layer) in enumerate(expanded_frames):
         w, h = x1 - x0, y1 - y0
         if w > 180000.0 or h > 180000.0:
@@ -1124,6 +1149,21 @@ def detect_and_align_struct_views(
             )
         )
         t_joined = " | ".join(titles[:10])
+        if excl_kws:
+            matched_kw = next((kw for kw in excl_kws if kw in t_joined), None)
+            if matched_kw is not None:
+                held_views.append({
+                    "element_id": None,
+                    "category": "struct_view",
+                    "storey_id": f"ST-{idx + 1:02d}",
+                    "reason_code": "excluded_by_spec",
+                    "evidence_summary": {
+                        "view_id": f"ST-{idx + 1:02d}",
+                        "titles": titles[:3],
+                        "matched_keyword": matched_kw,
+                    },
+                })
+                continue
         if "图纸目录" in t_joined or "设计总说明" in t_joined:
             continue
         if "楼梯" in t_joined and not any(
@@ -1224,27 +1264,60 @@ def detect_and_align_struct_views(
 
     for sv in valid_raw:
         fr = None
+        last_reasons: list[str] = []
         try:
             cand_fr = align_floor_view(doc_struct, sv, spec, reference_frame=arch_f1_frame)
-            if (
-                cand_fr.get("shared_axis_max_err_mm", 0.0) <= 15.0
-                and all(sc["ok_10mm"] for sc in cand_fr.get("spacing_checks", []))
-            ):
+            qc = cand_fr.get("p07_qc") or verify_frame_alignment_p07(
+                cand_fr, reference_frame=arch_f1_frame, max_residual_mm=ALIGNMENT_MAX_RESIDUAL_MM
+            )
+            cand_fr["p07_qc"] = qc
+            if qc["passed"]:
                 fr = cand_fr
-        except Exception:
-            fr = None
+            else:
+                last_reasons.extend(qc["reasons"])
+        except Exception as exc:
+            last_reasons.append(f"align_floor_view:{exc}")
 
         if fr is None:
-            fr = _try_span_matched_alignment(doc_struct, sv, arch_f1_frame)
+            cand_span = _try_span_matched_alignment(doc_struct, sv, arch_f1_frame)
+            if cand_span is not None:
+                qc = verify_frame_alignment_p07(
+                    cand_span, reference_frame=arch_f1_frame, max_residual_mm=ALIGNMENT_MAX_RESIDUAL_MM
+                )
+                cand_span["p07_qc"] = qc
+                if qc["passed"]:
+                    fr = cand_span
+                else:
+                    last_reasons.extend(qc["reasons"])
 
         if fr is None:
             bx0, by0, bx1, by1 = sv["bbox_mm"]
             f_vxs = [vx for vx, vy in v_grid_lines if bx0 <= vx <= bx1 and by0 <= vy <= by1]
             f_hys = [hy for hx, hy in h_grid_lines if bx0 <= hx <= bx1 and by0 <= hy <= by1]
-            fr = _try_grid_shift_alignment(sv, f_vxs, f_hys, arch_f1_frame)
+            cand_shift = _try_grid_shift_alignment(sv, f_vxs, f_hys, arch_f1_frame)
+            if cand_shift is not None:
+                qc = verify_frame_alignment_p07(
+                    cand_shift, reference_frame=arch_f1_frame, max_residual_mm=ALIGNMENT_MAX_RESIDUAL_MM
+                )
+                cand_shift["p07_qc"] = qc
+                if qc["passed"]:
+                    fr = cand_shift
+                else:
+                    last_reasons.extend(qc["reasons"])
 
         if fr is None:
-            warnings.append(f"{sv['view_id']}({sv['storey_name']}) 对齐未通过，已安全跳过")
+            warnings.append(f"{sv['view_id']}({sv['storey_name']}) 对齐未通过 P07 门禁，已暂缓")
+            held_views.append({
+                "element_id": None,
+                "category": "struct_view",
+                "storey_id": ",".join(sv["target_storey_ids"]) or sv["view_id"],
+                "reason_code": "alignment_gate_failed",
+                "evidence_summary": {
+                    "view_id": sv["view_id"],
+                    "titles": sv["titles"][:3],
+                    "qc_reasons": last_reasons,
+                },
+            })
             continue
 
         item = {**sv, "frame": fr}
@@ -1281,5 +1354,6 @@ def detect_and_align_struct_views(
         "raft_thickness_mm": raft_thickness_mm,
         "beam_struct_drop_mm": extract_beam_struct_drop_mm(all_texts, arch_storeys),
         "default_slab_thickness_mm": extract_default_slab_thickness_mm(doc_struct),
+        "held_views": held_views,
         "warnings": warnings,
     }

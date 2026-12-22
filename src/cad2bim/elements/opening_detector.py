@@ -367,6 +367,10 @@ def infer_opening_dims(
     if 350.0 <= fallback_width_mm <= 15000.0 and source == "fallback":
         width_mm = fallback_width_mm
 
+    fallback_reasons: list[str] = []
+    if source == "fallback":
+        fallback_reasons.append("opening_dim_fallback")
+
     if kind == "door":
         sill_mm = 0.0
     elif sill_from_suffix is not None:
@@ -379,6 +383,7 @@ def infer_opening_dims(
         sill_mm = 0.0
     else:
         sill_mm = 900.0
+        fallback_reasons.append("opening_sill_default_900")
 
     # 防穿板钳制：sill + height <= storey_height - 150
     max_head = max(400.0, storey_height_mm - 150.0)
@@ -393,6 +398,7 @@ def infer_opening_dims(
         "height_mm": round(float(height_mm), 2),
         "sill_mm": round(float(sill_mm), 2),
         "dim_source": source,
+        "fallback_reasons": fallback_reasons,
     }
 
 
@@ -734,6 +740,8 @@ def _detect_channel_a_inserts(
             "host_id": host_id,
             "handles": [ent.dxf.handle],
             "source_type": "insert_block",
+            "dim_source": dims.get("dim_source", "fallback"),
+            "fallback_reasons": list(dims.get("fallback_reasons") or []),
             "storey_id": storey_id,
             "storey_name": storey_name,
         })
@@ -1065,6 +1073,8 @@ def _detect_channel_b_vectors(
             "host_id": host_id,
             "handles": list({it["handle"] for it in cl})[:8],
             "source_type": "vector_cluster",
+            "dim_source": dims.get("dim_source", "fallback"),
+            "fallback_reasons": list(dims.get("fallback_reasons") or []),
             "storey_id": storey_id,
             "storey_name": storey_name,
         })
@@ -1254,7 +1264,10 @@ def detect_openings_in_view(
                 "handles": op["handles"],
                 "code": op["code"],
                 "source_type": op["source_type"],
+                "dim_source": op.get("dim_source"),
+                "fallback_reasons": list(op.get("fallback_reasons") or []),
             },
+            "fallback_reasons": list(op.get("fallback_reasons") or []),
             "confidence": 0.7 if op["code"] else 0.55,
             "warnings": [],
         })
