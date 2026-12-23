@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import math
+import statistics
 import re
 from collections import defaultdict
 
@@ -63,7 +64,13 @@ def _is_stair_layer(layer_name: str) -> bool:
         return False
     if any(skip_cn in layer_name for skip_cn in ("栏杆", "栏板", "扶手", "文字", "标注")):
         return False
-    return any(k in u for k in ("STRS", "STAIR")) or ("楼梯" in layer_name)
+    if any(k in u for k in ("STRS", "STAIR")):
+        return True
+    # 中国施工图常把楼梯与电梯并在一层，写法如 `A-平-楼面-楼、电梯`、
+    # `楼梯及电梯`；"楼、电梯"里不含连续的"楼梯"二字，需按顿号/及/与形式单独认。
+    if any(k in layer_name for k in ("楼梯", "踏步", "梯段", "楼、电梯", "楼电梯", "楼梯间")):
+        return True
+    return False
 
 
 def _is_railing_layer(layer_name: str) -> bool:
@@ -337,11 +344,83 @@ def _rect_from_center(
 
 
 def _extract_step_segments(doc, bbox_mm: list[float], mat: list[list[float]]) -> list[dict]:
-    x0, y0, x1, y1 = bbox_mm
     segs: list[dict] = []
-    for ent in doc.modelspace():
-        if not _is_stair_layer(ent.dxf.layer):
+    cache = _stair_entity_cache(doc)
+    # 顶层优先：绝大多数图纸的踏步线就在模型空间，无需展开任何块。
+    top_iter = (e for e in doc.modelspace() if _is_stair_layer(e.dxf.layer))
+    _collect_step_segments(top_iter, bbox_mm, mat, segs)
+    if len(segs) >= 5:
+        return segs
+    # 不足时才展开 INSERT（部分初赛图纸把整层平面做成 AR_SHEET_xx 块，
+    # 踏步线全在块内）。展开结果按 doc 缓存，避免每个视图重复递归展开。
+    for ent in cache:
+        if _stair_in_block(ent):
+            _collect_step_segments(iter(ent), bbox_mm, mat, segs)
+    return segs
+
+
+_STAIR_CACHE_KEY = "_cad2bim_stair_entities"
+_STAIR_BLOCK_CACHE = "_cad2bim_stair_block_hit"
+
+
+def _stair_in_block(insert_ent) -> bool:
+    """该顶层 INSERT 的块定义里是否可能出现楼梯图层（便宜的预筛）。"""
+    try:
+        doc = insert_ent.doc
+    except Exception:  # noqa: BLE001
+        return True
+    table = getattr(doc, _STAIR_BLOCK_CACHE, None)
+    if table is None:
+        table = {}
+        try:
+            object.__setattr__(doc, _STAIR_BLOCK_CACHE, table)
+        except Exception:  # noqa: BLE001
+            return True
+    try:
+        name = insert_ent.dxf.get("name", "")
+    except Exception:  # noqa: BLE001
+        return True
+    if not name:
+        return False
+    if name in table:
+        return table[name]
+    hit = False
+    try:
+        blk = doc.blocks.get(name)
+    except Exception:  # noqa: BLE001
+        blk = None
+    if blk is not None:
+        for e in blk:
+            if _is_stair_layer(e.dxf.layer):
+                hit = True
+                break
+    table[name] = hit
+    return hit
+
+
+def _stair_entity_cache(doc):
+    """整份 doc 展开一次，供所有视图复用。"""
+    cached = getattr(doc, _STAIR_CACHE_KEY, None)
+    if cached is not None:
+        return cached
+    expanded: list = []
+    for insert_ent in doc.modelspace().query("INSERT"):
+        if not _stair_in_block(insert_ent):
             continue
+        try:
+            expanded.extend(list(insert_ent.virtual_entities()))
+        except Exception:  # noqa: BLE001
+            continue
+    try:
+        object.__setattr__(doc, _STAIR_CACHE_KEY, expanded)
+    except Exception:  # noqa: BLE001
+        pass
+    return expanded
+
+
+def _collect_step_segments(entity_iter, bbox_mm, mat, segs) -> None:
+    x0, y0, x1, y1 = bbox_mm
+    for ent in entity_iter:
         et = ent.dxftype()
         raw_pairs = []
         if et == "LINE":
@@ -379,7 +458,6 @@ def _extract_step_segments(doc, bbox_mm: list[float], mat: list[list[float]]) ->
                 "u0": u0, "u1": u1, "n": n_val, "len": ln,
                 "handle": ent.dxf.handle,
             })
-    return segs
 
 
 def _detect_flights_from_steps(segs: list[dict]) -> list[dict]:
@@ -450,6 +528,13 @@ def _detect_flights_from_steps(segs: list[dict]) -> list[dict]:
                 flight_w = u1 - u0
                 flight_len = n1 - n0
                 if not (700.0 <= flight_w <= 2800.0 and 1000.0 <= flight_len <= 7000.0):
+                    continue
+                # 梯段宽 / 踏步间距 必须落在 [2, 25]：过小是填充斜线，过大是表格行。
+                # （判据借自 Stairway-to-heaven 的 min_aspect/max_aspect 规则）
+                if tread_mm <= 0 or not (2.0 <= flight_w / tread_mm <= 25.0):
+                    continue
+                gm = statistics.fmean(gaps) if gaps else 0.0
+                if gm <= 0 or statistics.pstdev(gaps) / gm > 0.35:
                     continue
 
                 uc = 0.5 * (u0 + u1)

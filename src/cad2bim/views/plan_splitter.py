@@ -284,6 +284,129 @@ def _match_floor_plan_title_core(s: str, display_title: str) -> dict | None:
     return None
 
 
+# ---------------------------------------------------------------------------
+# 空白带分区（移植自 cad2revit-mcp engine/regions.py，单位毫米）
+# ---------------------------------------------------------------------------
+
+_SHEET_GAP_MIN_MM = 8000.0
+_SHEET_MAX_DEPTH = 6
+_SHEET_MIN_ITEMS = 12
+
+
+def _collect_sheet_item_boxes(doc, gap_min: float = _SHEET_GAP_MIN_MM):
+    """收集可用于分区的图元包围盒。
+
+    顶层 INSERT 不展开：一个图框块（如 AR_SHEET_01）本身就是一张图纸，
+    展开反而会把它内部的构件打散成碎片。
+    """
+    items: list[dict] = []
+    msp = doc.modelspace()
+    for ent in msp:
+        et = ent.dxftype()
+        try:
+            if et == "LINE":
+                s, e = ent.dxf.start, ent.dxf.end
+                box = (float(s.x), float(s.y), float(e.x), float(e.y))
+                length = math.hypot(box[2] - box[0], box[3] - box[1])
+                kind = "segment"
+            elif et in ("LWPOLYLINE", "POLYLINE"):
+                pts = [(float(a[0]), float(a[1])) for a in ent.get_points()] if et == "LWPOLYLINE" else [
+                    (float(v.dxf.start.x), float(v.dxf.start.y)) for v in ent.vertices
+                ]
+                if len(pts) < 2:
+                    continue
+                xs = [q[0] for q in pts]
+                ys = [q[1] for q in pts]
+                box = (min(xs), min(ys), max(xs), max(ys))
+                kind = "polyline"
+                length = 0.0
+                is_closed = bool(getattr(ent, "closed", False))
+            elif et == "INSERT":
+                from ezdxf import bbox as _ezbbox
+
+                ext = _ezbbox.extents([ent], fast=True)
+                if not ext.has_data:
+                    continue
+                mn, mx = ext.min, ext.max
+                box = (float(mn[0]), float(mn[1]), float(mx[0]), float(mx[1]))
+                kind = "block"
+                length = 0.0
+            else:
+                continue
+        except Exception:  # noqa: BLE001
+            continue
+        box = (min(box[0], box[2]), min(box[1], box[3]), max(box[0], box[2]), max(box[1], box[3]))
+        rec = {"box": box, "kind": kind}
+        if kind == "segment":
+            rec["length"] = length
+        elif kind == "polyline":
+            rec["closed"] = is_closed
+        items.append(rec)
+    return items
+
+
+def _largest_gap_on_axis(boxes, axis: int):
+    """返回某轴上最宽空白带 (gap_width, gap_start, gap_end)。"""
+    spans = sorted((b[axis], b[axis + 2]) if axis == 0 else (b[1], b[3]) for b in boxes)
+    if len(spans) < 2:
+        return (0.0, 0.0, 0.0)
+    best = (0.0, 0.0, 0.0)
+    reach = spans[0][1]
+    for lo, hi in spans[1:]:
+        if lo - reach > best[0]:
+            best = (lo - reach, reach, lo)
+        reach = max(reach, hi)
+    return best
+
+
+def _plan_like_group(items) -> bool:
+    """一组图元是否像一张平面图（而非图签/图例/详图）。沿用原作者判据。"""
+    if len(items) < 6:
+        return False
+    closed = sum(1 for it in items if it["kind"] == "polyline" and it.get("closed"))
+    blocks = sum(1 for it in items if it["kind"] == "block")
+    long_lines = sum(1 for it in items if it["kind"] == "segment" and it.get("length", 0.0) >= 1500.0)
+    return closed >= 1 or blocks >= 2 or long_lines >= 5
+
+
+def _split_by_whitespace(items, gap_min: float, depth: int = 0):
+    """沿最宽空白带递归切分，仅当两半都像平面图时才切。"""
+    if depth >= _SHEET_MAX_DEPTH or len(items) < _SHEET_MIN_ITEMS:
+        return [items]
+    boxes = [it["box"] for it in items]
+    gap_x = _largest_gap_on_axis(boxes, 0)
+    gap_y = _largest_gap_on_axis(boxes, 1)
+    use_x = gap_x[0] >= gap_y[0]
+    gap = gap_x if use_x else gap_y
+    if gap[0] < gap_min:
+        return [items]
+    cut = (gap[1] + gap[2]) / 2.0
+    axis = 0 if use_x else 1
+    left = [it for it in items if 0.5 * (it["box"][axis] + it["box"][axis + 2]) < cut]
+    right = [it for it in items if 0.5 * (it["box"][axis] + it["box"][axis + 2]) >= cut]
+    if not _plan_like_group(left) or not _plan_like_group(right):
+        return [items]
+    return _split_by_whitespace(left, gap_min, depth + 1) + _split_by_whitespace(right, gap_min, depth + 1)
+
+
+def detect_sheet_regions(doc, gap_min: float = _SHEET_GAP_MIN_MM) -> list[list[float]]:
+    """返回几何上独立、且看起来像平面图的区域包围盒列表 [x0,y0,x1,y1]。"""
+    items = _collect_sheet_item_boxes(doc, gap_min=gap_min)
+    if len(items) < _SHEET_MIN_ITEMS:
+        return []
+    groups = _split_by_whitespace(items, gap_min)
+    out: list[list[float]] = []
+    for grp in groups:
+        if not grp or not _plan_like_group(grp):
+            continue
+        xs0 = min(it["box"][0] for it in grp)
+        ys0 = min(it["box"][1] for it in grp)
+        xs1 = max(it["box"][2] for it in grp)
+        ys1 = max(it["box"][3] for it in grp)
+        out.append([float(xs0), float(ys0), float(xs1), float(ys1)])
+    return out
+
+
 def parse_floor_plan_title(text: str) -> dict | None:
     """
     将 DXF 中的平面图标题文字解析为规范视图描述。
