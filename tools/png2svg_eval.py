@@ -107,7 +107,10 @@ def _path_points(d, m, step=2.0):
         C = cmd.upper()
 
         def rp():
-            nonlocal i
+            # nonlocal 必须同时声明 cur：L138/L150 的 `cur = (x, y)` 若缺声明，
+            # Python 会把 cur 绑定成 rp() 的局部名，读 L114 直接 UnboundLocalError
+            # （子代理交付的 417 行里真藏了这个 bug，自配对冒烟当场炸出）。
+            nonlocal i, cur
             if C in "ML":
                 x = _num(toks[i]); y = _num(toks[i + 1]); i += 2
                 if rel:
