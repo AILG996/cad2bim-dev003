@@ -40,12 +40,18 @@ def read_handoff(p15):
     return report, wall, gaps["gaps"], {row["id"]: row for row in walls["segments"]}
 
 
-def process(p15, root=Path("artifacts")):
+def process(p15, root=Path("artifacts"), *, allow_xy_only=False):
     p15 = p15.resolve()
     p15_report, p14_wall, gaps, walls = read_handoff(p15)
     p14 = Path(p15_report["p14"]).resolve()
     p11 = load(Path(p14_wall["p11"]) / "report.json")
-    ds = DrawingSet(Path(p11["p07_report"]), p14_wall["case_key"].split(":")[1], p14_wall["storey_id"])
+    storey_id = p14_wall["storey_id"]
+    ds = DrawingSet(
+        Path(p11["p07_report"]),
+        p14_wall["case_key"].split(":")[1],
+        storey_id,
+        allow_xy_only=allow_xy_only,
+    )
     pair = one(
         (row for row in ds.fr["pairs"] if row["pair_id"] == p14_wall["frame"]["pair"]),
         "门窗图",

@@ -19,7 +19,7 @@ from cad2bim.ifc_engine.readback import digest, compare
 from cad2bim.p02 import load, dump, embedded
 
 
-def sources(report, cid, sid):
+def sources(report, cid, sid, *, allow_base_xy_only=False, allow_roof_kind=False):
     """按上游报告追溯全部批次，不混用最新与先前成果。"""
     require(re.fullmatch(r"[\w-]+", cid) and re.fullmatch("F[1-9]", sid), "题号或层号不合法")
     report = report.resolve()
@@ -76,17 +76,21 @@ def sources(report, cid, sid):
         and Path(index["source"]).resolve() == roots["p04"] / "flat_geometry.json",
         "分图来源有误",
     )
+    allowed_kinds = ("柱墙区段", "柱墙至屋面") if allow_roof_kind else ("柱墙区段",)
     view = one(
         (
             s
             for s in index["views"]
-            if sid in s["storey_ids"] and s["kind"] == "柱墙区段" and not s["exclusion"]
+            if sid in s["storey_ids"] and s["kind"] in allowed_kinds and not s["exclusion"]
         ),
         "墙柱区段",
     )
     vid = view["view_id"]
     pair = one((t for t in fr["pairs"] if t["storey_id"] == sid and t["structure"] == vid), "对应 P07 图对")
-    require(pair["ready_3d"] and pair["xy_status"] == "通过", "该墙柱视图 P07 暂缓，禁止建模")
+    xy_ready = pair["xy_status"] == "通过" and (
+        pair["ready_3d"] or (allow_base_xy_only and sid == "F1" and view["title"].startswith("基顶~"))
+    )
+    require(xy_ready, "该墙柱视图 P07 暂缓，禁止建模")
     g = one((s for s in grid["views"] if s["view_id"] == vid), "对应 P06 轴网")
     require(
         all(
@@ -121,12 +125,12 @@ def sources(report, cid, sid):
     return rows, g, view, pair, lv, spec["origin_axes"], dxf
 
 
-def pipeline(folder, records, expected, report, cid, root):
+def pipeline(folder, records, expected, report, cid, root, *, allow_base_columns=False):
     source = folder / "parts_columns.json"
     table = folder / "expected.json"
     dump(source, dict(case_id=cid, unit="mm", elements=records))
     dump(table, dict(unit="mm", basis="P01 隔离结构 DXF 原始顶点、原图轴线和层高表复量", elements=expected))
-    p8, r8 = p08.process(source, root / "p08", report, cid)
+    p8, r8 = p08.process(source, root / "p08", report, cid, allow_base_columns=allow_base_columns)
     require(r8["accepted"] == len(records) and not r8["rejected"], f"P08 退回，见 {p8}")
     p9 = p09.process(p8, root)
     # 在独立进程中读盘，预期只来自原图复量。
@@ -197,11 +201,25 @@ def snap_test(folder, paths, record):
     return row["delta_min_mm"]
 
 
-def process(report, cid="001", sid="F2", root=Path("artifacts"), focus=None):
+def process(report, cid="001", sid="F2", root=Path("artifacts"), focus=None, *, extended=False):
     root = root.resolve()
     report = report.resolve()
-    rows, g, view, pair, levels, origin, dxf = sources(report, cid, sid)
-    cols, held = recognize(rows, g, view, pair, levels, origin)
+    rows, g, view, pair, levels, origin, dxf = sources(
+        report, cid, sid, allow_base_xy_only=extended, allow_roof_kind=extended
+    )
+    cols, held = recognize(
+        rows,
+        g,
+        view,
+        pair,
+        levels,
+        origin,
+        allow_aux_axes=extended,
+        allow_top_dim_fallback=extended,
+        allow_base_span=extended,
+        allow_attic_upper=extended,
+        wide_span_col=extended,
+    )
     require(cols, "没有通过截面、柱表与轴边检查的候选")
     if focus:
         target = one((e for e in cols if e["provenance"]["profile_id"] == focus), "指定轮廓")
@@ -220,11 +238,15 @@ def process(report, cid="001", sid="F2", root=Path("artifacts"), focus=None):
     require(not run.is_relative_to(report.parent) and run.resolve() == run, "输出路径不允许")
     run.mkdir(parents=True)
     dump(run / "held.json", held)
-    single, checks = pipeline(run, cols[:1], refs[:1], report, cid, root)
+    single, checks = pipeline(
+        run, cols[:1], refs[:1], report, cid, root, allow_base_columns=(extended and sid == "F1")
+    )
     fault = snap_test(run, single, cols[0])
     batch = run / "batch"
     batch.mkdir()
-    many, all_checks = pipeline(batch, cols, refs, report, cid, root)
+    many, all_checks = pipeline(
+        batch, cols, refs, report, cid, root, allow_base_columns=(extended and sid == "F1")
+    )
     summary = dict(
         version="P11.1",
         run_id=run.name,

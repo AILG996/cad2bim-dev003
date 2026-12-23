@@ -4,23 +4,30 @@ import sys
 from pathlib import Path
 import numpy as np
 from trimesh.triangles import closest_point
-from .geometry import load, sha
+from .geometry import load, resolve_frozen_model, sha
 from .measure import TOL, close_to_surface
 
 
 def verify(root):
+    root = Path(root).resolve()
     out = root / "evaluation"
-    frozen = load(root / "frozen.json")
-    source = Path(frozen["chain"]["P19"]) / "model.json"
+    frozen, source_model, source_ifc = resolve_frozen_model(root)
     report = load(out / "report.json")
-    assert report["model_sha256"] == frozen["sha256"] == sha(source)
+    assert report["model_sha256"] == frozen["sha256"] == sha(source_model)
+    if frozen.get("ifc_sha256"):
+        assert source_ifc is not None
+        assert report["ifc_sha256"] == frozen["ifc_sha256"] == sha(source_ifc)
     assert report["answer_sha256"] == sha(Path("data/sample/001/reference.ifc"))
-    assert (
-        load(source)["components"]
-        == load(Path("artifacts/p19/sample/20261222-171545-050084/model.json"))[
-            "components"
-        ]
-    )
+    if frozen.get("version") is None:
+        assert (
+            load(source_model)["components"]
+            == load(Path("artifacts/p19/sample/20261222-171545-050084/model.json"))[
+                "components"
+            ]
+        )
+    elif frozen.get("source_model_path") and frozen.get("source_model_sha256"):
+        upstream_model = Path(frozen["source_model_path"]).resolve()
+        assert sha(upstream_model) == frozen["source_model_sha256"] == frozen["sha256"]
     pred, ref = (load(out / (k + ".json")) for k in ("codex", "answer"))
     assert len(pred) + len(report["excluded"]) == frozen["components"]
     assert len({r["id"] for r in pred}) == len(pred)
@@ -28,7 +35,19 @@ def verify(root):
     for cat, stat in report["stats"].items():
         for key, items in (("predicted", pred), ("answer", ref)):
             assert sum(r["cat"] == cat for r in items) == stat[key]
-    print("封存哈希一致，P19 记录与原批次一致", len(pred), len(ref))
+    if report.get("storey_stats"):
+        for cat in report["stats"]:
+            p_sum = sum(
+                report["storey_stats"][sid][cat]["predicted"]
+                for sid in report["storey_order"]
+            )
+            a_sum = sum(
+                report["storey_stats"][sid][cat]["answer"]
+                for sid in report["storey_order"]
+            )
+            assert p_sum == report["stats"][cat]["predicted"], f"{cat} 分层预测汇总不符"
+            assert a_sum == report["stats"][cat]["answer"], f"{cat} 分层答案汇总不符"
+    print("封存哈希一致（模型 + IFC + 标准答案）", len(pred), len(ref))
     rng = np.random.default_rng(417)
     checked = 0
     for rows in (pred, ref):

@@ -391,6 +391,28 @@ def _has_real_str(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+def parse_codex_beam_mark(text: str) -> tuple[str, int, str, tuple[int, int]] | None:
+    """只读复用 Codex `geo/framing.py:beam_mark(allow_wkl=True)` 解析平法集中标注。"""
+    if not text:
+        return None
+    try:
+        from cad2bim.geo.framing import beam_mark
+        return beam_mark(text, allow_wkl=True)
+    except Exception:
+        return None
+
+
+def parse_codex_beam_section(text: str) -> tuple[int, int] | None:
+    """只读复用 Codex `geo/framing.py:section()` 解析梁截面尺寸。"""
+    if not text:
+        return None
+    try:
+        from cad2bim.geo.framing import section
+        return section(text)
+    except Exception:
+        return None
+
+
 def classify_evidence_tier(el: dict) -> tuple[str, list[str], str]:
     """
     统一证据分级与兜底原因码汇总：
@@ -428,10 +450,15 @@ def classify_evidence_tier(el: dict) -> tuple[str, list[str], str]:
     elif detail == "stair_auto_railing":
         _add_reason("stair_auto_railing_heuristic")
 
+    lbl_src = prov.get("label_source")
     if detail == "struct_double_line_beam" and not prov.get("label"):
         _add_reason("beam_height_fallback")
-    if detail == "struct_double_line_beam" and prov.get("label_source") == "same_mark_lookup":
+    if detail == "struct_double_line_beam" and lbl_src == "same_mark_lookup":
         _add_reason("beam_height_same_mark_lookup")
+    elif detail == "struct_double_line_beam" and lbl_src == "chain_central_propagation":
+        _add_reason("beam_height_chain_propagation")
+    elif detail == "struct_double_line_beam" and lbl_src == "plan_note_default":
+        _add_reason("beam_height_plan_note_default")
     if prov.get("dim_source") == "fallback":
         _add_reason("opening_dim_fallback")
     if prov.get("level_fallback") or prov.get("level_fallback_bottom") or prov.get("level_fallback_top"):
@@ -457,8 +484,12 @@ def classify_evidence_tier(el: dict) -> tuple[str, list[str], str]:
     if is_t3:
         return EVIDENCE_TIER_T3, reasons, derivation_basis
 
-    if detail == "struct_double_line_beam" and prov.get("label_source") == "same_mark_lookup" and real_handles:
+    if detail == "struct_double_line_beam" and lbl_src == "same_mark_lookup" and real_handles:
         return EVIDENCE_TIER_T2, reasons, "paired_beam_edges + same_mark_centralized_section"
+    if detail == "struct_double_line_beam" and lbl_src == "chain_central_propagation" and real_handles:
+        return EVIDENCE_TIER_T2, reasons, "paired_beam_edges + collinear_chain_central_label"
+    if detail == "struct_double_line_beam" and lbl_src == "plan_note_default" and real_handles:
+        return EVIDENCE_TIER_T2, reasons, "paired_beam_edges + plan_note_default_section"
 
     if real_handles and detail in _T1_SOURCE_DETAILS:
         return EVIDENCE_TIER_T1, reasons, derivation_basis
@@ -550,6 +581,347 @@ def normalize_provenance_for_p08(elements: list[dict]) -> None:
                 if tag not in existing_w:
                     el["warnings"].append(tag)
                     existing_w.add(tag)
+
+
+def build_codex_pitched_roof(
+    roof_lines_mm: list[tuple[tuple[float, float], tuple[float, float]]],
+    roof_spot_pts_mm: list[tuple[float, float, float]] | None,
+    storey_id: str,
+    storey_name: str,
+    top_eave_z_mm: float,
+    roof_thickness_mm: float = 220.0,
+    roof_line_handles: list[str] | None = None,
+    *,
+    snap_tol_mm: float = 600.0,
+) -> list[dict] | None:
+    """
+    只读复用 Codex `geo/subroof.py`（facets / solve / mesh）进行严格等坡屋面重构：
+    - 每片闭合坡面必须具备唯一水平檐边；
+    - 将高程文字锚点精确投影至最近檐边或内脊线（容差 <= snap_tol_mm）；
+    - 控制点坡度残差 <= 1 mm 且接缝高差 < 0.01 mm；
+    - 若不满足严格等坡条件返回 None，交由调用方安全回退。
+    """
+    if not roof_lines_mm or len(roof_lines_mm) < 4 or not roof_spot_pts_mm:
+        return None
+    try:
+        import math
+        from shapely.geometry import LineString, Point
+        from shapely.ops import nearest_points
+        from cad2bim.geo import subroof
+
+        segs: list[tuple[tuple[float, float], tuple[float, float]]] = []
+        valid_handles: list[str] = []
+        seen_h: set[str] = set()
+        for idx, (a, b) in enumerate(roof_lines_mm):
+            sa = (round(float(a[0]), -1), round(float(a[1]), -1))
+            sb = (round(float(b[0]), -1), round(float(b[1]), -1))
+            if math.hypot(sb[0] - sa[0], sb[1] - sa[1]) >= 200.0:
+                segs.append((sa, sb))
+                if roof_line_handles and idx < len(roof_line_handles):
+                    h = str(roof_line_handles[idx] or "").strip()
+                    if h and h.lower() not in _INVALID_HANDLE_TOKENS and h not in seen_h:
+                        seen_h.add(h)
+                        valid_handles.append(h)
+        if len(segs) < 4:
+            return None
+
+        cover, planes = subroof.facets(segs)
+
+        # 收集内脊线段（不落在外檐边界上的公共棱线）
+        ridge_segs: list[LineString] = []
+        for face, _edge in planes:
+            cs = list(face.exterior.coords)
+            for p1, p2 in zip(cs, cs[1:]):
+                seg = LineString([p1, p2])
+                if seg.length < 200.0:
+                    continue
+                if not cover.boundary.covers(seg):
+                    ridge_segs.append(seg)
+
+        eave_z = float(top_eave_z_mm)
+        # 1 个精确檐口控制点（取最接近外檐边界的 eave_z 标高文字）
+        eave_cands: list[tuple[float, tuple[float, float]]] = []
+        high_by_z: dict[int, tuple[float, tuple[float, float], float]] = {}
+        for sx, sy, sz in roof_spot_pts_mm:
+            zf = float(sz)
+            sp = Point(float(sx), float(sy))
+            if abs(zf - eave_z) <= 50.0:
+                np_pt = nearest_points(sp, cover.boundary)[1]
+                d = sp.distance(np_pt)
+                if d <= snap_tol_mm:
+                    eave_cands.append((d, (float(np_pt.x), float(np_pt.y))))
+            elif zf > eave_z + 300.0 and ridge_segs:
+                best_d = None
+                best_xy = None
+                for rs in ridge_segs:
+                    np_pt = nearest_points(sp, rs)[1]
+                    d = sp.distance(np_pt)
+                    if d <= snap_tol_mm and (best_d is None or d < best_d):
+                        best_d = d
+                        best_xy = (float(np_pt.x), float(np_pt.y))
+                if best_xy is not None and best_d is not None:
+                    zk = int(round(zf))
+                    prev = high_by_z.get(zk)
+                    if prev is None or best_d < prev[0]:
+                        high_by_z[zk] = (best_d, best_xy, zf)
+
+        if not eave_cands or not high_by_z:
+            return None
+        eave_cands.sort(key=lambda it: it[0])
+        controls = [{"xy_mm": eave_cands[0][1], "z_mm": eave_z}]
+        for _d, xy, zf in sorted(high_by_z.values(), key=lambda it: it[2]):
+            controls.append({"xy_mm": xy, "z_mm": zf})
+
+        low, slope, checks = subroof.solve(planes, controls)
+        # 校验所有落在屋面坡面内部（非棱线吸附）的高程点，残差 > 1.0 mm 立即拒收交回严格校验
+        for sx, sy, sz in roof_spot_pts_mm:
+            zf = float(sz)
+            if zf <= eave_z + 300.0:
+                continue
+            sp = Point(float(sx), float(sy))
+            if not cover.buffer(1.0).contains(sp):
+                continue
+            if ridge_segs and min(rs.distance(sp) for rs in ridge_segs) <= snap_tol_mm:
+                continue
+            for face, edge in planes:
+                if face.buffer(1.0).contains(sp):
+                    z_exp = low + subroof.run_mm(edge, (float(sx), float(sy))) * slope
+                    if abs(z_exp - zf) > 1.0:
+                        return None
+                    break
+        thick = float(roof_thickness_mm)
+        out: list[dict] = []
+        handles_top = valid_handles[:16]
+        for k, (face, edge) in enumerate(planes, start=1):
+            verts, faces = subroof.mesh(face, edge, low, slope, thick)
+            high_z = low + slope * max(subroof.run_mm(edge, q) for q in face.exterior.coords)
+            out.append({
+                "element_id": f"RF-{storey_id}-FACET-{k:02d}",
+                "category": "slab",
+                "ifc_class": "IfcRoof",
+                "predefined_type": "FREEFORM",
+                "storey_id": storey_id,
+                "storey_name": storey_name,
+                "geometry_type": "triangulated_mesh",
+                "vertices_mm": [[round(float(x), 3), round(float(y), 3), round(float(z), 3)] for x, y, z in verts],
+                "faces": [[int(a), int(b), int(c)] for a, b, c in faces],
+                "z_bottom_mm": round(float(low - thick), 2),
+                "z_top_mm": round(float(high_z), 2),
+                "host_id": None,
+                "parent_id": None,
+                "provenance": {
+                    "file": "architecture.dxf",
+                    "view_id": "RF",
+                    "handles": list(handles_top),
+                    "source_type": "straight_skeleton_roof_facet",
+                    "codex_subroof": True,
+                    "slope": round(float(slope), 5),
+                    "roof_eave_z_mm": round(float(low), 2),
+                    "roof_dangling_endpoints": 0,
+                    "roof_control_points": len(checks),
+                    "roof_control_residual_mm": round(
+                        max((abs(float(c["error_mm"])) for c in checks), default=0.0), 3
+                    ),
+                },
+                "confidence": 0.90,
+                "warnings": [],
+            })
+        return out
+    except Exception:
+        return None
+
+
+def validate_codex_stepped_foundation(
+    steps: list[tuple[Any, float, str]],
+    bottom_mm: float,
+    ctx: dict,
+) -> list[dict] | None:
+    """只读复用 Codex `geo/subroof.py:foundation()` 校验分阶基础自下而上叠放与上阶不越界。"""
+    if not steps:
+        return None
+    try:
+        from cad2bim.geo import subroof
+        return subroof.foundation(steps, float(bottom_mm), ctx)
+    except Exception:
+        return None
+
+
+def audit_frame_structure_consistency(
+    columns_by_storey: dict[str, list[dict]],
+    beams_by_storey: dict[str, list[dict]],
+    slabs: list[dict],
+    storeys: list[dict],
+    *,
+    z_gap_tol_mm: float = 10.0,
+) -> dict[str, Any]:
+    """
+    只读框架结构一致性体检（借鉴 Codex `geo/p25_structure.py:validate_structure` 规则）：
+    1. 相邻上下层对齐柱（质心距 <= 150 mm）竖向标高断层/重叠告警；
+    2. 同层梁板异常深重叠统计（仅统计供诊断，不阻断合法相接）；
+    3. 结构四大件（column / beam / slab / footing）缺句柄统计。
+    """
+    from shapely.geometry import Polygon
+
+    ordered = [
+        s["storey_id"]
+        for s in sorted(storeys, key=lambda x: float(x.get("elevation_mm", 0.0)))
+        if s.get("storey_id") and s["storey_id"] != "RF"
+    ]
+    col_gaps: list[dict] = []
+    for i in range(len(ordered) - 1):
+        s_lo, s_hi = ordered[i], ordered[i + 1]
+        lo_cols = columns_by_storey.get(s_lo) or []
+        hi_cols = columns_by_storey.get(s_hi) or []
+        if not lo_cols or not hi_cols:
+            continue
+        hi_meta = []
+        for hc in hi_cols:
+            prof = hc.get("profile_mm") or []
+            if len(prof) < 3:
+                continue
+            pg = Polygon(prof)
+            if pg.is_valid and pg.area > 0:
+                hi_meta.append((pg.centroid, hc))
+        for lc in lo_cols:
+            prof = lc.get("profile_mm") or []
+            if len(prof) < 3:
+                continue
+            pg = Polygon(prof)
+            if not pg.is_valid or pg.area <= 0:
+                continue
+            pt = pg.centroid
+            match = min(
+                ((pt.distance(hp), hc) for hp, hc in hi_meta),
+                key=lambda it: it[0],
+                default=(99999.0, None),
+            )
+            if match[1] is None or match[0] > 150.0:
+                continue
+            hc = match[1]
+            diff = float(hc["z_bottom_mm"]) - float(lc["z_top_mm"])
+            if abs(diff) > z_gap_tol_mm:
+                col_gaps.append({
+                    "lower": lc.get("element_id"),
+                    "upper": hc.get("element_id"),
+                    "lower_storey": s_lo,
+                    "upper_storey": s_hi,
+                    "gap_mm": round(diff, 2),
+                })
+
+    beam_slab_deep_overlaps = 0
+    slabs_by_s: dict[str, list[Polygon]] = defaultdict(list)
+    for sl in slabs:
+        if sl.get("geometry_type", "vertical_extrusion") != "vertical_extrusion":
+            continue
+        prof = sl.get("profile_mm") or []
+        if len(prof) < 3:
+            continue
+        if sl.get("predefined_type") in ("BASESLAB", "PAD_FOOTING", "ROOF"):
+            continue
+        pg = Polygon(prof, sl.get("holes_mm") or [])
+        if pg.is_valid and pg.area > 0:
+            slabs_by_s[str(sl.get("storey_id") or "")].append(pg)
+    for sid, blist in beams_by_storey.items():
+        spolys = slabs_by_s.get(sid) or []
+        if not spolys:
+            continue
+        for b in blist:
+            prof = b.get("profile_mm") or []
+            if len(prof) < 3:
+                continue
+            # 仅检查同一 Z 高程完全侵入主楼板的异常深重叠（合法相接梁顶<=板顶）
+            bp = Polygon(prof)
+            if not bp.is_valid or bp.area <= 0:
+                continue
+            b_zb = float(b.get("z_bottom_mm", 0.0))
+            b_zt = float(b.get("z_top_mm", 0.0))
+            if b_zt - b_zb <= 150.0:
+                for sp in spolys:
+                    if bp.intersects(sp) and bp.intersection(sp).area > 10_000.0:
+                        beam_slab_deep_overlaps += 1
+                        break
+
+    missing_handles = {"column": 0, "beam": 0, "slab": 0}
+    for lst in columns_by_storey.values():
+        for c in lst:
+            if not clean_handles(c.get("provenance") or {}):
+                missing_handles["column"] += 1
+    for lst in beams_by_storey.values():
+        for b in lst:
+            if not clean_handles(b.get("provenance") or {}):
+                missing_handles["beam"] += 1
+    for sl in slabs:
+        if not clean_handles(sl.get("provenance") or {}):
+            missing_handles["slab"] += 1
+
+    return {
+        "column_vertical_gap_count": len(col_gaps),
+        "column_vertical_gaps_sample": col_gaps[:10],
+        "beam_slab_deep_overlap_count": beam_slab_deep_overlaps,
+        "missing_handles_by_struct_category": missing_handles,
+        "all_struct_handles_present": sum(missing_handles.values()) == 0,
+    }
+
+
+def extract_dim_eccentricity_hints(
+    doc_struct,
+    plan_bbox: list[float],
+    mat: list[list[float]],
+) -> list[dict]:
+    """借鉴 Codex `geo/column_sections.py:dimensions()` 只读提取结构柱图 DIMENSION 界线与实测值。"""
+    if doc_struct is None:
+        return []
+    x0, y0, x1, y1 = plan_bbox
+    hints: list[dict] = []
+    try:
+        dim_ents = list(doc_struct.modelspace().query("DIMENSION"))
+    except Exception:
+        return hints
+    from cad2bim.geo.grid_aligner import apply_transform_2d
+
+    for ent in dim_ents:
+        try:
+            d2 = ent.dxf.get("defpoint2")
+            d3 = ent.dxf.get("defpoint3")
+            if d2 is None or d3 is None:
+                continue
+            p2 = (float(d2.x), float(d2.y))
+            p3 = (float(d3.x), float(d3.y))
+            if not (x0 <= p2[0] <= x1 and y0 <= p2[1] <= y1):
+                continue
+            raw_txt = str(ent.dxf.get("text", "") or "").strip()
+            val: float | None = None
+            if raw_txt and raw_txt != "<>":
+                try:
+                    val = float(raw_txt)
+                except ValueError:
+                    val = None
+            if val is None:
+                m = ent.dxf.get("actual_measurement")
+                if m is not None:
+                    val = float(m)
+            gp2 = apply_transform_2d(p2, mat)
+            gp3 = apply_transform_2d(p3, mat)
+            if val is None:
+                dx_g = float(gp3[0]) - float(gp2[0])
+                dy_g = float(gp3[1]) - float(gp2[1])
+                if abs(dy_g) <= 5.0 and abs(dx_g) > 1.0:
+                    val = abs(dx_g)
+                elif abs(dx_g) <= 5.0 and abs(dy_g) > 1.0:
+                    val = abs(dy_g)
+            if val is None or val <= 0.0 or val > 5000.0:
+                continue
+            raw_h = ent.dxf.get("handle", None)
+            clean_h = str(raw_h).strip() if (raw_h is not None and str(raw_h).strip()) else None
+            hints.append({
+                "p2_mm": [round(float(gp2[0]), 2), round(float(gp2[1]), 2)],
+                "p3_mm": [round(float(gp3[0]), 2), round(float(gp3[1]), 2)],
+                "mm": round(float(val), 2),
+                "handle": clean_h,
+            })
+        except Exception:
+            continue
+    return hints
 
 
 def apply_evidence_policy(

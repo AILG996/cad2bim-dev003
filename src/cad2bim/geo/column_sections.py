@@ -69,24 +69,49 @@ def anchor(e):
     return e["anchor_mm"][:2]
 
 
-def dimensions(rows, segments, name):
+def dimensions(rows, segments, name, *, fallback_rows=None, mirror_segments=None):
     """按标注的两个尺寸界线原点匹配实际边段，读取显示的毫米值。"""
     matches = []
-    for start, end in segments:
+    for idx, (start, end) in enumerate(segments):
 
-        def fits(e):
-            pts = e["definition_points_mm"]
-            a, b = pts["defpoint2"][:2], pts["defpoint3"][:2]
-            return (close(a, start) and close(b, end)) or (close(b, start) and close(a, end))
+        def find_in(pool, s, e):
+            def fits(d):
+                pts = d["definition_points_mm"]
+                a, b = pts["defpoint2"][:2], pts["defpoint3"][:2]
+                return (close(a, s) and close(b, e)) or (close(b, s) and close(a, e))
 
-        e = one((d for d in rows if fits(d)), name)
+            return [d for d in pool if fits(d)]
+
+        hits = find_in(rows, start, end)
+        used_fallback = False
+        used_mirror = False
+        if not hits and mirror_segments and mirror_segments[idx] is not None:
+            ms, me = mirror_segments[idx]
+            hits = find_in(rows, ms, me)
+            if hits:
+                used_mirror = True
+        if not hits and fallback_rows is not None:
+            hits = find_in(fallback_rows, start, end)
+            if hits:
+                used_fallback = True
+            elif mirror_segments and mirror_segments[idx] is not None:
+                ms, me = mirror_segments[idx]
+                hits = find_in(fallback_rows, ms, me)
+                if hits:
+                    used_fallback = True
+                    used_mirror = True
+        e = one(hits, name)
         value = float(e["text"])
         require(math.isfinite(value) and value > 0, name + " 非正尺寸")
-        matches.append(dict(id=e["id"], mm=value))
+        item = dict(id=e["id"], mm=value)
+        if used_fallback or used_mirror:
+            item["layer"] = e["layer"]
+            item["mirrored"] = used_mirror
+        matches.append(item)
     return matches
 
 
-def column_table(rows, mark, span):
+def column_table(rows, mark, span, *, wide_span_col=False):
     text = [r for r in rows if r["layer"] == "柱表文字" and r["type"] == "TEXT"]
     label = one((r for r in text if r["text"] == mark), "柱表编号 " + mark)
     lx, ly = anchor(label)
@@ -95,8 +120,13 @@ def column_table(rows, mark, span):
     x, y, u, v = rectangle(panel)
     # 同一详图可能覆盖 KZ4、KZ4a 两个编号，只有同一编号行及同列标高有效。
     require(x - 1100 <= lx <= u + 1100, "柱号不在详图列内")
+    span_lo, span_hi = (x - 1100, u + 1100) if wide_span_col else (x, u)
     z = one(
-        (r for r in text if r["text"] == span and 0 < ly - anchor(r)[1] < 1500 and x <= anchor(r)[0] <= u),
+        (
+            r
+            for r in text
+            if r["text"] == span and 0 < ly - anchor(r)[1] < 1500 and span_lo <= anchor(r)[0] <= span_hi
+        ),
         "柱表标高区段",
     )
     dims = dimensions(
@@ -119,8 +149,74 @@ def column_table(rows, mark, span):
     )
 
 
-def levels_for_view(view, levels):
+def _base_level_note(levels, frame_id):
+    """读取同图结构层高表中的基顶附注标高（不冒充首层结构板顶）。"""
+    return one(
+        (
+            n
+            for n in levels.get("notes", [])
+            if n.get("source", {}).get("kind") == "结构层高表"
+            and n.get("source", {}).get("title", "").startswith("基顶")
+            and n.get("source", {}).get("frame_id") == frame_id
+        ),
+        "同图基顶标高",
+    )
+
+
+def levels_for_view(view, levels, *, allow_base_span=False, allow_attic_upper=False):
     span = view["title"].split("墙柱")[0]
+    if allow_base_span and span == "基顶~二层板面":
+        require(view["storey_ids"] == ["F1"], "基顶区段与所属楼层不符")
+        base_note = _base_level_note(levels, view["frame_id"])
+        base_val = float(base_note["mm"])
+        base_ev = base_note["source"]
+        require(close(float(base_ev["text"]) * 1000, base_val), "基顶标高原文与数值不符")
+        f1 = one((f for f in levels["floors"] if f["storey_id"] == "F1"), "标高楼层 F1")
+        f2 = one((f for f in levels["floors"] if f["storey_id"] == "F2"), "标高楼层 F2")
+        require(not f2["issues"] and f2["struct_top_z_mm"] is not None, "二层标高暂缓")
+        f2_val = f2["struct_top_z_mm"]
+        f2_ev = one(
+            (
+                t["source"]
+                for t in f2["sources"]["struct_top_z_mm"]
+                if t["source"]["frame_id"] == view["frame_id"]
+                and t["source"]["kind"] == "结构层高表"
+                and t["mm"] == f2_val
+            ),
+            "同图结构层高表",
+        )
+        require(close(float(f2_ev["text"]) * 1000, f2_val), "标高原文与数值不符")
+        out = [
+            dict(storey_id="BASE", struct_mm=base_val, finish_mm=f1.get("arch_finish_z_mm"), source=base_ev),
+            dict(storey_id="F2", struct_mm=f2_val, finish_mm=f2["arch_finish_z_mm"], source=f2_ev),
+        ]
+        require(out[1]["struct_mm"] > out[0]["struct_mm"], "区段高度非正")
+        return span, out
+
+    if allow_attic_upper and span == "三层板面~屋面层板面":
+        require(view["storey_ids"] == ["F3"], "三层至屋面区段与所属楼层不符")
+        out = []
+        for sid in ("F3", "ATTIC"):
+            floor = one((f for f in levels["floors"] if f["storey_id"] == sid), "标高楼层 " + sid)
+            require(not floor["issues"] and floor["struct_top_z_mm"] is not None, sid + " 标高暂缓")
+            val = floor["struct_top_z_mm"]
+            evidence = one(
+                (
+                    t["source"]
+                    for t in floor["sources"]["struct_top_z_mm"]
+                    if t["source"]["frame_id"] == view["frame_id"]
+                    and t["source"]["kind"] == "结构层高表"
+                    and t["mm"] == val
+                ),
+                "同图结构层高表 " + sid,
+            )
+            require(close(float(evidence["text"]) * 1000, val), "标高原文与数值不符")
+            out.append(
+                dict(storey_id=sid, struct_mm=val, finish_mm=floor["arch_finish_z_mm"], source=evidence)
+            )
+        require(out[1]["struct_mm"] > out[0]["struct_mm"], "区段高度非正")
+        return "三层板面~闷顶层板面", out
+
     nums = re.fullmatch(r"([一二三四五六七八九1-9])层板面[~～]([一二三四五六七八九1-9])层板面", span)
     if nums is None:
         raise ValueError("需明确的楼层板面区间，基顶、屋面或跨层另核")
@@ -149,28 +245,89 @@ def levels_for_view(view, levels):
     return span, out
 
 
+def _aux_intersections(grid, x, y, u, v):
+    """在柱轮廓 [x,y,u,v] 内查找由已绑定主轴与未编号正交辅助轴组成的唯一交点。"""
+    vert_axes = [a for a in grid["axes"] if a["direction"] == "竖" and a["pieces"]]
+    horz_axes = [a for a in grid["axes"] if a["direction"] == "横" and a["pieces"]]
+    hits = []
+    for va in vert_axes:
+        vx = (va["a_mm"][0] + va["b_mm"][0]) / 2
+        if not (x < vx < u):
+            continue
+        for ha in horz_axes:
+            hy = (ha["a_mm"][1] + ha["b_mm"][1]) / 2
+            if not (y < hy < v):
+                continue
+            if va["status"] == "已绑定" and ha["status"] == "已绑定":
+                continue
+            va_label = va["label"] if va["status"] == "已绑定" else va["id"].split("/")[-1]
+            ha_label = ha["label"] if ha["status"] == "已绑定" else ha["id"].split("/")[-1]
+            hits.append(
+                dict(
+                    point_mm=[vx, hy],
+                    labels=[va_label, ha_label],
+                    axis_ids=[va["id"], ha["id"]],
+                    auxiliary=True,
+                )
+            )
+    return hits
+
+
 def axes_for(grid, intersection):
     axes = []
     for key in intersection["axis_ids"]:
-        a = one((v for v in grid["axes"] if v["id"] == key and v["status"] == "已绑定"), "轴号")
-        bubbles = [b for b in grid["bubbles"] if b["axis_id"] == key and b["label"] == a["label"]]
-        texts = [t["id"] for b in bubbles for t in b["texts"] if t["label"] == a["label"]]
-        require(texts and a["pieces"], "缺少轴号或轴线原始对象")
-        axes.append(dict(label=a["label"], line_id=a["pieces"][0]["id"], text_ids=texts))
-    require([a["label"] for a in axes] == intersection["labels"], "轴号顺序异常")
+        a = one((v for v in grid["axes"] if v["id"] == key), "轴线")
+        if a["status"] == "已绑定":
+            bubbles = [b for b in grid["bubbles"] if b["axis_id"] == key and b["label"] == a["label"]]
+            texts = [t["id"] for b in bubbles for t in b["texts"] if t["label"] == a["label"]]
+            require(texts and a["pieces"], "缺少轴号或轴线原始对象")
+            axes.append(dict(label=a["label"], line_id=a["pieces"][0]["id"], text_ids=texts))
+        else:
+            require(intersection.get("auxiliary") and a["pieces"], "未绑定轴线不得冒充主轴")
+            axes.append(
+                dict(
+                    label=a["id"].split("/")[-1],
+                    line_id=a["pieces"][0]["id"],
+                    text_ids=[],
+                    auxiliary=True,
+                )
+            )
+    if not intersection.get("auxiliary"):
+        require([a["label"] for a in axes] == intersection["labels"], "轴号顺序异常")
     return axes
 
 
-def recognize(rows, grid, view, pair, levels, origin_labels):
-    require(pair["ready_3d"] and pair["xy_status"] == "通过" and not grid["hold_reason"], "P07 或 P06 暂缓")
+def recognize(
+    rows,
+    grid,
+    view,
+    pair,
+    levels,
+    origin_labels,
+    *,
+    allow_aux_axes=False,
+    allow_top_dim_fallback=False,
+    allow_base_span=False,
+    allow_attic_upper=False,
+    wide_span_col=False,
+):
+    xy_ok = pair["xy_status"] == "通过" and (pair["ready_3d"] or (allow_base_span and pair["storey_id"] == "F1"))
+    require(xy_ok and not grid["hold_reason"], "P07 或 P06 暂缓")
     matrix = pair["struct_to_global"]
     verify_transform(matrix)
-    span, ends = levels_for_view(view, levels)
+    span, ends = levels_for_view(
+        view, levels, allow_base_span=allow_base_span, allow_attic_upper=allow_attic_upper
+    )
     origin = one((p for p in grid["intersections"] if p["labels"] == origin_labels), "题面原点")
     require(close(transform(matrix, origin["point_mm"]), [0, 0]), "轴网原点不符")
     profiles = [r for r in rows if r["layer"] == "COLU" and r["type"] == "LWPOLYLINE"]
     marks = [r for r in rows if r["layer"] == "柱集中标注" and MARK.fullmatch(r.get("text", ""))]
     dims = [r for r in rows if r["layer"] == "COLU_DIM" and r["type"] == "DIMENSION"]
+    fallback_dims = (
+        [r for r in rows if r["layer"] == "DIM" and r["type"] == "DIMENSION"]
+        if allow_top_dim_fallback
+        else None
+    )
     found = []
     held = []
     for e in profiles:
@@ -184,20 +341,46 @@ def recognize(rows, grid, view, pair, levels, origin_labels):
                 is e,
                 "标注与轮廓非互为最近",
             )
-            table = column_table(rows, label["text"], span)
+            table = column_table(rows, label["text"], span, wide_span_col=wide_span_col)
             require(close([u - x, v - y], table["size_mm"]), "平面截面与柱表不符")
-            cross = one(
-                (q for q in grid["intersections"] if x < q["point_mm"][0] < u and y < q["point_mm"][1] < v),
-                "柱内已命名轴交点",
-            )
+            named_hits = [
+                q for q in grid["intersections"] if x < q["point_mm"][0] < u and y < q["point_mm"][1] < v
+            ]
+            if named_hits:
+                cross = one(named_hits, "柱内已命名轴交点")
+            elif allow_aux_axes:
+                cross = one(_aux_intersections(grid, x, y, u, v), "柱内辅助轴交点")
+            else:
+                cross = one(named_hits, "柱内已命名轴交点")
             ax, ay = cross["point_mm"]
+            mirror_segs = (
+                [
+                    ([x, v], [ax, v]),
+                    ([ax, v], [u, v]),
+                    ([u, y], [u, ay]),
+                    ([u, ay], [u, v]),
+                ]
+                if allow_top_dim_fallback
+                else None
+            )
             edges = dimensions(
-                dims, [([x, y], [ax, y]), ([ax, y], [u, y]), ([x, y], [x, ay]), ([x, ay], [x, v])], "轴边标注"
+                dims,
+                [([x, y], [ax, y]), ([ax, y], [u, y]), ([x, y], [x, ay]), ([x, ay], [x, v])],
+                "轴边标注",
+                fallback_rows=fallback_dims,
+                mirror_segments=mirror_segs,
             )
             offsets = [round(k, 6) for k in [x - ax, u - ax, y - ay, v - ay]]
             require(close([abs(k) for k in offsets], [d["mm"] for d in edges]), "轴边标注与柱边冲突")
             center_offset = [round(mid[0] - ax, 6), round(mid[1] - ay, 6)]
             ring = [transform(matrix, q) for q in e["paths_mm"][0]]
+            warnings = []
+            if cross.get("auxiliary"):
+                warnings.append("使用未编号辅助轴交点 " + "/".join(cross["labels"]) + "，四向边距标注已闭合")
+            if any(d.get("layer") == "DIM" or d.get("mirrored") for d in edges):
+                warnings.append("部分轴边标注位于 DIM 层或柱顶/右边，已与原图轮廓逐边闭合")
+            if allow_base_span and pair["storey_id"] == "F1":
+                warnings.append("首层无结构楼板，柱底取基顶 -800 mm，柱顶取二层结构板面 3800 mm")
             record = dict(
                 element_id="-".join([pair["storey_id"], label["text"], *cross["labels"], e["handle"]]),
                 category="column",
@@ -215,7 +398,7 @@ def recognize(rows, grid, view, pair, levels, origin_labels):
                 host_id=None,
                 parent_id=None,
                 confidence=1.0,
-                warnings=[],
+                warnings=warnings,
                 center_mm=transform(matrix, mid),
                 offset_mm=center_offset,
                 rotation_rad=0.0,

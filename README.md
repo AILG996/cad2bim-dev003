@@ -109,7 +109,7 @@ python -m cad2bim.pipeline_v01 --case-dir data/sample/001 --out-dir artifacts/sa
 # 五题批量转换 + 隔离评测
 python -m cad2bim.batch_v01 --pack-dir data/sample --out-root artifacts/sample --eval
 
-# 运行白盒底座模块（P01–P23 均提供根目录 .cmd 双击启动器，也支持命令行）
+# 运行白盒底座模块（P01–P23 均在 scripts/launchers/ 提供 .cmd 双击启动器，也支持命令行）
 python -m cad2bim.p01 --help
 python -m cad2bim.p08 --help
 python -m cad2bim.p09 --help
@@ -135,11 +135,11 @@ python -m cad2bim.p23 --help
 ├── README.md                    # 项目总览与快速开始
 ├── CONTRIBUTING.md              # 协作规范与合规铁律
 ├── PROGRESS.md                  # Codex / GPT 线里程碑进度表（P01–P23）
-├── P01_*.md ~ P23_*.md          # 各模块使用与验收说明
-├── P01_*.cmd ~ P23_*.cmd        # Windows 一键启动脚本
-├── 方案决策_使用与验收.md / .cmd  # 二选一题面条款自动决策与开发对比入口
+├── 开发003_任务导航.html         # 离线模块与验收导航主页
 ├── pyproject.toml               # 包配置与 pytest 设置
 ├── requirements.txt / .lock     # 依赖清单与实测版本锁定
+├── scripts/
+│   └── launchers/               # Windows 一键启动脚本（P01–P23 与方案决策）
 ├── src/cad2bim/                 # 核心源码
 │   ├── io/                      # 题包清单、题规解析、全块展开与 DXF 直线读取
 │   ├── views/                   # 图纸分幅、双拼拆幅、排除框与详图索引
@@ -154,12 +154,13 @@ python -m cad2bim.p23 --help
 ├── tests/                       # pytest 单元测试、audit 独立复算与 UI 校验脚本
 ├── configs/                     # 通用默认配置与公开题审题核对卡
 ├── docs/
-│   └── ARCHITECTURE.md          # 架构、模块职责与数据契约详情
+│   ├── ARCHITECTURE.md          # 架构、模块职责与数据契约详情
+│   ├── guides/                  # P01–P23 与方案决策使用与验收文档
+│   ├── member/                  # 性能排查报告（OPTIMIZATION_REPORT.md）与复现指南（REPRODUCE.md）
+│   └── research/                # 项目拆解与同类型参考调研（.docx）
 ├── lessons/                     # 教学示例（墙段读取与 IFC 对照微课）
 ├── showcase/                    # 免下载原图的轻量化成品展示（case_001 + 对比图）
-├── data/                        # 数据目录说明（实际题包被 .gitignore 屏蔽）
-├── 开发003_项目拆解与参考调研.docx
-└── 开发003_同类型项目与参考调研.docx
+└── data/                        # 数据目录说明（实际题包被 .gitignore 屏蔽）
 ```
 
 ---

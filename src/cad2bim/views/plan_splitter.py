@@ -13,10 +13,12 @@ from __future__ import annotations
 
 import math
 import re
+from collections import defaultdict, deque
 
 from ezdxf import bbox as ezbbox
 
 from cad2bim.views.dxf_utils import (
+    decode_dxf_escapes,
     get_text_anchor_xy,
     get_text_content,
     is_grid_bubble_layer,
@@ -55,34 +57,79 @@ INT_TO_CN = {
 EXCLUDE_TITLE_KEYWORDS = ("总平面", "楼梯", "详图", "底层", "标准层", "索引", "节点", "大样", "说明", "目录")
 
 FLOOR_TOKEN = r"(?:首|一|二|三|四|五|六|七|八|九|十|[1-9]|10)"
+_FLOOR_TOKEN_EXT = (
+    r"(?:首|[二三四五六七八九]十[一二三四五六七八九]?|十[一二三四五六七八九]?|"
+    r"[一二三四五六七八九十]|[1-9]\d?)"
+)
+_BUILDING_PREFIX_RE = re.compile(
+    r"^(?:[A-Za-z0-9#\-]+(?:号楼|栋|座|楼|#)\s*|"
+    r"(?:主楼|裙房|副楼|辅楼|附楼|办公楼|住宅楼|综合楼|教学楼|宿舍楼|实验楼|商业楼|研发楼|厂房)\s*)"
+)
+_TRAILING_NOTE_RE = re.compile(r"\s*[\(（][^()（）]{1,8}[\)）]\s*$")
 RANGE_PLAN_RE = re.compile(
-    rf"^({FLOOR_TOKEN})\s*[~～至\-—到]\s*({FLOOR_TOKEN})\s*层\s*平面(?:布置)?图$"
+    rf"^({_FLOOR_TOKEN_EXT})\s*[~～至\-—到]\s*({_FLOOR_TOKEN_EXT})\s*层\s*(?:建筑)?平面(?:布置)?图$"
 )
 BASEMENT_PLAN_RE = re.compile(
-    r"^(?:负|地下)\s*(一|二|三|[123])\s*层\s*平面(?:布置)?图$"
+    r"^(?:负|地下)\s*(一|二|三|四|五|[1-5])\s*层\s*(?:建筑)?平面(?:布置)?图$"
 )
 SINGLE_PLAN_RE = re.compile(
-    rf"^({FLOOR_TOKEN})\s*层\s*平面(?:布置)?图$"
+    rf"^({_FLOOR_TOKEN_EXT})\s*层\s*(?:建筑)?平面(?:布置)?图$"
 )
 MECH_PLAN_RE = re.compile(
-    r"^(?:出屋面)?(?:电梯)?机房层\s*平面(?:布置)?图$"
+    r"^(?:出屋面)?(?:电梯)?机房层\s*(?:建筑)?平面(?:布置)?图$"
 )
 ROOF_PLAN_RE = re.compile(
-    r"^(?:屋顶层|屋面层|屋顶|顶层)\s*平面(?:布置)?图$"
+    r"^(?:屋顶层|屋面层|屋顶构架层|屋面构架层|屋顶|顶层)\s*(?:建筑)?平面(?:布置)?图$"
+)
+B_CODE_PLAN_RE = re.compile(
+    r"^(?:B|-)\s*([1-5])\s*[F层]?\s*(?:建筑)?平面(?:布置)?图$",
+    re.IGNORECASE,
+)
+F_RANGE_PLAN_RE = re.compile(
+    r"^F?\s*([1-9]\d?)\s*[~～至\-—到]\s*F?\s*([1-9]\d?)\s*F\s*(?:建筑)?平面(?:布置)?图$",
+    re.IGNORECASE,
+)
+F_SINGLE_PLAN_RE = re.compile(
+    r"^(?:F\s*([1-9]\d?)|([1-9]\d?)\s*F)\s*(?:建筑)?平面(?:布置)?图$",
+    re.IGNORECASE,
 )
 
 FRAME_INSERT_KEYWORDS = ("图框", "TK", "FRAME", "TLBK", "TITLE", "A0", "A1", "A2")
 TITLE_BLOCK_LAYER_KEYWORDS = ("TK", "PUB_TITLE")
 
 
-def _parse_floor_num(token: str) -> int | None:
+def _parse_floor_num_ext(token: str) -> int | None:
+    """解析 1–99 层阿拉伯或中文楼层数字（含 首、一..十、十一..十九、二十..九十九）。"""
+    if not token:
+        return None
     if token in CN_NUM_MAP:
         return CN_NUM_MAP[token]
     if token.isdigit():
         val = int(token)
-        if 1 <= val <= 10:
+        if 1 <= val <= 99:
             return val
+        return None
+    if token.startswith("十"):
+        ones = CN_NUM_MAP.get(token[1:])
+        if ones is not None and 1 <= ones <= 9:
+            return 10 + ones
+        return None
+    if "十" in token:
+        parts = token.split("十", 1)
+        tens = CN_NUM_MAP.get(parts[0])
+        if tens is None or not (2 <= tens <= 9):
+            return None
+        if parts[1] == "":
+            return tens * 10
+        ones = CN_NUM_MAP.get(parts[1])
+        if ones is not None and 1 <= ones <= 9:
+            return tens * 10 + ones
+        return None
     return None
+
+
+def _parse_floor_num(token: str) -> int | None:
+    return _parse_floor_num_ext(token)
 
 
 def _storey_sort_key(storey_id: str) -> int:
@@ -97,27 +144,7 @@ def _storey_sort_key(storey_id: str) -> int:
     return 50
 
 
-def parse_floor_plan_title(text: str) -> dict | None:
-    """
-    将 DXF 中的平面图标题文字解析为规范视图描述。
-
-    支持形态：
-    - 地下室：负一层平面图 / 地下一层平面图 -> B1
-    - 地上单层：首层/一层..十层 平面图/平面布置图 -> F1..F10
-    - 范围标准层：三~五层平面图 / 四~六层平面图 / 二至四层平面图 -> F3-F5
-    - 机房层：机房层平面图 / 电梯机房层平面图 -> M1 (is_roof=False)
-    - 屋顶层：屋顶层/屋面层/屋顶/顶层 平面图/平面布置图 -> RF (is_roof=True)
-    """
-    if not text:
-        return None
-    s = text.replace("\u3000", " ").replace("\r", " ").replace("\n", " ").strip()
-    # 去掉尾部可能附带的比例说明（如 "1:100"、"（1:100）"）
-    s = re.sub(r"[\s:：]*[\(（]?\s*1\s*[:：]\s*\d+\s*[\)）]?\s*$", "", s).strip()
-    if not s or len(s) > 20:
-        return None
-    if any(kw in s for kw in EXCLUDE_TITLE_KEYWORDS):
-        return None
-
+def _match_floor_plan_title_core(s: str, display_title: str) -> dict | None:
     m_base = BASEMENT_PLAN_RE.match(s)
     if m_base:
         n = _parse_floor_num(m_base.group(1))
@@ -128,9 +155,21 @@ def parse_floor_plan_title(text: str) -> dict | None:
                 "view_id": sid,
                 "storey_ids": [sid],
                 "storey_name": cn_name,
-                "title_text": s,
+                "title_text": display_title,
                 "is_roof": False,
             }
+
+    m_bcode = B_CODE_PLAN_RE.match(s)
+    if m_bcode:
+        n = int(m_bcode.group(1))
+        sid = f"B{n}"
+        return {
+            "view_id": sid,
+            "storey_ids": [sid],
+            "storey_name": f"负{n}层",
+            "title_text": display_title,
+            "is_roof": False,
+        }
 
     m_rng = RANGE_PLAN_RE.match(s)
     if m_rng:
@@ -143,7 +182,22 @@ def parse_floor_plan_title(text: str) -> dict | None:
                 "view_id": vid,
                 "storey_ids": sids,
                 "storey_name": f"{m_rng.group(1)}~{m_rng.group(2)}层",
-                "title_text": s,
+                "title_text": display_title,
+                "is_roof": False,
+            }
+
+    m_frng = F_RANGE_PLAN_RE.match(s)
+    if m_frng:
+        n1 = int(m_frng.group(1))
+        n2 = int(m_frng.group(2))
+        if 1 <= n1 < n2 <= 99:
+            sids = [f"F{k}" for k in range(n1, n2 + 1)]
+            vid = f"F{n1}-F{n2}"
+            return {
+                "view_id": vid,
+                "storey_ids": sids,
+                "storey_name": f"{n1}~{n2}层",
+                "title_text": display_title,
                 "is_roof": False,
             }
 
@@ -157,7 +211,21 @@ def parse_floor_plan_title(text: str) -> dict | None:
                 "view_id": sid,
                 "storey_ids": [sid],
                 "storey_name": sname,
-                "title_text": s,
+                "title_text": display_title,
+                "is_roof": False,
+            }
+
+    m_fsingle = F_SINGLE_PLAN_RE.match(s)
+    if m_fsingle:
+        n = int(m_fsingle.group(1) or m_fsingle.group(2))
+        if 1 <= n <= 99:
+            sid = f"F{n}"
+            sname = "首层" if n == 1 else INT_TO_CN.get(n, f"{n}层")
+            return {
+                "view_id": sid,
+                "storey_ids": [sid],
+                "storey_name": sname,
+                "title_text": display_title,
                 "is_roof": False,
             }
 
@@ -166,7 +234,7 @@ def parse_floor_plan_title(text: str) -> dict | None:
             "view_id": "M1",
             "storey_ids": ["M1"],
             "storey_name": "机房层",
-            "title_text": s,
+            "title_text": display_title,
             "is_roof": False,
         }
 
@@ -175,9 +243,48 @@ def parse_floor_plan_title(text: str) -> dict | None:
             "view_id": "RF",
             "storey_ids": ["RF"],
             "storey_name": "屋顶层",
-            "title_text": s,
+            "title_text": display_title,
             "is_roof": True,
         }
+
+    return None
+
+
+def parse_floor_plan_title(text: str) -> dict | None:
+    """
+    将 DXF 中的平面图标题文字解析为规范视图描述。
+
+    支持形态：
+    - 地下室：负一层平面图 / 地下一层建筑平面图 / B1平面图 -> B1
+    - 地上单层：首层/一层..99层/1F 平面图/建筑平面布置图 -> F1..F99
+    - 范围标准层：三~五层平面图 / 11~18层建筑平面图 / 3~5F平面图 -> F3-F5 / F11-F18
+    - 机房层：机房层平面图 / 电梯机房层建筑平面图 -> M1 (is_roof=False)
+    - 屋顶层：屋顶层/屋面层/屋顶构架层/屋顶/顶层 平面图/建筑平面布置图 -> RF (is_roof=True)
+    - 可选楼栋前缀（如 1#楼、A栋、主楼）与尾部括号分区注记（如 (A区)）
+    """
+    if not text:
+        return None
+    s = text.replace("\u3000", " ").replace("\r", " ").replace("\n", " ").strip()
+    # 去掉尾部可能附带的比例说明（如 "1:100"、"（1:100）"）
+    s = re.sub(r"[\s:：]*[\(（]?\s*1\s*[:：]\s*\d+\s*[\)）]?\s*$", "", s).strip()
+    if not s or len(s) > 36:
+        return None
+    if any(kw in s for kw in EXCLUDE_TITLE_KEYWORDS):
+        return None
+
+    candidates = [s]
+    s_no_note = _TRAILING_NOTE_RE.sub("", s).strip()
+    if s_no_note and s_no_note != s:
+        candidates.append(s_no_note)
+    for base in list(candidates):
+        stripped = _BUILDING_PREFIX_RE.sub("", base, count=1).strip()
+        if stripped and stripped != base and stripped not in candidates:
+            candidates.append(stripped)
+
+    for cand in candidates:
+        matched = _match_floor_plan_title_core(cand, s)
+        if matched is not None:
+            return matched
 
     return None
 
@@ -203,13 +310,15 @@ def _collect_candidate_frames(
     """从封闭 LWPOLYLINE 和图框 INSERT 双来源收集并去重候选图框。"""
     raw_frames: list[tuple[float, float, float, float, str]] = []
 
-    # 来源 A：封闭大矩形 LWPOLYLINE
+    # 来源 A：封闭大矩形 LWPOLYLINE（兼容首尾点重合 ≤ 10 mm 的未显式闭合矩形）
     for ent in msp.query("LWPOLYLINE"):
-        if not ent.closed:
-            continue
         pts = list(ent.get_points())
         if len(pts) < 4:
             continue
+        if not ent.closed:
+            p0, pn = pts[0], pts[-1]
+            if math.hypot(float(p0[0]) - float(pn[0]), float(p0[1]) - float(pn[1])) > 10.0:
+                continue
         xs = [float(p[0]) for p in pts]
         ys = [float(p[1]) for p in pts]
         x0, x1 = min(xs), max(xs)
@@ -311,6 +420,122 @@ def _split_multi_plan_frame(
         return sub_views
 
 
+def _attrib_anchor_xy(att) -> tuple[float, float]:
+    halign = int(att.dxf.get("halign", 0) or 0)
+    valign = int(att.dxf.get("valign", 0) or 0)
+    if (halign != 0 or valign != 0) and att.dxf.hasattr("align_point"):
+        ap = att.dxf.align_point
+        return (float(ap.x), float(ap.y))
+    if att.dxf.hasattr("insert"):
+        ins = att.dxf.insert
+        return (float(ins.x), float(ins.y))
+    return (0.0, 0.0)
+
+
+def _detect_views_by_grid_clusters(
+    grid_midpoints: list[tuple[float, float]],
+    grid_circles: list[tuple[float, float]],
+    titles: list[dict],
+    excl_hits: list[dict],
+    discipline: str,
+    min_grid_lines: int,
+    radius_mm: float = 12000.0,
+) -> dict[str, dict]:
+    """无图框裸排版兜底：对轴网图元做空间连通分量聚类，再向周边匹配平面图标题。"""
+    pts: list[tuple[float, float, int]] = [
+        (x, y, 0) for x, y in grid_midpoints
+    ] + [
+        (x, y, 1) for x, y in grid_circles
+    ]
+    if len(pts) < min_grid_lines:
+        return {}
+
+    cell = radius_mm
+    r2 = radius_mm * radius_mm
+    grid: dict[tuple[int, int], list[int]] = defaultdict(list)
+    for idx, (x, y, _) in enumerate(pts):
+        grid[(int(x // cell), int(y // cell))].append(idx)
+
+    visited = [False] * len(pts)
+    best_by_view: dict[str, dict] = {}
+    for start in range(len(pts)):
+        if visited[start]:
+            continue
+        visited[start] = True
+        queue = deque([start])
+        cluster: list[int] = []
+        while queue:
+            cur = queue.popleft()
+            cluster.append(cur)
+            cx, cy, _ = pts[cur]
+            bx, by = int(cx // cell), int(cy // cell)
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for nb in grid.get((bx + dx, by + dy), ()):
+                        if visited[nb]:
+                            continue
+                        nx, ny, _ = pts[nb]
+                        if (nx - cx) ** 2 + (ny - cy) ** 2 <= r2:
+                            visited[nb] = True
+                            queue.append(nb)
+
+        if len(cluster) < min_grid_lines:
+            continue
+        cxs = [pts[i][0] for i in cluster]
+        cys = [pts[i][1] for i in cluster]
+        sx0, sy0 = min(cxs) - 6000.0, min(cys) - 10000.0
+        sx1, sy1 = max(cxs) + 6000.0, max(cys) + 6000.0
+
+        if excl_hits and any(sx0 <= h["x"] <= sx1 and sy0 <= h["y"] <= sy1 for h in excl_hits):
+            continue
+        inside_raw = [t for t in titles if sx0 <= t["x"] <= sx1 and sy0 <= t["y"] <= sy1]
+        if not inside_raw:
+            continue
+        deduped = _dedupe_titles_in_frame(inside_raw)
+        if len(deduped) >= 4:
+            continue
+
+        if len(deduped) == 1:
+            candidates = [((sx0, sy0, sx1, sy1), deduped[0], False)]
+        else:
+            split = _split_multi_plan_frame((sx0, sy0, sx1, sy1), deduped)
+            if not split:
+                continue
+            candidates = [(sb, t, True) for sb, t in split]
+
+        for (vx0, vy0, vx1, vy1), t_info, is_split in candidates:
+            g_lines = sum(1 for gx, gy in grid_midpoints if vx0 <= gx <= vx1 and vy0 <= gy <= vy1)
+            g_circles = sum(1 for cx, cy in grid_circles if vx0 <= cx <= vx1 and vy0 <= cy <= vy1)
+            g_total = g_lines + g_circles
+            if g_total < min_grid_lines:
+                continue
+            vid = t_info["view_id"]
+            area = (vx1 - vx0) * (vy1 - vy0)
+            cand = {
+                "view_id": vid,
+                "storey_ids": list(t_info["storey_ids"]),
+                "storey_name": t_info["storey_name"],
+                "discipline": discipline,
+                "title_text": t_info["title_text"],
+                "is_roof": bool(t_info["is_roof"]),
+                "frame_layer": "GRID_CLUSTER_FALLBACK#split" if is_split else "GRID_CLUSTER_FALLBACK",
+                "bbox_mm": [round(vx0, 3), round(vy0, 3), round(vx1, 3), round(vy1, 3)],
+                "width_mm": round(vx1 - vx0, 1),
+                "height_mm": round(vy1 - vy0, 1),
+                "grid_line_count": g_lines,
+                "grid_circle_count": g_circles,
+                "_g_total": g_total,
+                "_area": area,
+                "_split": 1 if is_split else 0,
+            }
+            prev = best_by_view.get(vid)
+            key_new = (cand["_g_total"], -cand["_split"], cand["_area"])
+            if prev is None or key_new > (prev["_g_total"], -prev["_split"], prev["_area"]):
+                best_by_view[vid] = cand
+
+    return best_by_view
+
+
 def detect_floor_plan_views(
     doc,
     discipline: str = "arch",
@@ -333,12 +558,13 @@ def detect_floor_plan_views(
     # 1. 双来源提取候选图框
     unique_frames = _collect_candidate_frames(msp, min_frame_w_mm, min_frame_h_mm)
 
-    # 2. 收集全部楼层平面图标题文本（以及排除关键词命中的图内短标题）
+    # 2. 收集全部楼层平面图标题文本（含图签 INSERT.attribs）及排除关键词命中的图内短标题
     excl_kws = [str(k).strip() for k in (exclusion_keywords or []) if str(k).strip()]
     titles: list[dict] = []
+    seen_titles: set[tuple[str, float, float]] = set()
     excl_hits: list[dict] = []
-    for ent in msp.query("TEXT MTEXT"):
-        txt = get_text_content(ent)
+
+    def _record_title_text(txt: str, tx: float, ty: float, layer: str, height: float) -> None:
         if excl_kws and txt and len(txt) <= 32:
             matched_kw = next((kw for kw in excl_kws if kw in txt), None)
             if (
@@ -346,19 +572,40 @@ def detect_floor_plan_views(
                 and any(tag in txt for tag in ("平面", "详图", "大样", "布置图", "工艺图"))
                 and not any(sk in txt for sk in ("说明", "接至", "排至", "参见", "详见"))
             ):
-                tx, ty = get_text_anchor_xy(ent)
                 excl_hits.append({"text": txt, "keyword": matched_kw, "x": tx, "y": ty})
         parsed = parse_floor_plan_title(txt)
         if parsed is None:
-            continue
-        tx, ty = get_text_anchor_xy(ent)
+            return
+        dedupe_key = (parsed["view_id"], round(tx, 1), round(ty, 1))
+        if dedupe_key in seen_titles:
+            return
+        seen_titles.add(dedupe_key)
         titles.append({
             **parsed,
             "x": tx,
             "y": ty,
-            "layer": ent.dxf.layer,
-            "height": _text_height(ent),
+            "layer": layer,
+            "height": height,
         })
+
+    for ent in msp.query("TEXT MTEXT"):
+        txt = get_text_content(ent)
+        tx, ty = get_text_anchor_xy(ent)
+        _record_title_text(txt, tx, ty, ent.dxf.layer, _text_height(ent))
+
+    for ins in msp.query("INSERT"):
+        try:
+            attribs = list(ins.attribs)
+        except Exception:
+            continue
+        for att in attribs:
+            raw = decode_dxf_escapes(att.dxf.get("text", "") or "")
+            txt = raw.replace("\r", " ").replace("\n", " ").strip()
+            if not txt:
+                continue
+            tx, ty = _attrib_anchor_xy(att)
+            ht = float(att.dxf.get("height", 0.0) or 0.0)
+            _record_title_text(txt, tx, ty, att.dxf.layer, ht)
 
     # 3. 展开轴网块后收集长轴线中点与轴号圆心
     grid_midpoints: list[tuple[float, float]] = []
@@ -442,6 +689,17 @@ def detect_floor_plan_views(
             key_new = (cand["_g_total"], -cand["_split"], cand["_area"])
             if prev is None or key_new > (prev["_g_total"], -prev["_split"], prev["_area"]):
                 best_by_view[vid] = cand
+
+    # 5. 无图框兜底：仅在图框法零命中时启用轴网空间聚类分幅
+    if not best_by_view:
+        best_by_view = _detect_views_by_grid_clusters(
+            grid_midpoints=grid_midpoints,
+            grid_circles=grid_circles,
+            titles=titles,
+            excl_hits=excl_hits,
+            discipline=discipline,
+            min_grid_lines=min_grid_lines,
+        )
 
     result = sorted(
         best_by_view.values(),

@@ -34,6 +34,7 @@ from cad2bim.adapters.codex_bridge import (
     EVIDENCE_TIER_T3,
     apply_evidence_policy,
     audit_batch_with_p08,
+    audit_frame_structure_consistency,
     extract_codex_levels_and_exclusions,
     normalize_provenance_for_p08,
     run_case_decisions,
@@ -523,6 +524,59 @@ def _resolve_storey_elevations(
     return storeys, storey_elev_map
 
 
+def _backfill_struct_elevs_from_plans(
+    storey_elev_map: dict[str, dict],
+    struct_plan_elevs_mm: dict[str, float],
+    *,
+    struct_fill_to_arch: bool = False,
+) -> list[str]:
+    """
+    仅对 Codex 双轨标高缺值层（struct_level_fallback=True）且已通过 P07 对齐的
+    梁/板图标题提供一致显式标高时补齐 `struct_top_z_mm`，不覆盖已有实测值。
+    """
+    if not storey_elev_map or not struct_plan_elevs_mm:
+        return []
+    updated: list[str] = []
+    for sid, z_val in struct_plan_elevs_mm.items():
+        em = storey_elev_map.get(sid)
+        if not em or not em.get("struct_level_fallback"):
+            continue
+        raw_z = float(z_val)
+        arch_z = float(em.get("arch_finish_z_mm", em.get("z_bottom_mm", 0.0)))
+        fill_applied = False
+        if struct_fill_to_arch and raw_z < arch_z:
+            eff_z = arch_z
+            fill_applied = True
+        else:
+            eff_z = raw_z
+        em["raw_struct_top_z_mm"] = raw_z
+        em["struct_top_z_mm"] = eff_z
+        em["struct_fill_to_arch_applied"] = fill_applied
+        em["struct_level_fallback"] = False
+        em["struct_level_source"] = "struct_plan_title"
+        em["level_drop_mm"] = round(arch_z - eff_z, 2)
+        em["dual_level_status"] = "结构图标题补齐"
+        updated.append(sid)
+
+    if updated:
+        updated_set = set(updated)
+        ordered = sorted(
+            [s for s in storey_elev_map if s != "RF"],
+            key=lambda s: float(storey_elev_map[s]["z_bottom_mm"]),
+        )
+        for i in range(len(ordered) - 1):
+            cur_sid, nxt_sid = ordered[i], ordered[i + 1]
+            if nxt_sid in updated_set:
+                nxt_em = storey_elev_map[nxt_sid]
+                cur_em = storey_elev_map[cur_sid]
+                cur_em["struct_next_top_z_mm"] = float(nxt_em["struct_top_z_mm"])
+                cur_em["struct_next_level_fallback"] = False
+                if cur_em.get("cap_storey_id") == nxt_sid:
+                    cur_em["cap_struct_top_z_mm"] = float(nxt_em["struct_top_z_mm"])
+                    cur_em["cap_struct_level_fallback"] = False
+    return updated
+
+
 def _build_main_building_envelope(
     f1_frame: dict | None,
     walls_by_storey: dict[str, list[dict]],
@@ -577,20 +631,20 @@ def _is_roof_line_layer(layer_name: str) -> bool:
     ) and not any(s in layer_name for s in ("标注", "文字", "填充", "排水", "坡度", "找坡"))
 
 
-def _extract_roof_skeleton_lines(
+def _extract_roof_skeleton_lines_with_handles(
     doc_arch,
     views: list[dict],
     frames: dict[str, dict],
-) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+) -> tuple[list[tuple[tuple[float, float], tuple[float, float]]], list[str]]:
     """
-    从已对齐的屋顶平面图（`is_roof=True` 或 `view_id == 'RF'`）提取屋面坡线/屋脊/檐口 `LINE` 骨架，
-    返回全局坐标系下的线段列表 `[((x1, y1), (x2, y2)), ...]`（过滤 <300 mm 短线）。
+    从已对齐的屋顶平面图（`is_roof=True` 或 `view_id == 'RF'`）提取屋面坡线/屋脊/檐口 `LINE` 骨架与真实句柄。
     """
     roof_views = [v for v in views if (v.get("is_roof") or v.get("view_id") == "RF") and v["view_id"] in frames]
     if not roof_views:
-        return []
+        return [], []
 
     out_segs: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    out_handles: list[str] = []
     for rv in roof_views:
         x0, y0, x1, y1 = rv["bbox_mm"]
         mat = frames[rv["view_id"]]["transform_2d"]
@@ -605,7 +659,51 @@ def _extract_roof_skeleton_lines(
             gb = apply_transform_2d((float(t.x), float(t.y)), mat)
             if math.hypot(gb[0] - ga[0], gb[1] - ga[1]) >= 300.0:
                 out_segs.append(((float(ga[0]), float(ga[1])), (float(gb[0]), float(gb[1]))))
-    return out_segs
+                raw_h = ent.dxf.get("handle", None)
+                out_handles.append(str(raw_h).strip() if (raw_h is not None and str(raw_h).strip()) else "")
+    return out_segs, out_handles
+
+
+def _extract_roof_skeleton_lines(
+    doc_arch,
+    views: list[dict],
+    frames: dict[str, dict],
+) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+    """
+    从已对齐的屋顶平面图（`is_roof=True` 或 `view_id == 'RF'`）提取屋面坡线/屋脊/檐口 `LINE` 骨架，
+    返回全局坐标系下的线段列表 `[((x1, y1), (x2, y2)), ...]`（过滤 <300 mm 短线）。
+    """
+    segs, _ = _extract_roof_skeleton_lines_with_handles(doc_arch, views, frames)
+    return segs
+
+
+def _extract_void_texts_by_storey(
+    doc_arch,
+    views: list[dict],
+    frames: dict[str, dict],
+) -> dict[str, list[tuple[float, float, str]]]:
+    """从各层已对齐建筑平面图收集明确洞口/中庭/挑空文字（仅用于楼板正证据留洞判定）。"""
+    void_kws = ("洞", "挑空", "上空", "天井", "中庭", "采光井", "板洞", "电梯井")
+    out: dict[str, list[tuple[float, float, str]]] = {}
+    for v in views:
+        vid = v["view_id"]
+        if vid not in frames or v.get("is_roof") or vid == "RF":
+            continue
+        x0, y0, x1, y1 = v["bbox_mm"]
+        mat = frames[vid]["transform_2d"]
+        sids = list(v.get("storey_ids", [vid]))
+        for ent in doc_arch.modelspace().query("TEXT MTEXT"):
+            tx, ty = get_text_anchor_xy(ent)
+            if not (x0 <= tx <= x1 and y0 <= ty <= y1):
+                continue
+            txt = get_text_content(ent).strip()
+            if not txt or len(txt) > 16:
+                continue
+            if any(kw in txt for kw in void_kws):
+                gx, gy = apply_transform_2d((tx, ty), mat)
+                for sid in sids:
+                    out.setdefault(sid, []).append((float(gx), float(gy), txt))
+    return out
 
 
 def _extract_roof_spot_elevations(
@@ -982,6 +1080,10 @@ def run_pipeline_v01(
         doc_struct, f1_frame, storeys, spec, exclusion_keywords=exclusion_keywords
     )
     held_items.extend(struct_info.get("held_views") or [])
+    struct_plan_elevs_mm = struct_info.get("struct_plan_elevs_mm") or {}
+    backfilled_struct_sids = _backfill_struct_elevs_from_plans(
+        storey_elev_map, struct_plan_elevs_mm, struct_fill_to_arch=struct_fill_to_arch
+    )
     _write_json(odir / "struct_views.json", {
         "beam_plans": [
             {"view_id": p["view_id"], "target_storey_ids": p["target_storey_ids"], "titles": p["titles"][:3]}
@@ -995,6 +1097,8 @@ def run_pipeline_v01(
             {"view_id": p["view_id"], "titles": p["titles"][:3]}
             for p in struct_info["foundation_plans"]
         ],
+        "struct_plan_elevs_mm": struct_plan_elevs_mm,
+        "backfilled_struct_sids": backfilled_struct_sids,
         "default_slab_thickness_mm": struct_info["default_slab_thickness_mm"],
         "foundation_top_z_mm": struct_info.get("foundation_top_z_mm"),
         "is_raft_foundation": struct_info.get("is_raft_foundation", False),
@@ -1096,7 +1200,8 @@ def run_pipeline_v01(
     )
     top_eave_z = float(storey_elev_map[col_non_roof_sids[-1]]["z_top_mm"]) if col_non_roof_sids else 0.0
     roof_spot_pts = _extract_roof_spot_elevations(doc_arch, views, frames, top_eave_z)
-    roof_lines = _extract_roof_skeleton_lines(doc_arch, views, frames)
+    roof_lines, roof_line_handles = _extract_roof_skeleton_lines_with_handles(doc_arch, views, frames)
+    void_texts_by_storey = _extract_void_texts_by_storey(doc_arch, views, frames)
     is_pitched_roof = _is_pitched_roof_building(
         doc_arch, doc_struct, views, roof_spot_pts, top_eave_z, roof_lines_mm=roof_lines
     )
@@ -1141,6 +1246,9 @@ def run_pipeline_v01(
         is_pitched_roof=is_pitched_roof,
         top_eave_z_mm=top_eave_z,
         roof_lines_mm=(roof_lines if is_pitched_roof else []),
+        roof_line_handles=(roof_line_handles if is_pitched_roof else []),
+        void_texts_by_storey=void_texts_by_storey,
+        decisions_res=decisions_res,
         allow_auto_pad_footing=allow_heuristic_footing,
         allow_delaunay_fallback=False,
         strict_pitched_roof=True,
@@ -1178,6 +1286,9 @@ def run_pipeline_v01(
     p08_audit = audit_batch_with_p08(exported_elements, storeys)
     p08_audit["rebound_opening_hosts"] = rebound_hosts
     p08_audit["rebound_railing_hosts"] = rebound_rail_hosts
+    frame_structure_audit = audit_frame_structure_consistency(
+        columns_by_storey, beams_by_storey, all_slabs, storeys
+    )
 
     _write_json(odir / "held.json", {
         "case_id": case_id,
@@ -1248,6 +1359,7 @@ def run_pipeline_v01(
         "dual_levels_status": codex_ctx["status"],
         "dual_levels_summary": dual_levels_summary,
         "alignment_gate_summary": alignment_summary,
+        "frame_structure_audit": frame_structure_audit,
         "decisions_applied": decisions_applied,
     }
     _write_json(odir / "anti_hallucination_report.json", anti_hallucination_report)
@@ -1295,6 +1407,7 @@ def run_pipeline_v01(
         "elevation_source": elevation_source,
         "dual_levels_status": codex_ctx["status"],
         "alignment_summary": alignment_summary,
+        "frame_structure_audit": frame_structure_audit,
         "category_counts": category_counts,
         "f1_origin_dxf_mm": frames.get("F1", {}).get("origin_dxf_mm"),
         "f1_spacing_checks": frames.get("F1", {}).get("spacing_checks", []),

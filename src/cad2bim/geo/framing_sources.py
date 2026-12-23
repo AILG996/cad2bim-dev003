@@ -14,11 +14,12 @@ from cad2bim.p02 import load
 
 
 class DrawingSet:
-    def __init__(self, report, cid, sid):
+    def __init__(self, report, cid, sid, *, allow_xy_only=False):
         report = report.resolve()
         r = load(report)
         self.cid = cid
         self.sid = sid
+        self.allow_xy_only = allow_xy_only
         self.key = r["pack_id"] + ":" + cid
         require(
             report.name == "report.json"
@@ -32,7 +33,10 @@ class DrawingSet:
         self.fr = load(folder / "frames.json")
         self.lv = load(folder / "elevations.json")
         self.floor = one((f for f in self.lv["floors"] if f["storey_id"] == sid), "楼层")
-        require(not self.floor["issues"] and self.floor["struct_top_z_mm"] is not None, "标高未就绪")
+        if allow_xy_only and sid == "F1":
+            require(self.floor.get("arch_finish_z_mm") is not None, "首层建筑完成面标高未就绪")
+        else:
+            require(not self.floor["issues"] and self.floor["struct_top_z_mm"] is not None, "标高未就绪")
         for d in [self.fr, self.lv]:
             require(
                 d["version"] == r["version"]
@@ -80,7 +84,10 @@ class DrawingSet:
             ),
             "同层视图 " + title,
         )
-        require(pair["xy_status"] == "通过" and pair["ready_3d"], "P07 配准暂缓")
+        require(
+            pair["xy_status"] == "通过" and (pair["ready_3d"] or (self.allow_xy_only and self.sid == "F1")),
+            "P07 配准暂缓",
+        )
         vid = pair[discipline]
         v = self.fr["views"][vid]
         matrix = pair["struct_to_global" if discipline == "structure" else "arch_to_global"]
@@ -125,6 +132,76 @@ class DrawingSet:
             top=self.floor["struct_top_z_mm"],
             axes=axes_for(grid, cross),
             title=v["title"],
+        )
+        return rows, ctx
+
+    def view_by_sheet(self, sheet_number, discipline="structure"):
+        """用于无建筑图配对的结构层（如闷顶层 GS-13/GS-21），按 P06 全部命名交点对齐至全局原点。"""
+        data = self.roots["p04"] / discipline / "flat_geometry.json"
+        index = load(self.roots["p05"] / discipline / "views.json")
+        grids = load(self.roots["p06"] / discipline / "grids.json")
+        require(
+            Path(index["source"]).resolve() == data.resolve()
+            and grids["p05_run"] == self.fr["p05_run"]
+            and all(
+                t["case_key"] == self.key and t["unit"] == "mm" and t["p04_run"] == self.fr["p04_run"]
+                for t in (index, grids)
+            ),
+            "图纸来源不符",
+        )
+        frame = one(
+            (t for t in index["views"] if t["sheet_number"] == sheet_number and not t["exclusion"]),
+            "图框 " + sheet_number,
+        )
+        vid = frame["view_id"]
+        grid = one((t for t in grids["views"] if t["view_id"] == vid and not t["hold_reason"]), "轴网 " + sheet_number)
+        require(frame["bbox_mm"] == grid["bbox_mm"], "图框不一致 " + sheet_number)
+        cross = one((t for t in grid["intersections"] if t["labels"] == self.spec["origin_axes"]), "原点 " + sheet_number)
+        ox, oy = cross["point_mm"]
+        matrix = [[1.0, 0.0, -ox], [0.0, 1.0, -oy], [0.0, 0.0, 1.0]]
+        verify_transform(matrix)
+        # 交叉核对同名主轴交点与参考已配准楼层（若存在）的一致性。
+        ref_pairs = [p for p in self.fr["pairs"] if p["ready_3d"] and p["xy_status"] == "通过"]
+        if ref_pairs:
+            ref_pair = ref_pairs[0]
+            ref_grid = one(
+                (t for t in grids["views"] if t["view_id"] == ref_pair[discipline]),
+                "参考轴网",
+            )
+            ref_map = {
+                tuple(q["labels"]): transform(ref_pair["struct_to_global" if discipline == "structure" else "arch_to_global"], q["point_mm"])
+                for q in ref_grid["intersections"]
+            }
+            shared = [q for q in grid["intersections"] if tuple(q["labels"]) in ref_map]
+            require(len(shared) >= 6, "同名主轴交点不足 " + sheet_number)
+            for q in shared:
+                got = transform(matrix, q["point_mm"])
+                want = ref_map[tuple(q["labels"])]
+                require(
+                    ((got[0] - want[0]) ** 2 + (got[1] - want[1]) ** 2) ** 0.5 <= 0.01,
+                    "辅助对齐轴网超差 " + sheet_number,
+                )
+        if discipline not in self.cache:
+            self.cache[discipline] = load(data)
+        x, y, u, w = frame["bbox_mm"]
+        rows = []
+        for e in self.cache[discipline]:
+            if x <= e["bbox_mm"][0] <= u and y <= e["bbox_mm"][1] <= w:
+                rows.append(
+                    dict(
+                        e,
+                        at=transform(matrix, e.get("anchor_mm", e["bbox_mm"])),
+                        paths=[[transform(matrix, q) for q in path] for path in e["paths_mm"]],
+                    )
+                )
+        ctx = dict(
+            sid=self.sid,
+            view=vid,
+            sheet=frame["sheet_number"],
+            pair=f"{self.sid}-GRID-{sheet_number}",
+            top=self.floor["struct_top_z_mm"],
+            axes=axes_for(grid, cross),
+            title=frame["title"],
         )
         return rows, ctx
 

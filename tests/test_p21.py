@@ -134,9 +134,13 @@ def test_handoff_batches_and_steps():
 
 
 def test_gaps_details():
-    cases = [dict(case_key="sample:001", case_id="001")]
-    checks = [dict(case_key="sample:001", checked=3, ok=True, errors=[])]
-    _, _, gaps, _, _, _ = build(cases, reports(), downstream(), p20(), checks)
+    cases = [dict(case_key=f"sample:00{i}", case_id=f"00{i}") for i in range(1, 6)]
+    checks = [dict(case_key=c["case_key"], checked=3, ok=True, errors=[]) for c in cases]
+    rep = reports()
+    rep["P01"]["cases"] = cases
+    for number in range(2, 8):
+        rep[f"P0{number}"]["complete_cases"] = [c["case_key"] for c in cases]
+    _, _, gaps, _, _, _ = build(cases, rep, downstream(), p20(), checks)
     by = {row["id"]: row for row in gaps}
     assert by["G1"]["count"] == 45 and by["G1"]["kind"] == "漏建"
     assert by["G2"]["count"] == 4

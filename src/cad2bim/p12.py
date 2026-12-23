@@ -22,13 +22,17 @@ from cad2bim.p02 import load, dump, embedded
 PLAN = Path("artifacts/decisions/sample/development/20261220-175428-505434/plan.json")
 
 
-def pipeline(folder, items, refs, root, worker, report=None, cid=None):
+def pipeline(folder, items, refs, root, worker, report=None, cid=None, *, sliver_tol_mm=0.0):
     folder.mkdir(parents=True)
     require(items and len(items) == len(refs), "无可交付构件或缺少预期")
     shapes = [Polygon(e["profile_mm"], e["holes_mm"]) for e in items]
     for i, a in enumerate(shapes):
         for j, b in enumerate(shapes[:i]):
-            require(a.intersection(b).area < 0.01, "同层梁板轮廓重叠")
+            inter = a.intersection(b)
+            if inter.area >= 0.01:
+                depth = (2.0 * inter.area / inter.length) if inter.length > 0 else inter.area
+                if sliver_tol_mm <= 0.0 or depth > sliver_tol_mm:
+                    raise ValueError(f"同层梁板轮廓重叠 ({inter.area:.2f} mm², 贯入 {depth:.4f} mm)")
     doc = dict(unit="mm", elements=items)
     if cid:
         doc["case_id"] = cid
@@ -56,7 +60,7 @@ def pipeline(folder, items, refs, root, worker, report=None, cid=None):
         require(
             link["element_id"] == e["element_id"] and link["provenance"] == e["provenance"], "来源链不一致"
         )
-        checks.append(verify_slice(e, ref, obj))
+        checks.append(verify_slice(e, ref, obj, max_shift_mm=(sliver_tol_mm if sliver_tol_mm > 0 else None)))
     dump(folder / "sections.json", checks)
     return dict(
         p08=str(p8),
@@ -165,6 +169,80 @@ def sample_frame(p11, report):
             and len(e["text"]) < 30
             and e["text"].startswith("%%")
         ],
+        held=held,
+        voids=skip,
+        sheets=[bc, sc],
+        beam_note=height_note["text"],
+        slab_note=default_note["text"],
+    )
+    return b + s, refs, evidence, ds.cid
+
+
+def sample_frame_storey(
+    report,
+    cid,
+    sid,
+    support_p11,
+    *,
+    sheet_slab=None,
+    sheet_beam=None,
+    use_grid_alignment=False,
+    support_drop_hatch=False,
+    allow_wkl=False,
+    allow_width_change=False,
+    prefer_matching_column_block=False,
+):
+    """按显式支座 P11 批次与指定结构图框提取任意已具备标高楼层的梁板（如 F2、F3、ATTIC）。"""
+    support_p11 = Path(support_p11).resolve()
+    saved = load(support_p11 / "report.json")
+    require(saved["version"] == "P11.1" and saved["ok"] and saved["run_id"] == support_p11.name, "支座 P11 批次无效")
+    ds = DrawingSet(report, cid, sid)
+    require(ds.hashes["struct_dxf"] == saved["sha256"], "支座 P11 结构图不一致")
+    cols = load(support_p11 / "batch/parts_columns.json")["elements"]
+    checks = load(support_p11 / "batch/edge_checks.json")
+    require(
+        cols == load(Path(saved["batch"]["p08"]) / "canonical_elements.json")
+        and len(cols) == len(checks) == saved["accepted"]
+        and all(
+            e["element_id"] == t["element_id"] and t["max_error_mm"] <= 0.01 for e, t in zip(cols, checks)
+        ),
+        "支座 P11 未放行的柱不得作支座",
+    )
+    if use_grid_alignment:
+        require(sheet_slab and sheet_beam, "辅助对齐需显式指定板图与梁图号")
+        sr, sc = ds.view_by_sheet(sheet_slab)
+        br, bc = ds.view_by_sheet(sheet_beam)
+    else:
+        slab_titles = {"F2": "二层结构平面布置图", "F3": "三层结构平面布置图"}
+        beam_titles = {"F2": "二层梁配筋图", "F3": "三层梁配筋图"}
+        sr, sc = ds.view(slab_titles.get(sid, "结构平面布置图"))
+        br, bc = ds.view(beam_titles.get(sid, "梁配筋图"))
+    sr = drawing_roles(sr, cols, prefer_matching_column_block=prefer_matching_column_block)
+    br = drawing_roles(br, cols, prefer_matching_column_block=prefer_matching_column_block)
+    for context in (sc, bc):
+        context["z_source"] = one(
+            (
+                t["source"]
+                for t in ds.floor["sources"]["struct_top_z_mm"]
+                if t["source"]["sheet_number"] == context["sheet"] and t["mm"] == context["top"]
+            ),
+            "结构层标高 " + context["sheet"],
+        )
+    s, skip, zones = slabs(sr, sc, support_drop_hatch=support_drop_hatch, snap_tol=1e-6)
+    b, held = beams(br, cols, bc, zones, allow_wkl=allow_wkl, allow_width_change=allow_width_change)
+    height_note = one((e for e in br if "楼面梁顶标高Hs" in e.get("text", "")), "梁顶规则")
+    default_note = one((e for e in sr if "板面标高均为结构基准楼面标高" in e.get("text", "")), "板顶规则")
+    for e in b + s:
+        e["provenance"]["level_note"] = (height_note if e["category"] == "beam" else default_note)["id"]
+    doc = ezdxf.readfile(ds.dxf)
+    refs = raw_expectations(doc, b, bc) + raw_expectations(doc, s, sc)
+    evidence = dict(
+        storey_id=sid,
+        support_p11=str(support_p11),
+        support_storey=saved["storey_id"],
+        support_count=len(cols),
+        use_grid_alignment=use_grid_alignment,
+        columns=[dict(id=e["element_id"], ring=e["profile_mm"]) for e in cols],
         held=held,
         voids=skip,
         sheets=[bc, sc],

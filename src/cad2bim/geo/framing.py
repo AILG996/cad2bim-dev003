@@ -18,8 +18,9 @@ def section(text):
     return (w, h) if 100 <= w <= 1200 and 150 <= h <= 3000 else None
 
 
-def beam_mark(text):
-    m = re.fullmatch(r"(KL\d+)\((\d+)([AB]?)\)\s*(.+)", text.strip())
+def beam_mark(text, *, allow_wkl=False):
+    pattern = r"(W?KL\d+)\((\d+)([AB]?)\)\s*(.+)" if allow_wkl else r"(KL\d+)\((\d+)([AB]?)\)\s*(.+)"
+    m = re.fullmatch(pattern, text.strip())
     if m and section(m[4]) and int(m[2]) > 0:
         return m[1], int(m[2]), m[3], section(m[4])
     return None
@@ -73,16 +74,16 @@ def beam_polygon(a, b, w):
     return LineString([a, b]).buffer(w / 2, cap_style="flat")
 
 
-def span_section(default, local):
+def span_section(default, local, *, allow_width_change=False):
     require(len(local) <= 1, "同跨有多个规格")
     if not local:
         return default
     spec = section(local[0]["text"])
-    require(spec and spec[0] == default[0], "原位宽度与梁边不符")
+    require(spec and (allow_width_change or spec[0] == default[0]), "原位宽度与梁边不符")
     return spec
 
 
-def drawing_roles(rows, columns):
+def drawing_roles(rows, columns, *, prefer_matching_column_block=False):
     """图层改名时，用柱轴、成组矩形和双向梁边的接触关系还原结构图块。"""
     groups: dict[tuple, list] = {}
     for r in rows:
@@ -91,7 +92,8 @@ def drawing_roles(rows, columns):
     anchors = [Point(c["axis_point_mm"]) for c in columns]
     roles = {}
     supports = []
-    for members in groups.values():
+    col_groups = []
+    for path_key, members in groups.items():
         rects = []
         for r in members:
             if r["type"] != "LWPOLYLINE" or not r.get("closed") or len(r["paths"][0]) < 4:
@@ -104,10 +106,25 @@ def drawing_roles(rows, columns):
                 and sum(p.contains(a) for a in anchors) <= 1
             ):
                 rects.append((r["id"], p))
-        if sum(any(p.contains(a) for _, p in rects) for a in anchors) >= 2:
-            for rid, p in rects:
-                roles[rid] = "COLU"
-                supports.append(p.boundary)
+        hits = sum(any(p.contains(a) for _, p in rects) for a in anchors)
+        if hits >= 2:
+            col_groups.append((path_key, hits, len(rects), rects))
+    if prefer_matching_column_block and len(col_groups) > 1:
+        # 优先选取与本层支座柱匹配最完整且矩形数最接近的柱块（如 GS-12 中区分 F2 下柱与 F3 上柱）。
+        col_groups.sort(key=lambda item: (-item[1], abs(item[2] - len(columns)), item[0]))
+        best_hits = col_groups[0][1]
+        best_exact = [g for g in col_groups if g[1] == best_hits]
+        chosen = best_exact[:1]
+        # 记录被排除的上层柱块为 COLU_UPPER，防止梁上柱混入下层支座面
+        for _, _, _, rects in col_groups:
+            if all(rects is not c[3] for c in chosen):
+                for rid, _ in rects:
+                    roles[rid] = "COLU_UPPER"
+        col_groups = chosen
+    for _, _, _, rects in col_groups:
+        for rid, p in rects:
+            roles[rid] = "COLU"
+            supports.append(p.boundary)
     if supports:
         network = unary_union(supports)
         for members in groups.values():
@@ -216,18 +233,18 @@ def leader_axis(label, leaders, k):
     return one(hits, "梁编号引线")
 
 
-def beams(rows, columns, ctx, hold_zones=()):
+def beams(rows, columns, ctx, hold_zones=(), *, allow_wkl=False, allow_width_change=False):
     supports = support_faces(rows, columns)
     edges = beam_edges(rows)
     leaders = [
         e for e in rows if e["type"] == "LINE" and e.get("role", e["layer"]) not in ("BEAM", "BEAM_CON")
     ]
-    labels = [e for e in rows if e["type"] == "TEXT" and beam_mark(e["text"])]
+    labels = [e for e in rows if e["type"] == "TEXT" and beam_mark(e["text"], allow_wkl=allow_wkl)]
     locals_ = [e for e in rows if e["type"] == "TEXT" and section(e["text"])]
     out = []
     held = []
     for label in labels:
-        mark, count, tail, spec = beam_mark(label["text"])
+        mark, count, tail, spec = beam_mark(label["text"], allow_wkl=allow_wkl)
         k = int(abs(math.sin(label["rotation_rad"])) > 0.99)
         try:
             axis, leader = leader_axis(label, leaders, k)
@@ -248,7 +265,6 @@ def beams(rows, columns, ctx, hold_zones=()):
             try:
                 require(left[3] and right[3], "缺 P11 支座身份")
                 require(b > a, "支座范围重叠")
-                ids = pair_edges(edges, k, axis, spec[0], a, b)
                 local = [
                     e
                     for e in locals_
@@ -256,8 +272,31 @@ def beams(rows, columns, ctx, hold_zones=()):
                     and a < e["at"][k] < b
                     and abs(e["at"][1 - k] - axis) < 950
                 ]
-                w, h = span_section(spec, local)
-                ends = [[axis, t] if k else [t, axis] for t in (a, b)]
+                w, h = span_section(spec, local, allow_width_change=allow_width_change)
+                span_axis = axis
+                try:
+                    ids = pair_edges(edges, k, axis, w, a, b)
+                except ValueError:
+                    if not (allow_width_change and w != spec[0]):
+                        raise
+                    # 变宽跨允许中心线随实际原位平行梁边偏移（须唯一且严格相距 w）。
+                    cand_low = sorted(
+                        {
+                            round(y, 6)
+                            for d, y, lo, hi, _ in edges
+                            if d == k and min(hi, b) - max(lo, a) > EPS and abs(y - (axis - spec[0] / 2)) <= max(w, spec[0])
+                        }
+                    )
+                    matched_axes = []
+                    for low in cand_low:
+                        try:
+                            pair_ids = pair_edges(edges, k, low + w / 2, w, a, b)
+                            matched_axes.append((low + w / 2, pair_ids))
+                        except ValueError:
+                            continue
+                    matched_axis, ids = one(matched_axes, "变宽梁边")
+                    span_axis = matched_axis
+                ends = [[span_axis, t] if k else [t, span_axis] for t in (a, b)]
                 poly = beam_polygon(ends[0], ends[1], w)
                 require(
                     not any(poly.intersection(z).length > EPS for z in hold_zones),
@@ -303,7 +342,7 @@ def cut_holes(face, holes):
     return face.difference(unary_union(seen)) if seen else face
 
 
-def floor_faces(rows):
+def floor_faces(rows, *, snap_tol=EPS):
     lines = [
         (r["id"], LineString(r["paths"][0]))
         for r in rows
@@ -315,8 +354,8 @@ def floor_faces(rows):
         if r.get("role", r["layer"]) == "COLU" and r.get("closed")
     ]
     require(lines and cols, "缺梁柱边界")
-    cols = [(k, set_precision(p, EPS)) for k, p in cols]
-    lines = [(k, set_precision(p, EPS)) for k, p in lines]
+    cols = [(k, set_precision(p, snap_tol)) for k, p in cols]
+    lines = [(k, set_precision(p, snap_tol)) for k, p in lines]
     network = unary_union([p for _, p in lines] + [unary_union([p for _, p in cols]).boundary])
     faces = []
     for geom in polygonize(network):
@@ -331,15 +370,46 @@ def floor_faces(rows):
     return sorted(faces, key=lambda t: t[0].bounds)
 
 
-def slabs(rows, ctx):
+def _drop_hatch_zones(rows):
+    """解析图例中的 Hs-Δ 降板填充规则及对应闭合填充多边形（如 GS-12 的 ANSI31 / 0S-S-HATCH）。"""
+    note = next(
+        (
+            r
+            for r in rows
+            if r["type"] == "TEXT" and re.search(r"板顶标高为Hs-([0-9.]+)", r.get("text", ""))
+        ),
+        None,
+    )
+    if note is None:
+        return []
+    m = re.search(r"板顶标高为Hs-([0-9.]+)", note["text"])
+    drop_mm = round(float(m.group(1)) * 1000, 6)
+    if drop_mm <= 0:
+        return []
+    # 只采纳 0S-S-HATCH 图层且带闭合直边边界的填充区域（避免把墙柱填充误当降板）。
+    result = []
+    for e in rows:
+        if e["type"] != "HATCH" or e.get("layer") != "0S-S-HATCH":
+            continue
+        paths = e.get("paths") or []
+        if len(paths) != 1 or len(paths[0]) < 4:
+            continue
+        poly = Polygon(paths[0])
+        if poly.is_valid and poly.area > 0:
+            result.append(dict(id=e["id"], poly=poly, drop_mm=drop_mm, note_id=note["id"], note_text=note["text"]))
+    return result
+
+
+def slabs(rows, ctx, *, support_drop_hatch=False, snap_tol=EPS):
     note = one((r for r in rows if re.search(r"未注明板厚均为\d+mm", r.get("text", ""))), "默认板厚")
     thickness = int(one(re.findall(r"未注明板厚均为(\d+)mm", note["text"]), "默认板厚数值"))
     holes = [e for e in rows if e.get("role", e["layer"]) == "S-HOLE" and e["type"] == "LWPOLYLINE"]
     # 未闭合区域内沿梁方向标注的局部高差，同向邻梁也不得直接用默认高度。
     zones = [Point(e["at"]).buffer(500) for e in rows if re.fullmatch(r"\(H[+-][0-9.]+\)", e.get("text", ""))]
+    drop_hatches = _drop_hatch_zones(rows) if support_drop_hatch else []
     out = []
     skip = []
-    for i, (face, keys) in enumerate(floor_faces(rows), 1):
+    for i, (face, keys) in enumerate(floor_faces(rows, snap_tol=snap_tol), 1):
         texts = [r for r in rows if r.get("text") and r["type"] == "TEXT" and face.contains(Point(r["at"]))]
         if any("楼梯" in e["text"] for e in texts):
             skip.append(dict(name=f"板区 {i}", reason="楼梯区留空", ring=ring(face.exterior.coords)))
@@ -350,6 +420,26 @@ def slabs(rows, ctx):
             )
             zones.append(face)
             continue
+        drop_info = None
+        if drop_hatches:
+            overlaps = []
+            for dh in drop_hatches:
+                inter = face.intersection(dh["poly"]).area
+                if inter > EPS:
+                    overlaps.append((inter / face.area, dh))
+            if overlaps:
+                if len(overlaps) > 1 or overlaps[0][0] < 0.95:
+                    skip.append(
+                        dict(
+                            name=f"板区 {i}",
+                            reason="降板填充部分重叠或多源歧义，暂缓",
+                            ring=ring(face.exterior.coords),
+                        )
+                    )
+                    zones.append(face)
+                    continue
+                drop_info = overlaps[0][1]
+                zones.append(face)
         cutters = []
         void_ids = []
         markers = []
@@ -380,19 +470,32 @@ def slabs(rows, ctx):
         local = [r for r in texts if re.fullmatch(r"h=\d+", r["text"])]
         require(len(local) <= 1, "同板区多处板厚标注待核")
         t = int(local[0]["text"][2:]) if local else thickness
-        out.append(
-            part(
-                f"{ctx['sid']}-S-{i:02}",
-                "slab",
-                shape,
-                ctx["top"],
-                t,
-                ctx,
-                keys[0],
-                bounds_ids=keys,
-                thickness_id=(local[0] if local else note)["id"],
-                hole_ids=void_ids,
-                removed_mm2=face.area - shape.area,
-            )
+        top_z = ctx["top"] - drop_info["drop_mm"] if drop_info is not None else ctx["top"]
+        extra = dict(
+            bounds_ids=keys,
+            thickness_id=(local[0] if local else note)["id"],
+            hole_ids=void_ids,
+            removed_mm2=face.area - shape.area,
         )
+        if drop_info is not None:
+            extra.update(
+                drop_mm=drop_info["drop_mm"],
+                drop_hatch_id=drop_info["id"],
+                drop_note_id=drop_info["note_id"],
+            )
+        slab_part = part(
+            f"{ctx['sid']}-S-{i:02}",
+            "slab",
+            shape,
+            top_z,
+            t,
+            ctx,
+            keys[0],
+            **extra,
+        )
+        if drop_info is not None:
+            slab_part["warnings"].append(
+                f"降板填充 {drop_info['id']} 对应 Hs-{drop_info['drop_mm'] / 1000:.2f} m，板顶 {top_z} mm"
+            )
+        out.append(slab_part)
     return out, skip, zones

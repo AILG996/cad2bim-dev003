@@ -22,7 +22,7 @@ from cad2bim.geo.framing_sources import DrawingSet
 from cad2bim.geo.subroof import facets, foundation, roof
 
 
-def inputs(folder):
+def inputs(folder, *, allow_xy_only=False):
     r = load(folder / "report.json")
     require(
         r["version"] == "P11.1"
@@ -31,7 +31,7 @@ def inputs(folder):
         and r["unit"] == "mm",
         "P11 批次不符",
     )
-    ds = DrawingSet(Path(r["p07_report"]), r["case_id"], r["storey_id"])
+    ds = DrawingSet(Path(r["p07_report"]), r["case_id"], r["storey_id"], allow_xy_only=allow_xy_only)
     cols = load(folder / "batch/parts_columns.json")["elements"]
     checks = load(folder / "batch/edge_checks.json")
     require(
@@ -53,7 +53,10 @@ def inputs(folder):
         ),
         "柱图",
     )
-    require(pair["ready_3d"] and pair["xy_status"] == "通过", "P07 柱图暂缓")
+    require(
+        pair["xy_status"] == "通过" and (pair["ready_3d"] or (allow_xy_only and r["storey_id"] == "F1")),
+        "P07 柱图暂缓",
+    )
     for role in ("structure", "architecture"):
         path = ds.roots["p04"] / role / "flat_geometry.json"
         index = load(ds.roots["p05"] / role / "views.json")

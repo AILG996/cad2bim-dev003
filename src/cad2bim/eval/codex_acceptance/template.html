@@ -16,24 +16,23 @@ aside{padding:15px 19px;overflow-wrap:anywhere}#verdict{font-size:19px;font-weig
 @media(max-width:550px){.logo{font-size:15px;gap:8px}.logo span{padding-left:8px}.pair small{display:block;width:100%;font-size:10px}.legend{gap:7px}.flex button{font-size:12px;padding:5px 7px}td,th{padding:7px 4px;font-size:11px}th:first-child,td:first-child{padding-left:9px}.meter b{width:auto}.title b{font-size:14px}section>.title{padding:0 10px}.pair i{width:6px;height:6px}#stage{height:220px}nav{gap:5px}aside{padding:14px}}
 </style></head><body><main>
 <header><div class="logo"><svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.7"><path d="m16 2 13 7v14l-13 7-13-7V9z M3 9l13 7 13-7 M16 16v14M10 6l13 7v7"/></svg>Codex 建模验收<span>公开样题 001</span></div>
-<nav><span class="flag">整楼缺项 · 待验收</span><button id="wallplan">二层墙体平面</button><button id="diff">突出低匹配项</button><button id="top">俯视</button><button id="reset">重置视图</button></nav></header>
-<div class="title"><div class="flex" id="levels"><button class="on">整楼</button><button>首层</button><button>二层</button><button>三层</button><button>屋面</button></div><small>两侧视角同步 · 拖动旋转 · 滚轮缩放 · 点选构件查看近距比例</small></div>
+<nav><span class="flag" id="flag">已自检 · 待人工验收</span><button id="wallplan">二层墙体平面</button><button id="diff">突出低匹配项</button><button id="top">俯视</button><button id="reset">重置视图</button></nav></header>
+<div class="title"><div class="flex" id="levels"><button class="on">整楼</button><button>基础</button><button>首层</button><button>二层</button><button>三层</button><button>闷顶</button><button>屋面</button></div><small>两侧视角同步 · 拖动旋转 · 滚轮缩放 · 点选构件查看近距比例</small></div>
 <section>
-<div class="pair head"><div class="a"><i></i><b>Codex · P19</b><small>154 条记录 · 135 项几何</small></div><div class="b"><i></i><b>标准答案 · IFC</b><small>公开题 reference.ifc · 仅评测</small></div></div>
+<div class="pair head"><div class="a"><i></i><b id="titleA">Codex</b><small id="subA">—</small></div><div class="b"><i></i><b>标准答案 · IFC</b><small>公开题 reference.ifc · 仅评测</small></div></div>
 <div id="stage"><div id="fault" hidden>WebGL 2 不可用，仍可查阅下方验收数据。</div></div>
 <div class="pair foot"><div id="la"></div><div id="lb"></div></div>
 </section>
 <div class="legend"><span id="view">整楼 · 全部类别</span><span id="scale">两侧同一坐标、同一比例，未自动对齐。</span><span id="warn" class="tag"></span></div>
-<div class="bottom"><section><div class="title"><h2>整楼分类核对 <small>　50 mm</small></h2><button id="all" class="smallBtn on">全部类别</button></div>
-<table><thead><tr><th>选类别查看</th><th class="a">Codex 项</th><th class="b">答案项</th><th>预测贴合率</th><th>答案覆盖率</th></tr></thead><tbody id="rows"></tbody></table>
-</section><aside><div class="title" style="margin:0"><h2>验收记录</h2><small>局部重建 · 待人工复核</small></div>
-<div id="verdict">主体结构未并入合并模型</div><div id="info"></div>
-<div class="rule"></div><p><b>如何读表</b>　左列比例从 Codex 几何出发，右列从标准答案出发，判断同类几何是否在 50 mm 内。表格统计整楼，切层仅改变视图。构件可拆分，数量差不能直接当作漏建数。</p>
-<p>门窗按洞口和玻璃分格核对，栏杆按顶部路径核对。简化几何与答案实体的表面不同，比例仅用于定位偏差，不能换算成官方成绩。</p>
+<div class="bottom"><section><div class="title"><h2 id="tableTitle">整楼分类核对 <small>　50 mm</small></h2><div class="flex"><button id="modeGlobal" class="smallBtn on">整楼</button><button id="modeStorey" class="smallBtn">当前楼层</button><button id="modeDiff" class="smallBtn" hidden>修复前后对比</button><button id="all" class="smallBtn on">全部类别</button></div></div>
+<table id="mainTable"><thead><tr id="theadRow"><th>选类别查看</th><th class="a">Codex 项</th><th class="b">答案项</th><th>预测贴合率</th><th>答案覆盖率</th></tr></thead><tbody id="rows"></tbody></table>
+</section><aside><div class="title" style="margin:0"><h2>验收记录</h2><small id="asideSub">封存后隔离诊断 · 待人工复核</small></div>
+<div id="verdict">—</div><div id="info"></div>
+<div class="rule"></div><p><b>如何读表</b>　左列比例从 Codex 几何出发，右列从标准答案出发，判断同类几何是否在 50 mm 内。构件可拆分，数量差不能直接当作漏建数。</p>
+<p>门窗按洞口和玻璃分格核对，栏杆按顶部路径核对。简化几何与答案实体的表面不同，比例仅用于定位偏差，<b>不能换算或称作官方竞赛成绩</b>。</p>
 </aside></div>
 <details><summary>数据来源、几何处理及独立复核文件</summary>
-<p id="batch"></p><p>模型来自 Codex P07 定位、P11 柱位及 P14–P19 围护链。P20 用于内部清单核对。先封存 P19 的 model.json，评测进程再打开标准 IFC。保留两侧原坐标，未从答案补件。</p>
-<p>154 条记录中，6 条为聚合父项，13 条为已计入门洞的门内玻璃。展示 122 个轮廓或截面拉伸体、5 片幕墙玻璃和 8 条栏杆路径。幕墙板按平面核对，栏杆按线核对。标准答案按 IFC 类型及从属关系归类，楼梯平台归楼梯，幕墙成员归窗，6 个无明确类别的代理项、洞口辅助体和无实体父项不参加统计。</p>
-<p>每个三角形按面积分层随机采样，约 150 点/平方米，固定种子 20261222。栏杆路径每 10 毫米取一点。目标侧按连续三角面或线段求距离，源侧按面积或长度加权。未扣除相接构件内部面，未执行门窗厚度豁免或栏杆净空等效规则。没有给出竞赛分数。</p>
-<p><a href="report.json">对比报告</a>　<a href="codex_records.json">Codex 逐项结果</a>　<a href="answer_records.json">答案逐项结果</a>　<a href="../frozen.json">封存记录</a></p></details>
+<p id="batch"></p><p id="lineage"></p>
+<p>每个三角形按面积分层随机采样，约 150 点/平方米，固定种子 20261222。栏杆路径每 10 毫米取一点。目标侧按连续三角面或线段求距离，源侧按面积或长度加权。未扣除相接构件内部面，未执行门窗厚度豁免或栏杆净空等效规则。未计算官方竞赛分数。</p>
+<p><a href="report.json">对比报告</a>　<a href="codex_records.json">Codex 逐项结果</a>　<a href="answer_records.json">答案逐项结果</a>　<a href="audit.txt">独立抽检</a>　<a href="../frozen.json">封存记录</a>　<a href="../readback.json">IFC 回读</a></p></details>
 </main><!-- /*LICENSE*/ --><script type="application/json" id="data">/*DATA*/</script><script>/*CODE*/</script></body></html>

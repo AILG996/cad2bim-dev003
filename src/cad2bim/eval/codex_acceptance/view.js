@@ -3,17 +3,45 @@ import {OrbitControls} from "three/addons/controls/OrbitControls.js";
 const el=k=>document.getElementById(k);
 const {report:r,codex,answer}=JSON.parse(el("data").textContent);
 const pct=x=>x===null?'—':(100*x).toFixed(1)+'%';
-const stages=[['整楼',-2,13],['首层',-.8,3.9],['二层',3.9,7.2],['三层',7.2,10.5],['屋面',10.5,13]];
-let level=0,category='',low=false,selection=null,plan=false;
+const stages=[['整楼',-2,13,null],['基础',-2,-.1,'BASE'],['首层',-.8,3.9,'F1'],['二层',3.8,7.2,'F2'],['三层',7.1,10.55,'F3'],['闷顶',10.2,10.8,'ATTIC'],['屋面',10.3,13,'RF']];
+let level=0,category='',low=false,selection=null,plan=false,tableMode='global';
 const rows=el('rows');
-function bar(n,cls){return '<div class="meter '+cls+'"><span><em style="width:'+(100*n)+'%"></em></span><b>'+pct(n)+'</b></div>'}
-for(const [k,stat] of Object.entries(r.stats)){
- const tr=document.createElement('tr');tr.dataset.cat=k;
- tr.innerHTML='<td><button>'+stat.name+'</button></td><td>'+stat.predicted+'</td><td>'+stat.answer+'</td><td>'+bar(stat.precision,'a')+'</td><td>'+bar(stat.coverage,'b')+'</td>';
- tr.onclick=()=>filter(k===category?'':k);rows.append(tr);
-}
-el('batch').textContent='本轮 P19 批次 '+r.run_id+' · 模型 SHA-256 '+r.model_sha256+' · 标准答案 SHA-256 '+r.answer_sha256;
+el('titleA').textContent='Codex · '+(r.version||'P19');
+el('subA').textContent=r.records+' 条记录 · '+(r.geometric_elements??codex.length)+' 项几何'+(r.ifc_sha256?' · IFC 已回读':'');
+if(r.baseline_diff&&r.baseline_diff.categories)el('modeDiff').hidden=false;
+el('batch').textContent='批次 '+r.run_id+' · 模型 SHA-256 '+r.model_sha256+(r.ifc_sha256?' · IFC SHA-256 '+r.ifc_sha256:'')+' · 标准答案 SHA-256 '+r.answer_sha256;
 el('batch').style.overflowWrap='anywhere';
+el('lineage').textContent='本轮共 '+r.records+' 条记录（排除 '+r.excluded.length+' 项聚合父项与门内玻璃），展示 '+codex.length+' 项独立几何。内部结构漏建 '+r.internal_missing+' 项；人工验收状态：'+(r.gates?.human_acceptance||'待人工验收')+'。';
+function bar(n,cls){if(n===null||n===undefined)return '<div class="meter '+cls+'"><b>—</b></div>';return '<div class="meter '+cls+'"><span><em style="width:'+(100*n)+'%"></em></span><b>'+pct(n)+'</b></div>'}
+function deltaFmt(x){if(x===null||x===undefined)return '—';const v=(100*x).toFixed(1);return (x>0?'+':'')+v+'%'}
+function renderTable(){
+ rows.replaceChildren();
+ const head=el('theadRow');
+ const sid=stages[level][3];
+ const useStorey=tableMode==='storey'&&sid&&r.storey_stats&&r.storey_stats[sid];
+ el('modeGlobal').classList.toggle('on',tableMode==='global'||(tableMode==='storey'&&!useStorey));
+ el('modeStorey').classList.toggle('on',!!useStorey);
+ el('modeDiff').classList.toggle('on',tableMode==='diff');
+ if(tableMode==='diff'&&r.baseline_diff){
+  el('tableTitle').innerHTML='修复前后对比 <small>　vs '+(r.baseline_diff.baseline_run_id||'基线')+'</small>';
+  head.innerHTML='<th>类别</th><th class="a">旧→新项</th><th>旧→新贴合</th><th>贴合Δ</th><th>旧→新覆盖</th><th>覆盖Δ</th>';
+  for(const [k,d] of Object.entries(r.baseline_diff.categories)){
+   const tr=document.createElement('tr');tr.dataset.cat=k;tr.classList.toggle('active',k===category);
+   tr.innerHTML='<td><button>'+d.name+'</button></td><td>'+d.old_predicted+'→'+d.new_predicted+'</td><td>'+pct(d.old_precision)+'→'+pct(d.new_precision)+'</td><td>'+deltaFmt(d.delta_precision)+'</td><td>'+pct(d.old_coverage)+'→'+pct(d.new_coverage)+'</td><td>'+deltaFmt(d.delta_coverage)+'</td>';
+   tr.onclick=()=>filter(k===category?'':k);rows.append(tr);
+  }
+  return;
+ }
+ const src=useStorey?r.storey_stats[sid]:r.stats;
+ el('tableTitle').innerHTML=(useStorey?stages[level][0]+' ('+sid+') 分类核对':'整楼分类核对')+' <small>　50 mm</small>';
+ head.innerHTML='<th>选类别查看</th><th class="a">Codex 项</th><th class="b">答案项</th><th>预测贴合率</th><th>答案覆盖率</th>';
+ for(const [k,stat] of Object.entries(src)){
+  const tr=document.createElement('tr');tr.dataset.cat=k;tr.classList.toggle('active',k===category);
+  tr.innerHTML='<td><button>'+stat.name+'</button></td><td>'+stat.predicted+'</td><td>'+stat.answer+'</td><td>'+bar(stat.precision,'a')+'</td><td>'+bar(stat.coverage,'b')+'</td>';
+  tr.onclick=()=>filter(k===category?'':k);rows.append(tr);
+ }
+}
+renderTable();
 function explain(){
  const box=el('info');box.replaceChildren();const title=el('verdict');
  function p(s){let node=document.createElement('p');node.textContent=s;box.append(node)}
@@ -37,10 +65,10 @@ function explain(){
    first.forEach(d=>{let b=document.createElement('button');b.className='smallBtn';b.textContent=d.id+' · '+pct(d.ratio);b.onclick=()=>{const x=parts.find(v=>v.data===d);if(!x)return;setLevel(0);pick(x);target(x)};flex.append(b)})
   }else p('右侧显示标准答案中的结构。左侧保留空缺，未补入上游独立样例。')
  }else{
-  title.textContent='主体结构未并入合并模型';
-  p('P19 仅包含二层围护及跨层楼梯、栏杆。整楼墙面覆盖 '+pct(r.stats.wall.coverage)+'，首层和三层围护缺失。');
-  p('梁、柱、板、基础及屋面尚未合并。P20 内部清单缺 '+r.internal_missing+' 项，不能当作与标准答案的数量差。');
-  p('点击表格类别可单独检查，选“二层”查看围护。')
+  title.textContent=r.internal_missing===0?'结构清单归零 · 待人工复核':'存在内部缺项 · 待人工复核';
+  p((r.version||'P19')+' 共 '+r.records+' 条记录（'+codex.length+' 项独立几何）。整楼墙面覆盖 '+pct(r.stats.wall.coverage)+'，柱 '+pct(r.stats.column.coverage)+'，梁 '+pct(r.stats.beam.coverage)+'，板/基础/屋面 '+pct(r.stats.slab.coverage)+'。');
+  p('内部结构清单缺 '+r.internal_missing+' 项；此项与标准答案 50 mm 双向诊断口径独立，非官方成绩。');
+  p('点击表格类别可单独检查，切换楼层按钮可查看逐层 8 类诊断。')
  }
 }
 const stage=el('stage'),parts=[],scenes=[],planes=[new T.Plane(new T.Vector3(0,1,0),2),new T.Plane(new T.Vector3(0,-1,0),13)];
@@ -62,12 +90,12 @@ function render(){
  }
 }
 function update(){
- const [floor,lo,hi]=stages[level];
+ const [floor,lo,hi,sid]=stages[level];
  planes[0].constant=-lo;planes[1].constant=plan?lo+1.35:hi;
  el('wallplan').classList.toggle('on',plan);
  if(controls)controls.enableRotate=!plan;
  for(const b of el('levels').children)b.classList.toggle('on',b.textContent===floor);
- for(const tr of rows.children)tr.classList.toggle('active',tr.dataset.cat===category);
+ renderTable();
  el('all').classList.toggle('on',!category);el('diff').classList.toggle('on',low);
  const count=[0,0],bad=[0,0];
  parts.forEach(o=>{
@@ -85,7 +113,7 @@ function update(){
  });
  el('view').textContent=(plan?'二层墙体 · +5.250 m 剖切':floor)+' · '+(category?r.stats[category].name:'全部类别');
  el('warn').textContent=low?'红色表示该项的全高近距比例低于 50%，仅用于排查。':'';
- for(let i=0;i<2;i++)el(i?'lb':'la').textContent=count[i]?'当前可见 '+count[i]+' 项'+(low?' · 低匹配 '+bad[i]+' 项':'')+(i?'　标准答案':'　Codex 复跑'):'该范围没有对应几何';
+ for(let i=0;i<2;i++)el(i?'lb':'la').textContent=count[i]?'当前可见 '+count[i]+' 项'+(low?' · 低匹配 '+bad[i]+' 项':'')+(i?'　标准答案':'　Codex '+(r.version||'')):'该范围没有对应几何';
  explain();render()
 }
 function home(top){
@@ -120,7 +148,7 @@ function create(items,side){
  const scene=new T.Scene();scenes.push(scene);
  const light=new T.DirectionalLight(0xffffff,2.06);light.position.set(-13,19,10);scene.add(light,new T.HemisphereLight(0xffffff,0x71839a,1.76));
  const grid=new T.GridHelper(54,54,0x4c7081,0x34536b);grid.position.y=-1.48;grid.material.transparent=true;grid.material.opacity=.36;scene.add(grid);
- const colors=side?{wall:0xe9b27f,column:0xb88057,window:0x9a6542,door:0xe5904c,slab:0xc6956b,beam:0xa66e4d,stair:0xffce8b,rail:0xffb27d}:{wall:0x70d5c8,door:0x199580,window:0x42aaaa,stair:0xa7f1ea,rail:0x51ffe0};
+ const colors=side?{wall:0xe9b27f,column:0xb88057,window:0x9a6542,door:0xe5904c,slab:0xc6956b,beam:0xa66e4d,stair:0xffce8b,rail:0xffb27d}:{wall:0x70d5c8,column:0x3b8ea5,beam:0x2a6f97,slab:0x5aa9e6,door:0x199580,window:0x42aaaa,stair:0xa7f1ea,rail:0x51ffe0};
  for(const d of items){
   const geo=new T.BufferGeometry(),xyz=[];
   for(let j=0;j<d.v.length;j+=3)xyz.push(d.v[j]-5.905,d.v[j+2],8.8-d.v[j+1]);
@@ -142,9 +170,12 @@ function create(items,side){
  }
 }
 el('all').onclick=()=>filter('');
+el('modeGlobal').onclick=()=>{tableMode='global';renderTable()};
+el('modeStorey').onclick=()=>{tableMode='storey';renderTable()};
+el('modeDiff').onclick=()=>{tableMode='diff';renderTable()};
 [...el('levels').children].forEach((b,i)=>b.onclick=()=>setLevel(i));
 el('top').onclick=()=>home(true);
-el('wallplan').onclick=()=>{plan=!plan;level=2;category='wall';selection=null;update();home(plan)};
+el('wallplan').onclick=()=>{plan=!plan;level=3;category='wall';selection=null;update();home(plan)};
 el('reset').onclick=()=>{category='';low=false;setLevel(0)};
 el('diff').onclick=()=>{low=!low;selection=null;update()};
 explain();

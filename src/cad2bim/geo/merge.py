@@ -3,9 +3,11 @@
 from collections import Counter, defaultdict
 from math import hypot
 
-from shapely import Polygon
+from shapely import Polygon, box as shapely_box
+import trimesh
 
 from cad2bim.geo.column_sections import require
+from cad2bim.geo.compare import STRUCTURE, is_test_element, normalize_structure_category
 
 WALL_TOP_MM = 7200.0
 WALL_BOTTOM_MM = 3900.0
@@ -207,13 +209,23 @@ def duplicate_geometry(components):
     seen: dict[tuple, str] = {}
     duplicates = []
     for item in components:
-        profile = item.get("profile_mm") or []
-        key = (
-            item["category"],
-            item.get("z0_mm"),
-            item.get("z1_mm"),
-            tuple(tuple(round(value, 1) for value in point) for point in profile),
-        )
+        if item.get("geometry_type") == "triangulated_mesh":
+            verts = tuple(tuple(round(v, 1) for v in pt) for pt in (item.get("vertices_mm") or []))
+            faces = tuple(tuple(int(i) for i in tri) for tri in (item.get("faces") or []))
+            key = (item["category"], "mesh", verts, faces)
+        else:
+            profile = item.get("profile_mm") or []
+            holes = tuple(
+                tuple(tuple(round(value, 1) for value in point) for point in ring)
+                for ring in (item.get("holes_mm") or [])
+            )
+            key = (
+                item["category"],
+                item.get("z0_mm"),
+                item.get("z1_mm"),
+                tuple(tuple(round(value, 1) for value in point) for point in profile),
+                holes,
+            )
         if key in seen:
             duplicates.append(dict(kept=seen[key], removed=item["component_id"]))
         else:
@@ -221,7 +233,173 @@ def duplicate_geometry(components):
     return duplicates
 
 
-def build(walls, openings, bands, dedupe_rows, stairs, rails, levels):
+def _z_overlap(a0, a1, b0, b1):
+    return max(0.0, min(float(a1), float(b1)) - max(float(a0), float(b0)))
+
+
+def build_structure_components(structure_items):
+    """将上游实图结构记录转为统一全局毫米坐标的合并构件，保留洞口、偏心与屋面三角网。"""
+    result = []
+    seen_ids = set()
+    for item in structure_items:
+        raw = item.get("element") if isinstance(item.get("element"), dict) else item
+        require(not is_test_element(raw) and not is_test_element(item), "结构合并禁止混入 TEST 测试件")
+        eid = str(item.get("element_id") or raw.get("element_id") or "").strip()
+        require(eid, "结构构件编号为空")
+        require(eid not in seen_ids, "结构构件编号重复 " + eid)
+        seen_ids.add(eid)
+        group_name = item.get("group")
+        cat = item.get("category") or normalize_structure_category(raw, group_name=group_name)
+        cat = normalize_structure_category(dict(raw, category=cat), group_name=group_name)
+        require(cat in STRUCTURE, f"未知或未放行结构类别 {cat} ({eid})")
+        z0 = float(raw["z_bottom_mm"])
+        z1 = float(raw["z_top_mm"])
+        require(z1 > z0, f"结构标高无效 {eid}: {z0} -> {z1}")
+        gtype = raw.get("geometry_type") or item.get("geometry_type") or "vertical_extrusion"
+        profile = raw.get("profile_mm") or []
+        holes = raw.get("holes_mm") or []
+        if gtype == "triangulated_mesh":
+            verts = raw.get("vertices_mm") or []
+            faces = raw.get("faces") or []
+            require(len(verts) >= 4 and len(faces) >= 4, f"屋面三角网无效 {eid}")
+            mesh = trimesh.Trimesh(verts, faces, process=False)
+            require(mesh.is_watertight and abs(float(mesh.volume)) > 0, f"三角网未闭合或体积为零 {eid}")
+            volume_m3 = round(abs(float(mesh.volume)) / 1_000_000_000, 6)
+            plan_area_m2 = round(Polygon(profile, holes).area / 1_000_000, 6) if len(profile) >= 3 else 0.0
+        else:
+            poly = Polygon(profile, holes)
+            require(poly.is_valid and poly.area > 0, f"结构轮廓无效 {eid}")
+            plan_area_m2 = round(poly.area / 1_000_000, 6)
+            volume_m3 = round(poly.area * (z1 - z0) / 1_000_000_000, 6)
+
+        raw_prov = raw.get("provenance") if isinstance(raw.get("provenance"), dict) else {}
+        prov = dict(
+            source=item.get("module") or "STRUCT",
+            run_id=item.get("run_id"),
+            group=group_name,
+            source_path=item.get("source_path"),
+            source_sha256=item.get("source_sha256"),
+            element_id=eid,
+            file=raw_prov.get("file"),
+            view_id=raw_prov.get("view_id"),
+            sheet=raw_prov.get("sheet"),
+            handle=raw_prov.get("handle"),
+            drawing=raw_prov,
+        )
+        comp = dict(
+            component_id=eid,
+            category=cat,
+            raw_category=raw.get("category"),
+            ifc_class=raw.get("ifc_class") or item.get("ifc_class"),
+            predefined_type=raw.get("predefined_type") or item.get("predefined_type"),
+            geometry_type=gtype,
+            storey_id=raw.get("storey_id") or item.get("storey_id"),
+            parent_id=None,
+            z0_mm=z0,
+            z1_mm=z1,
+            profile_mm=profile,
+            holes_mm=holes,
+            area_m2=plan_area_m2,
+            volume_m3=volume_m3,
+            provenance=prov,
+        )
+        if gtype == "triangulated_mesh":
+            comp["vertices_mm"] = raw["vertices_mm"]
+            comp["faces"] = raw["faces"]
+        for opt in (
+            "offset_mm",
+            "center_mm",
+            "axis_point_mm",
+            "edge_distances_mm",
+            "rotation_rad",
+            "width_mm",
+            "thickness_mm",
+            "height_mm",
+            "length_mm",
+            "pair_id",
+            "warnings",
+            "confidence",
+        ):
+            if opt in raw and raw[opt] is not None:
+                comp[opt] = raw[opt]
+        result.append(comp)
+    return result
+
+
+def structure_conflicts(components):
+    """检查结构件之间、柱墙之间、梁板与楼梯之间的三维相交冲突。"""
+    struct = [c for c in components if c["category"] in STRUCTURE]
+    walls = [c for c in components if c["category"] in ("wall_segment", "wall_lintel", "wall_sill")]
+    stairs = [c for c in components if c["category"] in ("stair_flight", "stair_landing")]
+
+    def plan_shape(c):
+        if c["category"] == "stair_landing":
+            return shapely_box(c["x0_mm"], c["y0_mm"], c["x1_mm"], c["y1_mm"])
+        if c["category"] == "stair_flight":
+            x0, x1 = sorted([c["start_mm"][0], c["end_mm"][0]])
+            return shapely_box(x0, c["y0_mm"], x1, c["y1_mm"])
+        return Polygon(c["profile_mm"], c.get("holes_mm") or [])
+
+    struct_shapes = [(c, plan_shape(c)) for c in struct]
+    conflicts = []
+    for i, (a, pa) in enumerate(struct_shapes):
+        for b, pb in struct_shapes[i + 1 :]:
+            zo = _z_overlap(a["z0_mm"], a["z1_mm"], b["z0_mm"], b["z1_mm"])
+            if zo <= TOL:
+                continue
+            shared = pa.intersection(pb).area
+            if shared > TOL:
+                conflicts.append(
+                    dict(
+                        kind="structure_overlap",
+                        a=a["component_id"],
+                        b=b["component_id"],
+                        area_mm2=round(shared, 3),
+                        z_overlap_mm=round(zo, 3),
+                    )
+                )
+    wall_shapes = [(w, plan_shape(w)) for w in walls]
+    for c, pc in struct_shapes:
+        if c["category"] != "column":
+            continue
+        for w, pw in wall_shapes:
+            zo = _z_overlap(c["z0_mm"], c["z1_mm"], w["z0_mm"], w["z1_mm"])
+            if zo <= TOL:
+                continue
+            shared = pc.intersection(pw).area
+            if shared > TOL:
+                conflicts.append(
+                    dict(
+                        kind="column_wall_overlap",
+                        a=c["component_id"],
+                        b=w["component_id"],
+                        area_mm2=round(shared, 3),
+                        z_overlap_mm=round(zo, 3),
+                    )
+                )
+    stair_shapes = [(st, plan_shape(st)) for st in stairs]
+    for c, pc in struct_shapes:
+        if c["category"] not in ("beam", "slab"):
+            continue
+        for st, pst in stair_shapes:
+            zo = _z_overlap(c["z0_mm"], c["z1_mm"], st["z0_mm"], st["z1_mm"])
+            if zo <= TOL:
+                continue
+            shared = pc.intersection(pst).area
+            if shared > TOL:
+                conflicts.append(
+                    dict(
+                        kind="structure_stair_overlap",
+                        a=c["component_id"],
+                        b=st["component_id"],
+                        area_mm2=round(shared, 3),
+                        z_overlap_mm=round(zo, 3),
+                    )
+                )
+    return conflicts
+
+
+def build(walls, openings, bands, dedupe_rows, stairs, rails, levels, *, structure_items=None):
     require(walls and openings and bands, "缺少墙、门窗或幕墙")
     runs = wall_runs(walls)
     parts, decisions = infill_parts(openings, bands, runs)
@@ -508,10 +686,25 @@ def build(walls, openings, bands, dedupe_rows, stairs, rails, levels):
                 provenance=dict(source="P18"),
             )
         )
+    struct_comps = build_structure_components(structure_items) if structure_items else []
+    if struct_comps:
+        existing_ids = {item["component_id"] for item in components}
+        for sc in struct_comps:
+            require(sc["component_id"] not in existing_ids, "结构编号与现有构件冲突 " + sc["component_id"])
+        components.extend(struct_comps)
+        struct_dups = duplicate_geometry(struct_comps)
+        duplicates.extend(struct_dups)
+        struct_conf = structure_conflicts(components)
+    else:
+        struct_conf = []
+
     require(not duplicates, "存在重复构件 " + str(duplicates[:3]))
     require(not conflicts, "补洞与墙段重叠 " + str(conflicts[:3]))
+    require(not struct_conf, "结构几何存在相交冲突 " + str(struct_conf[:3]))
+    struct_counts = Counter(item["category"] for item in struct_comps)
+    storey_set = set(levels) | {item["storey_id"] for item in components if item.get("storey_id")}
     summary = dict(
-        storeys=3,
+        storeys=len(storey_set),
         wall_runs=len(runs),
         wall_segments=len(walls),
         lintels=sum(1 for part in parts if part["kind"] == "lintel"),
@@ -524,6 +717,14 @@ def build(walls, openings, bands, dedupe_rows, stairs, rails, levels):
         flights=sum(len(stair["flights"]) for stair in stairs),
         landings=len(stairs),
         railings=len(rails),
+        columns=struct_counts.get("column", 0),
+        beams=struct_counts.get("beam", 0),
+        slabs=struct_counts.get("slab", 0),
+        foundations=struct_counts.get("foundation", 0),
+        roofs=struct_counts.get("roof", 0),
+        structure_components=len(struct_comps),
+        structure_volume_m3=round(sum(item["volume_m3"] for item in struct_comps), 6),
+        structure_conflicts=len(struct_conf),
         components=len(components),
         absorbed_windows=sorted(absorbed),
         doors_in_curtain_wall=[

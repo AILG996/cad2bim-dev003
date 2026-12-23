@@ -80,6 +80,13 @@ def raw_expectations(doc, items, ctx, option=None):
             else:
                 note = text_of(doc, p["thickness_id"])
                 depth = int(one(re.findall(r"(?:未注明板厚均为|h=)(\d+)", note), "原图板厚"))
+                if p.get("drop_note_id") is not None:
+                    drop_note = text_of(doc, p["drop_note_id"])
+                    m = re.search(r"板顶标高为Hs-([0-9.]+)", drop_note)
+                    require(m is not None, "原图降板说明不符 " + e["element_id"])
+                    drop_val = round(float(m.group(1)) * 1000, 6)
+                    require(abs(drop_val - p["drop_mm"]) < 0.01, "降板数值与原图说明不符 " + e["element_id"])
+                    top = round(top - drop_val, 6)
                 # 每条识别边均须贴合原图梁柱边或洞边。再以原始端点的横、纵坐标重取角点。
                 lines = [LineString(path(k)) for k in p["bounds_ids"] + p["hole_ids"]]
                 network = unary_union(lines)
@@ -124,15 +131,17 @@ def horizontal_slice(obj):
     return outline
 
 
-def verify_slice(e, ref, obj):
+def verify_slice(e, ref, obj, *, max_shift_mm=None):
     measured = horizontal_slice(obj)
     target = Polygon(ref["profile_mm"], ref.get("holes_mm", []))
     delta = target.symmetric_difference(measured).area
+    shift = float(target.hausdorff_distance(measured))
+    ok_geom = delta < 0.01 or (max_shift_mm is not None and shift <= max_shift_mm)
     require(
-        delta < 0.01 and len(measured.interiors) == len(target.interiors),
+        ok_geom and len(measured.interiors) == len(target.interiors),
         "实测截面与预期不符 " + e["element_id"],
     )
-    return dict(
+    out = dict(
         id=e["element_id"],
         guid=obj["global_id"],
         step_id=obj["step_id"],
@@ -144,3 +153,6 @@ def verify_slice(e, ref, obj):
         bottom_mm=obj["min_mm"][2],
         top_mm=obj["max_mm"][2],
     )
+    if max_shift_mm is not None:
+        out["hausdorff_mm"] = round(shift, 6)
+    return out

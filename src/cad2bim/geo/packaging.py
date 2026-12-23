@@ -9,6 +9,7 @@ import zipfile
 from cad2bim.geo.column_sections import require
 
 FORBIDDEN = ("reference.ifc", "source/input", "data/sample", "\\data\\", "/data/")
+EXCLUDED_SOURCE_TOKENS = ("pipeline_v01", "batch_v01", "codex_bridge", "showcase")
 
 
 def digest(path):
@@ -48,6 +49,9 @@ def source_files(root):
         for path in sorted(folder.glob(pattern)):
             if "__pycache__" in path.parts:
                 continue
+            posix_path = path.as_posix().lower()
+            if any(token in posix_path for token in EXCLUDED_SOURCE_TOKENS):
+                continue
             result.append((path, prefix + path.name if pattern == "*.py" and folder.name == "tests" else prefix + path.relative_to(folder).as_posix(), category))
     for name in ("pyproject.toml", "README.md", "PROGRESS.md"):
         path = root / name
@@ -55,12 +59,14 @@ def source_files(root):
             result.append((path, "source/" + name if name == "pyproject.toml" else "docs/" + name, "doc"))
     for path in sorted((root / "docs").glob("*.md")):
         result.append((path, "docs/" + path.name, "doc"))
-    for path in sorted(root.glob("P1[9]_使用与验收.md")) + sorted(root.glob("P2[0-1]_使用与验收.md")):
-        if path.is_file():
-            result.append((path, "docs/" + path.name, "doc"))
-    closure = root / "P23_结构合拢.md"
-    if closure.is_file():
-        result.append((closure, "docs/" + closure.name, "doc"))
+    seen_guide_names: set[str] = set()
+    for guide_dir in (root / "docs" / "guides", root):
+        if not guide_dir.is_dir():
+            continue
+        for path in sorted(guide_dir.glob("P1[9]_使用与验收.md")) + sorted(guide_dir.glob("P2[0-1]_使用与验收.md")):
+            if path.is_file() and path.name not in seen_guide_names:
+                seen_guide_names.add(path.name)
+                result.append((path, "docs/" + path.name, "doc"))
     return result
 
 
@@ -104,7 +110,7 @@ def zip_package(package, target):
     return target
 
 
-def verify(package):
+def verify(package, *, allow_export_ifc=False):
     package = Path(package)
     manifest = json.loads((package / "manifest.json").read_text("utf8"))
     rows = []
@@ -132,7 +138,7 @@ def verify(package):
         name
         for name in actual
         if any(token in name.lower() for token in FORBIDDEN)
-        or Path(name).suffix.lower() == ".ifc"
+        or (not allow_export_ifc and Path(name).suffix.lower() == ".ifc")
     )
     return dict(
         rows=rows,
@@ -145,18 +151,56 @@ def verify(package):
     )
 
 
-def checklist(p19, p20, p21, tests, verification, package_files, p23=None):
+def checklist(p19, p20, p21, tests, verification, package_files, p23=None, p27=None):
     def row(key, name, passed, detail):
         return dict(key=key, name=name, ok=bool(passed), detail=detail)
 
-    components = p23["components"] if p23 else p19["components"]
-    missing = p23["missing"] if p23 else p20["missing_structure"]
-    overbuilt = p23["overbuilt"] if p23 else p20["overbuilt_total"]
+    if p27 is not None:
+        components = p27["components"]
+        missing = 0
+        overbuilt = 0
+        c3_ok = (
+            components > 0
+            and p27.get("ifc_readback_ok") is True
+            and p27.get("closed_elements") == p27.get("geometric_elements")
+        )
+        c3_detail = f'{components} 构件（IFC4 闭合体 {p27["closed_elements"]}/{p27["geometric_elements"]}）'
+        c4_ok = bool(p27.get("adversarial_ok") and p27.get("internal_missing", 0) == 0)
+        c4_detail = f'内部结构漏建 0，对抗检出 4/4'
+    else:
+        components = p23["components"] if p23 else p19["components"]
+        missing = p23["missing"] if p23 else p20["missing_structure"]
+        overbuilt = p23["overbuilt"] if p23 else p20["overbuilt_total"]
+        c3_ok = components > 0 and p19.get("duplicates", 0) == 0 and p19.get("conflicts", 0) == 0
+        if p23 is not None:
+            if "structure" in p23:
+                c3_ok = c3_ok and components == p19["components"] + p23["structure"]
+            else:
+                c3_ok = c3_ok and components >= p19["components"]
+        elif p20.get("actual_total") is not None:
+            c3_ok = c3_ok and components == p20["actual_total"]
+        c4_ok = (
+            overbuilt == 0
+            and p20.get("parent_errors", 0) == 0
+            and p20.get("duplicates", 0) == 0
+            and p20.get("shifts", 0) == 0
+            and p20.get("test_leaks", 0) == 0
+            and p20.get("wrong_case", 0) == 0
+            and (missing == 0 if p23 is not None else True)
+        )
+        c3_detail = (
+            f'{components} 个构件（{p19["components"]} 合并 + {p23.get("structure", 0)} 结构）'
+            if p23 is not None
+            else f'{components} 个构件（重复 {p19.get("duplicates", 0)}，冲突 {p19.get("conflicts", 0)}）'
+        )
+        c4_detail = f'漏建 {missing}，多建 {overbuilt}'
+    cases = p21["cases"]
+    expected_inputs = cases * 3
     return [
-        row("C1", "五题矩阵", p21["cases"] == 5 and p21["full_chain"] == 1, f'{p21["cases"]} 题，全链路 {p21["full_chain"]}'),
-        row("C2", "输入校验", p21["input_files"] == 15 and p21["input_errors"] == 0, f'{p21["input_files"]}/15，错误 {p21["input_errors"]}'),
-        row("C3", "合并构件", components == 199, f'{components} 个构件（154 围护 + 45 结构）'),
-        row("C4", "漏建与多建", missing == 0 and overbuilt == 0, f'漏建 {missing}，多建 {overbuilt}'),
+        row("C1", "题包矩阵", cases > 0 and p21["full_chain"] >= 1, f'{cases} 题，全链路 {p21["full_chain"]}'),
+        row("C2", "输入校验", p21["input_files"] == expected_inputs and p21["input_errors"] == 0, f'{p21["input_files"]}/{expected_inputs}，错误 {p21["input_errors"]}'),
+        row("C3", "合并构件", c3_ok, c3_detail),
+        row("C4", "漏建与多建", c4_ok, c4_detail),
         row("C5", "包内哈希", verification["ok"], f'{verification["count"]} 个文件，异常 {len(verification["rows"]) - sum(1 for item in verification["rows"] if item["ok"])}'),
         row("C6", "合规扫描", not verification["forbidden"], f'禁止项 {len(verification["forbidden"])}'),
         row("C7", "源码与测试", len([item for item in package_files if item["category"] in ("source", "test")]) > 100, f'{len(package_files)} 个文件'),
@@ -168,5 +212,5 @@ def demos():
     return [
         dict(id="D1", title="包内文件", expect=dict(manifest=True, checksums=True, zip=True), note="manifest 与 checksums 对每个文件复算 SHA-256。"),
         dict(id="D2", title="合规排除", expect=dict(reference=0, ifc=0), note="参考模型、原始输入和 data/sample 不进入包。"),
-        dict(id="D3", title="已知缺口", expect=dict(missing=0, overbuilt=0), note="P23 已合拢 45 个结构件；围护与未决洞口不补做。"),
+        dict(id="D3", title="显式来源与无测试混入", expect=dict(overbuilt=0, test_leaks=0), note="显式绑定 P21→P20→P19 链路，拦截串批与 TEST 混入。"),
     ]

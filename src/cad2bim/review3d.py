@@ -169,6 +169,21 @@ class Soup:
         ]
         self.prism(key, corners + [corners[0]], z0, z1)
 
+    def mesh(self, key, vertices, faces):
+        if not vertices or not faces:
+            raise ValueError("三角网缺少顶点或面片")
+        n_verts = len(vertices)
+        for v in vertices:
+            if len(v) != 3:
+                raise ValueError("三角网顶点必须为三维坐标")
+        for face in faces:
+            if len(face) != 3:
+                raise ValueError("三角网面片必须为三角形")
+            i0, i1, i2 = int(face[0]), int(face[1]), int(face[2])
+            if not (0 <= i0 < n_verts and 0 <= i1 < n_verts and 0 <= i2 < n_verts):
+                raise ValueError(f"三角网面片索引越界: {face} (顶点数 {n_verts})")
+            self.tri(key, vertices[i0], vertices[i1], vertices[i2])
+
 
 def section_points(profile):
     """梯段剖面是 (s,z)，这里复用 (s,z) 作为多边形坐标。"""
@@ -177,6 +192,11 @@ def section_points(profile):
 
 def build(model, structure=None):
     structure = structure or []
+    if structure:
+        existing_ids = {item["component_id"] for item in model["components"]}
+        overlap = [item["component_id"] for item in structure if item.get("component_id") in existing_ids]
+        if overlap:
+            raise ValueError("review3d 输入模型已包含重复结构构件: " + str(overlap[:5]))
     soup = Soup()
     in_band = {
         row["opening_id"]
@@ -238,7 +258,10 @@ def build(model, structure=None):
             soup.prism("landing", profile, item["z0_mm"], item["z1_mm"])
             soup.counts["landing"] += 1
         elif category in CATEGORIES:
-            soup.prism(category, item["profile_mm"], item["z0_mm"], item["z1_mm"], item.get("holes_mm"))
+            if item.get("geometry_type") == "triangulated_mesh":
+                soup.mesh(category, item.get("vertices_mm"), item.get("faces"))
+            else:
+                soup.prism(category, item["profile_mm"], item["z0_mm"], item["z1_mm"], item.get("holes_mm"))
             soup.counts[category] += 1
         elif category == "railing":
             height = item.get("height_mm", 900)
@@ -257,7 +280,10 @@ def build(model, structure=None):
                 first = point
             soup.counts["railing"] += 1
     for item in structure:
-        soup.prism(item["category"], item["profile_mm"], item["z0_mm"], item["z1_mm"], item["holes_mm"])
+        if item.get("geometry_type") == "triangulated_mesh":
+            soup.mesh(item["category"], item.get("vertices_mm"), item.get("faces"))
+        else:
+            soup.prism(item["category"], item["profile_mm"], item["z0_mm"], item["z1_mm"], item.get("holes_mm"))
         soup.counts[item["category"]] += 1
     positions: list[float] = []
     normals: list[float] = []
@@ -298,33 +324,41 @@ def build(model, structure=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--p19", type=Path)
+    parser.add_argument("--p19", type=Path, required=True)
+    parser.add_argument("--p11", type=Path, required=True)
+    parser.add_argument("--p12", type=Path, required=True)
+    parser.add_argument("--p13", type=Path, required=True)
     parser.add_argument("--root", type=Path, default=Path("artifacts/review3d"))
     parser.add_argument("--open", action="store_true")
     args = parser.parse_args()
     try:
-        folder = args.p19 or max(
-            (
-                path.parent
-                for path in Path("artifacts/p19").glob("*/*/report.json")
-                if load(path).get("ok")
-            ),
-            key=lambda path: path.name,
+        folder = args.p19.resolve()
+        model = load(folder / "model.json")
+        structure, sources = load_structure(
+            args.p11, args.p12, args.p13, case_key=model["case_key"]
         )
-        model = load(Path(folder) / "model.json")
-        structure, sources = load_structure()
         data = build(model, structure)
         run = args.root.resolve() / "sample" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         run.mkdir(parents=True)
         template = Path(__file__).with_suffix(".html").read_text("utf8")
         (run / "index.html").write_text(template.replace("/*DATA*/", embedded(data)), "utf8")
-        dump(run / "model_full.json", dict(model, version="P19.2", components=model["components"] + structure, structure=structure, structure_sources=sources, note="P19 围护与楼梯 + P11–P13 的 45 个结构构件，仅用于 3D 验收合拢。"))
+        dump(
+            run / "model_full.json",
+            dict(
+                model,
+                version="P19.2",
+                components=model["components"] + structure,
+                structure=structure,
+                structure_sources=sources,
+                note=f"P19 围护与楼梯 + P11–P13 的 {len(structure)} 个实图结构构件，用于 3D 验收合拢。",
+            ),
+        )
         dump(
             run / "report.json",
             dict(
                 version="3D.1",
                 unit="mm",
-                source=str(Path(folder).resolve()),
+                source=str(folder),
                 components=data["components"],
                 p19_components=data["p19_components"],
                 structure=data["structure"],
@@ -332,7 +366,6 @@ def main():
                 triangles=data["triangles"],
                 structure_sources=sources,
                 missing_structure=0,
-                p19_missing_structure=45,
                 categories=[dict(key=row["key"], components=row["components"]) for row in data["categories"]],
                 bbox=data["bbox"],
                 ok=True,

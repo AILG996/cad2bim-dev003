@@ -59,7 +59,7 @@ def storey_ids(rows):
     return ids
 
 
-def p07_check(path, cid):
+def p07_check(path, cid, *, allow_base_columns=False):
     """可选的上游来源检查。逐件核视图与图对，不用楼层高度替代构件高度。"""
     report = load(path)
     if (
@@ -113,6 +113,23 @@ def p07_check(path, cid):
         if not usable:
             return [problem("provenance.view_id", "p07_xy", "P07 图纸对齐暂缓，不能传给建模")]
         if floors[sid]["issues"] or not any(p["ready_3d"] for p in usable):
+            if (
+                allow_base_columns
+                and sid == "F1"
+                and e.get("category") == "column"
+                and floors[sid].get("arch_finish_z_mm") is not None
+                and e.get("z_bottom_mm") is not None
+            ):
+                base_notes = [
+                    n
+                    for n in levels.get("notes", [])
+                    if n.get("source", {}).get("kind") == "结构层高表"
+                    and n.get("source", {}).get("title", "").startswith("基顶")
+                    and n.get("mm") == e["z_bottom_mm"]
+                ]
+                if not base_notes:
+                    return [problem("z_bottom_mm", "p07_z", "F1 柱底标高未获基顶附注支持")]
+                return []
             return [problem("storey_id", "p07_z", "P07 本层两套标高尚未核齐")]
         return []
 
@@ -130,7 +147,7 @@ def safe_view(v):
     return v
 
 
-def process(source, output, p07_report=None, case_id=None):
+def process(source, output, p07_report=None, case_id=None, *, allow_base_columns=False):
     demo = source is None
     if demo:
         if p07_report or case_id:
@@ -151,10 +168,15 @@ def process(source, output, p07_report=None, case_id=None):
     storeys = meta.get("storeys")
     if p07_report:
         p07_report = p07_report.resolve()
-        check = p07_check(p07_report, cid)
+        check = p07_check(p07_report, cid, allow_base_columns=allow_base_columns)
         # 仅采用已核齐的建筑完成面作楼层原点。结构标高留给构件计算。
         floors = load(p07_report.parent / cid / "elevations.json")["floors"]
-        known = {f["storey_id"]: f["arch_finish_z_mm"] for f in floors if not f["issues"]}
+        known = {
+            f["storey_id"]: f["arch_finish_z_mm"]
+            for f in floors
+            if not f["issues"]
+            or (allow_base_columns and f["storey_id"] == "F1" and f.get("arch_finish_z_mm") is not None)
+        }
         if storeys is None:
             storeys = [dict(storey_id=k, storey_name=k, elevation_mm=v) for k, v in known.items()]
         else:

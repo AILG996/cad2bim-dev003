@@ -26,6 +26,7 @@ from cad2bim.geo.grid_aligner import (
     verify_frame_alignment_p07,
 )
 from cad2bim.views.dxf_utils import (
+    decode_dxf_escapes,
     get_text_anchor_xy,
     get_text_content,
     is_grid_bubble_layer,
@@ -33,7 +34,14 @@ from cad2bim.views.dxf_utils import (
     iter_filtered_entities,
     iter_grid_entities,
 )
-from cad2bim.views.plan_splitter import CN_NUM_MAP, FLOOR_TOKEN, _collect_candidate_frames
+from cad2bim.views.plan_splitter import (
+    CN_NUM_MAP,
+    FLOOR_TOKEN,
+    _FLOOR_TOKEN_EXT,
+    _attrib_anchor_xy,
+    _collect_candidate_frames,
+    _parse_floor_num_ext,
+)
 
 BEAM_LABEL_RE = re.compile(
     r"(?:W?K?L|LL|XL|JZL|DL|JL|TL)\d*[A-Za-z]?(?:\([^)]+\))?\s*(\d{3})\s*[xX×\*]\s*(\d{3,4})"
@@ -52,8 +60,11 @@ FOUND_Z_BOARD_RE = re.compile(r"(?:筏板)?(?:板面标高|顶标高)\s*[:：=]?
 FOUND_Z_LABEL_RE = re.compile(r"(?:筏板顶面标高|基顶标高|基础顶标高|独基顶标高|承台顶标高)")
 STANDALONE_NEG_M_RE = re.compile(r"^(-?\d+\.\d{1,3})\s*[mM米]?$")
 
-RANGE_STOREY_RE = re.compile(rf"({FLOOR_TOKEN})\s*层?\s*[~～至\-—到]\s*({FLOOR_TOKEN})\s*层")
-SINGLE_STOREY_RE = re.compile(rf"({FLOOR_TOKEN})\s*层")
+RANGE_STOREY_RE = re.compile(rf"({_FLOOR_TOKEN_EXT})\s*层?\s*[~～至\-—到]\s*({_FLOOR_TOKEN_EXT})\s*层")
+SINGLE_STOREY_RE = re.compile(rf"({_FLOOR_TOKEN_EXT})\s*层")
+BASEMENT_STOREY_RE = re.compile(r"(?:负|地下)\s*(一|二|三|四|五|[1-5])\s*层|(?<![A-Za-z0-9])B\s*([1-5])\s*[F层]?", re.IGNORECASE)
+F_CODE_RANGE_RE = re.compile(r"(?<![A-Za-z0-9])F?\s*([1-9]\d?)\s*[~～至\-—到]\s*F?\s*([1-9]\d?)\s*F(?![A-Za-z0-9])", re.IGNORECASE)
+F_CODE_SINGLE_RE = re.compile(r"(?<![A-Za-z0-9])(?:F\s*([1-9]\d?)|([1-9]\d?)\s*F)(?![A-Za-z0-9])", re.IGNORECASE)
 LOOSE_TITLE_RE = re.compile(
     r"(?:结构梁配筋图|梁配筋图|梁结构平面图|墙柱结构平面图|柱平面图|柱配筋平面图|基础平面布置图|基础平面图)"
 )
@@ -91,13 +102,7 @@ def _is_found_layer(layer_name: str) -> bool:
 
 
 def _parse_floor_num(tok: str) -> int | None:
-    if tok in CN_NUM_MAP:
-        return CN_NUM_MAP[tok]
-    if tok.isdigit():
-        v = int(tok)
-        if 1 <= v <= 10:
-            return v
-    return None
+    return _parse_floor_num_ext(tok)
 
 
 def _match_nearest_storey(elev_mm: float, arch_storeys: list[dict], tol_mm: float = 800.0) -> str | None:
@@ -182,45 +187,70 @@ def _infer_column_storey_range(title_texts: list[str], arch_storeys: list[dict])
     return sids
 
 
-def _infer_target_storeys_and_explicit_z(
+def _infer_target_storeys_and_elevs(
     title_texts: list[str],
     arch_storeys: list[dict],
     is_col_only: bool = False,
     frame_texts: list[str] | None = None,
     foundation_top_z_mm: float | None = None,
-) -> tuple[list[str], float | None]:
+) -> tuple[list[str], float | None, dict[str, float]]:
     """
-    从图框标题推断目标楼层列表及可选显式梁/柱顶标高 `explicit_z_top_mm`。
+    从图框标题推断目标楼层列表、可选显式梁/柱顶标高 `explicit_z_top_mm`，
+    以及与建筑层匹配时仍保留的标题显式结构标高 `explicit_z_by_storey`。
     """
     arch_ids = {s["storey_id"] for s in arch_storeys}
     if is_col_only:
         col_rng, col_ez = _infer_column_storey_range_and_z(title_texts, arch_storeys)
         if col_rng:
-            return col_rng, col_ez
+            return col_rng, col_ez, {}
 
-    joined = " | ".join(title_texts)
+    clean_titles = [
+        t for t in title_texts
+        if not re.match(r"^(?:图\s*名|名\s*称|工\s*程)", str(t).strip())
+    ] or list(title_texts)
+    joined = " | ".join(clean_titles)
     if not joined:
-        return [], None
+        return [], None, {}
 
     # 梁图中的地梁/基础梁配筋图：优先提取负标高，否则回退至基础顶标高
     if "地梁" in joined or "基础梁" in joined:
-        scan_list = list(title_texts) + list(frame_texts or [])
+        scan_list = list(clean_titles) + list(frame_texts or [])
         for st in scan_list:
             mg = GROUND_BEAM_ELEV_RE.search(st)
             if mg:
                 zm = float(mg.group(1)) * 1000.0
                 if -5000.0 <= zm <= -50.0:
-                    return [], zm
+                    return [], zm, {}
         if foundation_top_z_mm is not None and -2500.0 <= float(foundation_top_z_mm) <= -100.0:
-            return [], float(foundation_top_z_mm)
+            return [], float(foundation_top_z_mm), {}
         if "F1" in arch_ids:
-            return ["F1"], None
+            return ["F1"], None, {}
 
     # 柱图竖向区间（优先于通用数字标高提取，避免把 5.05~13.55m 误判为单一楼层）
     if any(k in joined for k in ("柱平面", "柱配筋", "墙柱", "柱结构", "竖向构件")):
-        col_rng, col_ez = _infer_column_storey_range_and_z(title_texts, arch_storeys)
+        col_rng, col_ez = _infer_column_storey_range_and_z(clean_titles, arch_storeys)
         if col_rng:
-            return col_rng, col_ez
+            return col_rng, col_ez, {}
+
+    def _collect_elev_matches(hits: list[float]) -> tuple[list[str], dict[str, float]]:
+        matched: list[str] = []
+        ev_by_sid: dict[str, float] = {}
+        conflicts: set[str] = set()
+        for ev in hits:
+            sid = _match_nearest_storey(ev, arch_storeys, tol_mm=400.0)
+            if not sid:
+                continue
+            if sid not in matched:
+                matched.append(sid)
+            if sid in conflicts:
+                continue
+            if sid in ev_by_sid:
+                if abs(ev_by_sid[sid] - ev) > 10.0:
+                    ev_by_sid.pop(sid, None)
+                    conflicts.add(sid)
+            else:
+                ev_by_sid[sid] = float(ev)
+        return matched, ev_by_sid
 
     # 显式标高（如 "标高7.800、11.400处梁结构平面图" 或 "标高20.400处梁结构平面图"）
     elev_hits: list[float] = []
@@ -233,7 +263,7 @@ def _infer_target_storeys_and_explicit_z(
         elev_hits = [float(m.group(1)) * 1000.0 for m in ELEV_NUM_RE.finditer(joined)]
     if not elev_hits:
         # 兼容无“标高”二字的标题（如 "5.05m 梁结构平面图"、"-0.05m 系梁结构平面图"、"13.55m 梁结构平面图"）
-        for t in title_texts:
+        for t in clean_titles:
             if "~" in t or "～" in t:
                 continue
             for m in STANDALONE_TITLE_ELEV_RE.finditer(t):
@@ -241,35 +271,27 @@ def _infer_target_storeys_and_explicit_z(
                 if -10000.0 <= v <= 100000.0 and v not in elev_hits:
                     elev_hits.append(v)
     if elev_hits:
-        matched: list[str] = []
-        for ev in elev_hits:
-            sid = _match_nearest_storey(ev, arch_storeys, tol_mm=400.0)
-            if sid and sid not in matched:
-                matched.append(sid)
+        matched, ev_by_sid = _collect_elev_matches(elev_hits)
         if matched:
-            return matched, None
+            return matched, None, ev_by_sid
         # 显式标高存在但超出常规建筑层容差（例如机房顶 20.400、裙房顶 13.550）：直接保留显式标高！
-        return [], elev_hits[0]
+        return [], elev_hits[0], {}
 
     # 也检查“梁顶基准标高为H=21.850”：遍历全部 H=...，优先匹配现有建筑层标高（如叠加屋面层+小屋面层）
     h_hits = [float(m.group(1)) * 1000.0 for m in re.finditer(r"H\s*=\s*(-?\d+\.\d{2,3})", joined)]
     if h_hits:
-        matched_h: list[str] = []
-        for ev in h_hits:
-            sid = _match_nearest_storey(ev, arch_storeys, tol_mm=400.0)
-            if sid and sid not in matched_h:
-                matched_h.append(sid)
+        matched_h, h_by_sid = _collect_elev_matches(h_hits)
         if matched_h:
-            return matched_h, None
-        return [], h_hits[0]
+            return matched_h, None, h_by_sid
+        return [], h_hits[0], {}
 
     if "闷顶" in joined and "ATTIC" in arch_ids:
-        return ["ATTIC"], None
+        return ["ATTIC"], None, {}
     if any(k in joined for k in ("屋面", "屋顶", "顶层")):
         if "RF" in arch_ids:
-            return ["RF"], None
+            return ["RF"], None, {}
         if "ATTIC" in arch_ids:
-            return ["ATTIC"], None
+            return ["ATTIC"], None, {}
 
     m_rng = RANGE_STOREY_RE.search(joined)
     if m_rng:
@@ -277,19 +299,60 @@ def _infer_target_storeys_and_explicit_z(
         if n1 is not None and n2 is not None and n1 < n2:
             cands = [f"F{k}" for k in range(n1, n2 + 1) if f"F{k}" in arch_ids]
             if cands:
-                return cands, None
+                return cands, None, {}
+
+    m_frng = F_CODE_RANGE_RE.search(joined)
+    if m_frng:
+        n1, n2 = int(m_frng.group(1)), int(m_frng.group(2))
+        if 1 <= n1 < n2 <= 99:
+            cands = [f"F{k}" for k in range(n1, n2 + 1) if f"F{k}" in arch_ids]
+            if cands:
+                return cands, None, {}
+
+    m_base = BASEMENT_STOREY_RE.search(joined)
+    if m_base:
+        tok = m_base.group(1) or m_base.group(2)
+        n_b = _parse_floor_num(tok)
+        if n_b is not None and f"B{n_b}" in arch_ids:
+            return [f"B{n_b}"], None, {}
 
     m_s = SINGLE_STOREY_RE.search(joined)
     if m_s:
         n = _parse_floor_num(m_s.group(1))
         if n is not None and f"F{n}" in arch_ids:
-            return [f"F{n}"], None
+            return [f"F{n}"], None, {}
+
+    m_fs = F_CODE_SINGLE_RE.search(joined)
+    if m_fs:
+        n = int(m_fs.group(1) or m_fs.group(2))
+        if 1 <= n <= 99 and f"F{n}" in arch_ids:
+            return [f"F{n}"], None, {}
 
     if "首层" in joined and "F1" in arch_ids:
-        return ["F1"], None
+        return ["F1"], None, {}
     if ("地下" in joined or "负一" in joined) and "B1" in arch_ids:
-        return ["B1"], None
-    return [], None
+        return ["B1"], None, {}
+    return [], None, {}
+
+
+def _infer_target_storeys_and_explicit_z(
+    title_texts: list[str],
+    arch_storeys: list[dict],
+    is_col_only: bool = False,
+    frame_texts: list[str] | None = None,
+    foundation_top_z_mm: float | None = None,
+) -> tuple[list[str], float | None]:
+    """
+    兼容封装：从图框标题推断目标楼层列表及可选显式梁/柱顶标高 `explicit_z_top_mm`。
+    """
+    sids, ez, _ = _infer_target_storeys_and_elevs(
+        title_texts,
+        arch_storeys,
+        is_col_only=is_col_only,
+        frame_texts=frame_texts,
+        foundation_top_z_mm=foundation_top_z_mm,
+    )
+    return sids, ez
 
 
 def _cluster_1d_tol(values: list[float], tol_mm: float = 10.0) -> list[float]:
@@ -986,13 +1049,7 @@ def detect_and_align_struct_views(
     text_items: list[tuple[float, float, str, str, float]] = []
     beam_lbl_pts: list[tuple[float, float]] = []
     loose_title_pts: list[tuple[float, float, str, float]] = []
-    for ent in msp.query("TEXT MTEXT"):
-        txt = get_text_content(ent)
-        if not txt:
-            continue
-        tx, ty = get_text_anchor_xy(ent)
-        ly = ent.dxf.layer
-        th = _get_text_height_mm(ent)
+    def _record_struct_text(tx: float, ty: float, txt: str, ly: str, th: float) -> None:
         all_texts.append((tx, ty, txt, ly))
         text_items.append((tx, ty, txt, ly, th))
         if BEAM_LABEL_RE.search(txt):
@@ -1003,6 +1060,65 @@ def detect_and_align_struct_views(
             and not any(sk in txt for sk in ("目录", "说明", "楼梯", "详图", "见", "大样", "节点"))
         ):
             loose_title_pts.append((tx, ty, txt, th))
+
+    for ent in msp.query("TEXT MTEXT"):
+        txt = get_text_content(ent)
+        if not txt:
+            continue
+        tx, ty = get_text_anchor_xy(ent)
+        ly = ent.dxf.layer
+        th = _get_text_height_mm(ent)
+        _record_struct_text(tx, ty, txt, ly, th)
+
+    # 同步图签 INSERT.attribs 中的结构图名/标注
+    for ins in msp.query("INSERT"):
+        try:
+            attribs = list(ins.attribs)
+        except Exception:
+            continue
+        for att in attribs:
+            raw = decode_dxf_escapes(att.dxf.get("text", "") or "")
+            txt = raw.replace("\r", " ").replace("\n", " ").strip()
+            if not txt:
+                continue
+            tx, ty = _attrib_anchor_xy(att)
+            ht = float(att.dxf.get("height", 0.0) or 0.0)
+            _record_struct_text(tx, ty, txt, att.dxf.layer, ht)
+
+    # 无框裸排版兜底：若图框提取为空且无散框标题命中，按轴网空间聚簇生成候选窗口
+    if not unique_frames and (grid_midpoints or grid_circles):
+        from collections import defaultdict as _dd, deque as _dq
+
+        _pts = [(x, y) for x, y in grid_midpoints] + [(x, y) for x, y in grid_circles]
+        _rad = 12000.0
+        _r2 = _rad * _rad
+        _buckets: dict[tuple[int, int], list[int]] = _dd(list)
+        for _i, (_x, _y) in enumerate(_pts):
+            _buckets[(int(_x // _rad), int(_y // _rad))].append(_i)
+        _vis = [False] * len(_pts)
+        for _s in range(len(_pts)):
+            if _vis[_s]:
+                continue
+            _vis[_s] = True
+            _q = _dq([_s])
+            _cl: list[int] = []
+            while _q:
+                _cur = _q.popleft()
+                _cl.append(_cur)
+                _cx, _cy = _pts[_cur]
+                _bx, _by = int(_cx // _rad), int(_cy // _rad)
+                for _dx in (-1, 0, 1):
+                    for _dy in (-1, 0, 1):
+                        for _nb in _buckets.get((_bx + _dx, _by + _dy), ()):
+                            if not _vis[_nb]:
+                                _nx, _ny = _pts[_nb]
+                                if (_nx - _cx) ** 2 + (_ny - _cy) ** 2 <= _r2:
+                                    _vis[_nb] = True
+                                    _q.append(_nb)
+            if len(_cl) >= 4:
+                _xs = [_pts[i][0] for i in _cl]
+                _ys = [_pts[i][1] for i in _cl]
+                unique_frames.append((min(_xs) - 6000.0, min(_ys) - 10000.0, max(_xs) + 6000.0, max(_ys) + 6000.0, "GRID_CLUSTER_FALLBACK"))
 
     # 散框补抓：按字高降序、靠左优先，避免图签小字主标题抢占窗口裁掉真实主图左侧轴网
     loose_title_pts.sort(key=lambda it: (-it[3], it[0]))
@@ -1224,7 +1340,7 @@ def detect_and_align_struct_views(
             continue
 
         frame_raw_txts = [txt for _, _, txt in in_frame_texts]
-        target_sids, explicit_z = _infer_target_storeys_and_explicit_z(
+        target_sids, explicit_z, explicit_z_by_storey = _infer_target_storeys_and_elevs(
             titles[:10],
             arch_storeys,
             is_col_only=(is_col and not is_beam),
@@ -1248,6 +1364,7 @@ def detect_and_align_struct_views(
             "titles": titles[:8],
             "target_storey_ids": target_sids,
             "explicit_z_top_mm": explicit_z,
+            "explicit_z_by_storey": explicit_z_by_storey,
             "is_beam": is_beam,
             "is_col": is_col,
             "is_dedicated_col_plan": is_dedicated_col_plan,
@@ -1344,11 +1461,36 @@ def detect_and_align_struct_views(
         for p, sid in zip(unlabeled_beams, remaining):
             p["target_storey_ids"] = [sid]
 
+    # 汇总已通过 P07 对齐的梁/板图标题显式结构标高（遵循 Codex resolve() 原则：一致才写入，冲突不猜）
+    # 注意：纯“系梁/地梁/基础梁”视图仅代表梁标高，不得回填到楼层楼板 struct_top_z_mm（各梁图仍保留自身 explicit_z_by_storey）。
+    elev_cands: dict[str, list[tuple[float, str]]] = {}
+    for p in beam_plans + slab_plans:
+        t_head = " ".join((p.get("titles") or [])[:3])
+        is_tie_or_ground_beam_only = (
+            any(k in t_head for k in ("系梁", "地梁", "基础梁"))
+            and not any(k in t_head for k in ("楼板", "板配筋"))
+        )
+        if is_tie_or_ground_beam_only:
+            continue
+        ez_map = p.get("explicit_z_by_storey") or {}
+        for sid, z_val in ez_map.items():
+            elev_cands.setdefault(sid, []).append((float(z_val), str(p.get("view_id") or "")))
+    struct_plan_elevs_mm: dict[str, float] = {}
+    for sid, items in sorted(elev_cands.items()):
+        zs = [z for z, _ in items]
+        if max(zs) - min(zs) <= 10.0:
+            struct_plan_elevs_mm[sid] = round(sum(zs) / len(zs), 2)
+        else:
+            vids = sorted({v for _, v in items if v})
+            vals = sorted({round(z, 1) for z in zs})
+            warnings.append(f"楼层 {sid} 结构图标题显式标高冲突 {vals} mm（视图 {vids}），已暂缓不覆盖")
+
     return {
         "beam_plans": beam_plans,
         "column_plans": column_plans,
         "foundation_plans": foundation_plans,
         "slab_plans": slab_plans,
+        "struct_plan_elevs_mm": struct_plan_elevs_mm,
         "foundation_top_z_mm": foundation_top_z_mm,
         "is_raft_foundation": is_raft_foundation,
         "raft_thickness_mm": raft_thickness_mm,

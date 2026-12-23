@@ -15,9 +15,10 @@ import math
 import re
 from collections import Counter
 
-from shapely.geometry import LineString, Polygon
+from shapely.geometry import LineString, Point, Polygon
 from shapely.strtree import STRtree
 
+from cad2bim.adapters.codex_bridge import parse_codex_beam_mark, parse_codex_beam_section
 from cad2bim.elements.wall_detector import pair_wall_edges
 from cad2bim.geo.grid_aligner import apply_transform_2d
 from cad2bim.views.dxf_utils import get_text_anchor_xy, get_text_content, iter_filtered_entities
@@ -206,6 +207,79 @@ def _norm_mark(mark: str, spans: str | None, with_spans: bool = True) -> str:
     return m
 
 
+def _extract_span_info(spans_str: str | None) -> tuple[int | None, str]:
+    if not spans_str:
+        return None, ""
+    m = re.match(r"^\(\s*(\d+)\s*([ABab]?)\s*\)$", spans_str.strip())
+    if not m:
+        return None, ""
+    cnt = int(m.group(1))
+    return (cnt if cnt > 0 else None), m.group(2).upper()
+
+
+def _extract_plan_note_default_beam_section(
+    doc,
+    bbox_mm: list[float],
+    precollected_text_ents: list | None = None,
+) -> dict | None:
+    """从同视图说明文字提取显式默认梁截面（如 '未注明次梁均为 200x400'），无显式声明返回 None。"""
+    x0, y0, x1, y1 = bbox_mm
+    source = precollected_text_ents if precollected_text_ents is not None else _collect_all_beam_label_entities(doc)
+    note_re = re.compile(r"未注明[^。\n]{0,16}?梁[^。\n]{0,12}?(\d{3})\s*[xX×\*]\s*(\d{3,4})")
+    for ent in source:
+        tx, ty = get_text_anchor_xy(ent)
+        if not (x0 <= tx <= x1 and y0 <= ty <= y1):
+            continue
+        txt = get_text_content(ent).replace("\n", " ").strip()
+        if "未注明" not in txt or "梁" not in txt:
+            continue
+        m = note_re.search(txt)
+        if m:
+            sec = parse_codex_beam_section(f"{m.group(1)}x{m.group(2)}")
+            if sec is not None:
+                raw_h = ent.dxf.get("handle", None)
+                clean_h = str(raw_h).strip() if (raw_h is not None and str(raw_h).strip()) else None
+                return {
+                    "b_mm": float(sec[0]),
+                    "h_mm": float(sec[1]),
+                    "label": txt[:40],
+                    "label_handle": clean_h,
+                    "source": "plan_note_default",
+                }
+    return None
+
+
+def _collect_leaders_in_bbox(doc, bbox_mm: list[float], mat: list[list[float]]) -> list[dict]:
+    """收集视图内 LEADER 引线（箭端 -> 文字端），用于跨空隙集中标注唯一归属。"""
+    x0, y0, x1, y1 = bbox_mm
+    leaders: list[dict] = []
+    try:
+        leader_ents = list(doc.modelspace().query("LEADER"))
+    except Exception:
+        return leaders
+    for ent in leader_ents:
+        try:
+            verts = list(ent.vertices)
+        except Exception:
+            continue
+        if len(verts) < 2:
+            continue
+        ax, ay = float(verts[0][0]), float(verts[0][1])
+        tx, ty = float(verts[-1][0]), float(verts[-1][1])
+        if not ((x0 <= ax <= x1 and y0 <= ay <= y1) or (x0 <= tx <= x1 and y0 <= ty <= y1)):
+            continue
+        g_arrow = apply_transform_2d((ax, ay), mat)
+        g_text = apply_transform_2d((tx, ty), mat)
+        raw_h = ent.dxf.get("handle", None)
+        clean_h = str(raw_h).strip() if (raw_h is not None and str(raw_h).strip()) else None
+        leaders.append({
+            "arrow_pt": g_arrow,
+            "text_pt": g_text,
+            "handle": clean_h,
+        })
+    return leaders
+
+
 def extract_beam_annotations(
     doc,
     bbox_mm: list[float],
@@ -213,14 +287,15 @@ def extract_beam_annotations(
     precollected_text_ents: list | None = None,
 ) -> dict[str, list[dict]]:
     """
-    一次性抽取三类梁标注（均已变换到对齐坐标系）：
-    - `central`：集中标注 `KL1(3) 250x600`（含编号 + 截面）；
+    一次性抽取三类梁标注与引线（均已变换到对齐坐标系）：
+    - `central`：集中标注 `KL1(3) 250x600`（含编号 + 跨数 + 截面）；
     - `marks`：仅编号 `KL1(3)`（用于同编号梁集中标注回查）；
-    - `bare`：跨内原位截面 `250x500`（无编号，仅作原位变截面，不得替代集中标注）。
+    - `bare`：跨内原位截面 `250x500`（无编号，仅作原位变截面，不得替代集中标注）；
+    - `leaders`：标注引线（箭端 + 文字端），辅助精确归属。
     """
     x0, y0, x1, y1 = bbox_mm
     source = precollected_text_ents if precollected_text_ents is not None else _collect_all_beam_label_entities(doc)
-    out: dict[str, list[dict]] = {"central": [], "marks": [], "bare": []}
+    out: dict[str, list[dict]] = {"central": [], "marks": [], "bare": [], "leaders": []}
     for ent in source:
         tx, ty = get_text_anchor_xy(ent)
         if not (x0 <= tx <= x1 and y0 <= ty <= y1):
@@ -229,25 +304,49 @@ def extract_beam_annotations(
         if not txt or len(txt) > 60:
             continue
         gx, gy = apply_transform_2d((tx, ty), mat)
-        rec = {"x": gx, "y": gy, "raw_text": txt[:40]}
+        raw_h = ent.dxf.get("handle", None)
+        clean_h = str(raw_h).strip() if (raw_h is not None and str(raw_h).strip()) else None
+        rec = {"x": gx, "y": gy, "raw_text": txt[:40], "handle": clean_h}
+
+        # 优先复用 Codex framing.beam_mark() 严格解析标准 KL/WKL 集中标注
+        cm = parse_codex_beam_mark(txt)
+        if cm is not None:
+            mk_name, sp_cnt, cant_flag, (cw, ch) = cm
+            out["central"].append({
+                **rec,
+                "mark_key": _norm_mark(mk_name, f"({sp_cnt}{cant_flag})"),
+                "mark_base": _norm_mark(mk_name, None, with_spans=False),
+                "span_count": int(sp_cnt),
+                "cantilever": cant_flag,
+                "b_mm": float(cw),
+                "h_mm": float(ch),
+            })
+            continue
+
         m = _CENTRAL_LABEL_RE.search(txt)
         if m:
             b_mm, h_mm = float(m.group(3)), float(m.group(4))
             if 120.0 <= b_mm <= 1000.0 and 200.0 <= h_mm <= 2000.0:
+                sp_cnt, cant_flag = _extract_span_info(m.group(2))
                 out["central"].append({
                     **rec,
                     "mark_key": _norm_mark(m.group(1), m.group(2)),
                     "mark_base": _norm_mark(m.group(1), None, with_spans=False),
+                    "span_count": sp_cnt,
+                    "cantilever": cant_flag,
                     "b_mm": b_mm,
                     "h_mm": h_mm,
                 })
             continue
         mm = _MARK_ONLY_RE.match(txt)
         if mm:
+            sp_cnt, cant_flag = _extract_span_info(mm.group(2))
             out["marks"].append({
                 **rec,
                 "mark_key": _norm_mark(mm.group(1), mm.group(2)),
                 "mark_base": _norm_mark(mm.group(1), None, with_spans=False),
+                "span_count": sp_cnt,
+                "cantilever": cant_flag,
             })
             continue
         mb = _BARE_SECTION_RE.match(txt)
@@ -255,28 +354,54 @@ def extract_beam_annotations(
             b_mm, h_mm = float(mb.group(1)), float(mb.group(2))
             if 120.0 <= b_mm <= 1000.0 and 200.0 <= h_mm <= 2000.0 and h_mm > b_mm:
                 out["bare"].append({**rec, "b_mm": b_mm, "h_mm": h_mm})
+    out["leaders"] = _collect_leaders_in_bbox(doc, bbox_mm, mat)
     return out
 
 
 BEAM_LABEL_OWNER_MAX_MM = 1800.0
 BEAM_LABEL_OWNER_AMBIGUITY_MM = 150.0
+BEAM_LEADER_TEXT_MAX_MM = 800.0
+BEAM_LEADER_ARROW_MAX_MM = 900.0
 
 
 def assign_label_owners(ann: dict[str, list[dict]], centerlines: list[list[list[float]]]) -> None:
     """
-    标注归属唯一化（P1 反幻觉）：每条集中标注 / 编号文字只归属“距离最近”的那根梁（含任意宽度的邻梁），
-    若最近两根梁距离差 < 150 mm（标注位于两梁正中、归属二义）则不归属任何梁，杜绝跨跨乱配。
-    结果写入标注的 `owner`（梁序号，无归属为 None）。
+    标注归属唯一化（P1 反幻觉 + WP2 引线锚定）：
+    - 若标注文字端 800 mm 内存在指向梁的 LEADER 引线，优先以引线箭端判定唯一归属（<= 900 mm）；
+    - 否则按标注文字锚点找唯一最近梁（<= 1800 mm）；
+    - 最近两根梁距离差 < 150 mm（归属二义）则置 `owner=None`，杜绝跨跨乱配。
     """
     if not centerlines:
         return
     segs = [LineString([tuple(c[0]), tuple(c[1])]) for c in centerlines]
     tree = STRtree(segs)
-    from shapely.geometry import Point
+    leaders = ann.get("leaders") or []
+    leader_pts = [Point(ld["text_pt"]) for ld in leaders]
+    leader_tree = STRtree(leader_pts) if leader_pts else None
 
     for kind in ("central", "marks"):
         for lb in ann.get(kind, []):
             pt = Point(lb["x"], lb["y"])
+            assigned_via_leader = False
+            if leader_tree is not None:
+                l_idxs = [int(i) for i in leader_tree.query(pt.buffer(BEAM_LEADER_TEXT_MAX_MM))]
+                l_cands = sorted(
+                    (leader_pts[i].distance(pt), i) for i in l_idxs
+                )
+                l_cands = [c for c in l_cands if c[0] <= BEAM_LEADER_TEXT_MAX_MM]
+                if l_cands:
+                    ld = leaders[l_cands[0][1]]
+                    ap = Point(ld["arrow_pt"])
+                    a_idxs = [int(i) for i in tree.query(ap.buffer(BEAM_LEADER_ARROW_MAX_MM))]
+                    a_ds = sorted((segs[i].distance(ap), i) for i in a_idxs)
+                    a_ds = [d for d in a_ds if d[0] <= BEAM_LEADER_ARROW_MAX_MM]
+                    if a_ds and (len(a_ds) == 1 or a_ds[1][0] - a_ds[0][0] >= BEAM_LABEL_OWNER_AMBIGUITY_MM):
+                        lb["owner"] = a_ds[0][1]
+                        lb["leader_anchored"] = True
+                        lb["leader_handle"] = ld.get("handle")
+                        assigned_via_leader = True
+            if assigned_via_leader:
+                continue
             idxs = [int(i) for i in tree.query(pt.buffer(BEAM_LABEL_OWNER_MAX_MM))]
             ds = sorted((segs[i].distance(pt), i) for i in idxs)
             ds = [d for d in ds if d[0] <= BEAM_LABEL_OWNER_MAX_MM]
@@ -309,9 +434,13 @@ def build_mark_section_table(central: list[dict]) -> dict[str, dict[str, set]]:
 
 
 def _label_belongs(lb: dict, perp: float, beam_idx: int | None) -> bool:
-    """已做归属唯一化时：必须是该梁的唯一最近归属（垂距 <= 1800 mm）；否则退回紧垂距 600 mm。"""
+    """引线锚定或已做归属唯一化时：必须是该梁的唯一归属；否则退回紧垂距 600 mm。"""
     if beam_idx is not None and "owner" in lb:
-        return lb["owner"] == beam_idx and perp <= BEAM_LABEL_OWNER_MAX_MM
+        if lb["owner"] != beam_idx:
+            return False
+        if lb.get("leader_anchored"):
+            return True
+        return perp <= BEAM_LABEL_OWNER_MAX_MM
     return perp <= BEAM_LABEL_PERP_TOL_MM
 
 
@@ -323,8 +452,8 @@ def match_beam_section(
     beam_idx: int | None = None,
 ) -> dict | None:
     """
-    严格匹配梁截面标注，返回 `{h_mm, b_mm, label, source}` 或 `None`（=> 调用方记 `beam_height_fallback`）。
-    优先级：跨内原位截面 `local_span_section` > 邻近集中标注 `direct_label` > 同编号回查 `same_mark_lookup`。
+    严格匹配梁截面标注，返回 `{h_mm, b_mm, label, source, label_handle, span_count}` 或 `None`（=> 调用方记 `beam_height_fallback`）。
+    优先级：跨内原位截面 `local_span_section` > 邻近/引线集中标注 `direct_label` > 同编号回查 `same_mark_lookup`。
     """
     (ax, ay), (bx, by) = centerline
     if math.hypot(bx - ax, by - ay) < 1.0:
@@ -345,15 +474,22 @@ def match_beam_section(
             best = (perp, lb)
     if best is not None:
         lb = best[1]
-        return {"h_mm": lb["h_mm"], "b_mm": lb["b_mm"], "label": lb["raw_text"], "source": "local_span_section"}
+        return {
+            "h_mm": lb["h_mm"],
+            "b_mm": lb["b_mm"],
+            "label": lb["raw_text"],
+            "label_handle": lb.get("handle"),
+            "span_count": None,
+            "source": "local_span_section",
+        }
 
-    # 2) 邻近集中标注（编号 + 截面）
+    # 2) 邻近或引线锚定集中标注（编号 + 截面）
     best = None
     for lb in ann.get("central", []):
         if abs(lb["b_mm"] - width_mm) > tol_w:
             continue
         t, perp, ln = _label_geometry(centerline, lb)
-        if t < -BEAM_LABEL_ALONG_MARGIN_MM or t > ln + BEAM_LABEL_ALONG_MARGIN_MM:
+        if not lb.get("leader_anchored") and (t < -BEAM_LABEL_ALONG_MARGIN_MM or t > ln + BEAM_LABEL_ALONG_MARGIN_MM):
             continue
         if not _label_belongs(lb, perp, beam_idx):
             continue
@@ -361,14 +497,21 @@ def match_beam_section(
             best = (perp, lb)
     if best is not None:
         lb = best[1]
-        return {"h_mm": lb["h_mm"], "b_mm": lb["b_mm"], "label": lb["raw_text"], "source": "direct_label"}
+        return {
+            "h_mm": lb["h_mm"],
+            "b_mm": lb["b_mm"],
+            "label": lb["raw_text"],
+            "label_handle": lb.get("handle"),
+            "span_count": lb.get("span_count"),
+            "source": "direct_label",
+        }
 
     # 3) 同编号梁集中标注回查：附近仅有编号文字，查同编号（唯一截面且宽度吻合）
     if mark_table:
         best = None
         for mk in ann.get("marks", []):
             t, perp, ln = _label_geometry(centerline, mk)
-            if t < -BEAM_LABEL_ALONG_MARGIN_MM or t > ln + BEAM_LABEL_ALONG_MARGIN_MM:
+            if not mk.get("leader_anchored") and (t < -BEAM_LABEL_ALONG_MARGIN_MM or t > ln + BEAM_LABEL_ALONG_MARGIN_MM):
                 continue
             if not _label_belongs(mk, perp, beam_idx):
                 continue
@@ -386,9 +529,198 @@ def match_beam_section(
                 "h_mm": h_mm,
                 "b_mm": b_mm,
                 "label": f"{mk['raw_text']} {int(b_mm)}x{int(h_mm)}",
+                "label_handle": mk.get("handle"),
+                "span_count": mk.get("span_count"),
                 "source": "same_mark_lookup",
             }
     return None
+
+
+def build_collinear_beam_chains(
+    paired: list[dict],
+    *,
+    angle_tol_deg: float = 2.0,
+    width_tol_mm: float = 30.0,
+    max_gap_mm: float = 1500.0,
+    max_overlap_mm: float = 300.0,
+) -> list[list[int]]:
+    """
+    将共线且梁宽一致的相邻梁跨聚合为连续梁链（允许跨柱/墙支座净空 <= 1500 mm）。
+    返回链列表，每条链内梁序号按沿轴向投影顺序排列。
+    """
+    n = len(paired)
+    if n == 0:
+        return []
+    cos_tol = math.cos(math.radians(angle_tol_deg))
+    meta: list[tuple[float, float, float, float, float, float, float, float]] = []
+    # (ax, ay, ux, uy, mx, my, ln, w)
+    for cand in paired:
+        res = cand["res"]
+        (ax, ay), (bx, by) = res["centerline_mm"]
+        dx, dy = float(bx) - float(ax), float(by) - float(ay)
+        ln = math.hypot(dx, dy)
+        if ln < 1.0:
+            meta.append((ax, ay, 1.0, 0.0, ax, ay, 0.0, float(res["thickness_mm"])))
+            continue
+        ux, uy = dx / ln, dy / ln
+        # 统一到半平面 [0, 180°)
+        if ux < -1e-9 or (abs(ux) <= 1e-9 and uy < 0.0):
+            ux, uy = -ux, -uy
+            ax, ay, bx, by = bx, by, ax, ay
+        mx, my = (float(ax) + float(bx)) * 0.5, (float(ay) + float(by)) * 0.5
+        meta.append((float(ax), float(ay), ux, uy, mx, my, ln, float(res["thickness_mm"])))
+
+    parent = list(range(n))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    # 使用 1D 法向桶快速召回共线候选，避免全对 O(n^2)
+    segs = [LineString([tuple(c["res"]["centerline_mm"][0]), tuple(c["res"]["centerline_mm"][1])]) for c in paired]
+    tree = STRtree(segs)
+    search_r = max_gap_mm + 200.0
+    for i in range(n):
+        ax1, ay1, ux1, uy1, mx1, my1, ln1, w1 = meta[i]
+        if ln1 < 1.0:
+            continue
+        for j in tree.query(segs[i].buffer(search_r)):
+            j = int(j)
+            if j <= i:
+                continue
+            ax2, ay2, ux2, uy2, mx2, my2, ln2, w2 = meta[j]
+            if ln2 < 1.0:
+                continue
+            if abs(w1 - w2) > width_tol_mm:
+                continue
+            dot = ux1 * ux2 + uy1 * uy2
+            if abs(dot) < cos_tol:
+                continue
+            # 取均向单位矢量（同向）
+            if dot < 0.0:
+                uxm, uym = ux1 - ux2, uy1 - uy2
+            else:
+                uxm, uym = ux1 + ux2, uy1 + uy2
+            lm = math.hypot(uxm, uym)
+            if lm < 1e-6:
+                continue
+            uxm, uym = uxm / lm, uym / lm
+            nxm, nym = -uym, uxm
+            perp_dist = abs((mx2 - mx1) * nxm + (my2 - my1) * nym)
+            if perp_dist > max(80.0, 0.35 * min(w1, w2)):
+                continue
+            # 沿均向投影计算端距
+            hl1, hl2 = ln1 * 0.5, ln2 * 0.5
+            c1 = mx1 * uxm + my1 * uym
+            c2 = mx2 * uxm + my2 * uym
+            lo1, hi1 = c1 - hl1, c1 + hl1
+            lo2, hi2 = c2 - hl2, c2 + hl2
+            gap = max(lo2 - hi1, lo1 - hi2)
+            if -max_overlap_mm <= gap <= max_gap_mm:
+                union(i, j)
+
+    groups: dict[int, list[int]] = {}
+    for i in range(n):
+        groups.setdefault(find(i), []).append(i)
+
+    chains: list[list[int]] = []
+    for members in groups.values():
+        if len(members) > 1:
+            ux0, uy0 = meta[members[0]][2], meta[members[0]][3]
+            members.sort(key=lambda idx: meta[idx][4] * ux0 + meta[idx][5] * uy0)
+        chains.append(members)
+    return chains
+
+
+def resolve_beam_sections_with_chains(
+    paired: list[dict],
+    ann: dict[str, list[dict]],
+    mark_table: dict[str, dict[str, set]] | None,
+    chains: list[list[int]],
+    plan_note_default: dict | None = None,
+) -> tuple[dict[int, dict], dict[int, int]]:
+    """
+    两遍梁截面解析：
+    - Pass 1：每跨独立调用 `match_beam_section()`（`local_span_section` > `direct_label` > `same_mark_lookup`）；
+    - Pass 2：共线连续梁链集中标注传播（`local_span_section` 绝不向外跨传播；冲突截面间留空不猜）；
+    - Pass 3：视图显式默认梁截面说明（如 '未注明次梁均为 200x400'）兜底。
+    返回 `(resolved_by_beam_idx, chain_id_by_beam_idx)`。
+    """
+    resolved: dict[int, dict] = {}
+    chain_id_map: dict[int, int] = {}
+
+    for i, cand in enumerate(paired):
+        res = cand["res"]
+        msec = match_beam_section(res["centerline_mm"], res["thickness_mm"], ann, mark_table, beam_idx=i)
+        if msec is not None:
+            resolved[i] = msec
+
+    for c_idx, chain in enumerate(chains):
+        for b_idx in chain:
+            chain_id_map[b_idx] = c_idx
+        if len(chain) < 2:
+            continue
+        known: list[tuple[int, int, dict]] = [
+            (pos, b_idx, resolved[b_idx])
+            for pos, b_idx in enumerate(chain)
+            if b_idx in resolved and resolved[b_idx]["source"] in ("direct_label", "same_mark_lookup")
+        ]
+        if not known:
+            continue
+        distinct_secs = {(round(r["b_mm"]), round(r["h_mm"])) for _, _, r in known}
+        for pos, b_idx in enumerate(chain):
+            if b_idx in resolved:
+                continue
+            w_mm = float(paired[b_idx]["res"]["thickness_mm"])
+            chosen: dict | None = None
+            if len(distinct_secs) == 1:
+                _, _, src = min(known, key=lambda item: abs(item[0] - pos))
+                if abs(src["b_mm"] - w_mm) <= BEAM_LABEL_WIDTH_TOL_MM:
+                    chosen = src
+            else:
+                left = next((item for item in reversed(known) if item[0] < pos), None)
+                right = next((item for item in known if item[0] > pos), None)
+                if left is not None and right is not None:
+                    l_sec = (round(left[2]["b_mm"]), round(left[2]["h_mm"]))
+                    r_sec = (round(right[2]["b_mm"]), round(right[2]["h_mm"]))
+                    if l_sec == r_sec and abs(left[2]["b_mm"] - w_mm) <= BEAM_LABEL_WIDTH_TOL_MM:
+                        chosen = left[2]
+                elif left is not None:
+                    sc = left[2].get("span_count")
+                    max_step = (int(sc) - 1) if (sc is not None and int(sc) >= 2) else 1
+                    if (pos - left[0]) <= max_step and abs(left[2]["b_mm"] - w_mm) <= BEAM_LABEL_WIDTH_TOL_MM:
+                        chosen = left[2]
+                elif right is not None:
+                    sc = right[2].get("span_count")
+                    max_step = (int(sc) - 1) if (sc is not None and int(sc) >= 2) else 1
+                    if (right[0] - pos) <= max_step and abs(right[2]["b_mm"] - w_mm) <= BEAM_LABEL_WIDTH_TOL_MM:
+                        chosen = right[2]
+            if chosen is not None:
+                resolved[b_idx] = {
+                    "h_mm": chosen["h_mm"],
+                    "b_mm": chosen["b_mm"],
+                    "label": chosen["label"],
+                    "label_handle": chosen.get("label_handle"),
+                    "span_count": chosen.get("span_count"),
+                    "source": "chain_central_propagation",
+                    "chain_id": c_idx,
+                }
+
+    if plan_note_default is not None:
+        for i, cand in enumerate(paired):
+            if i in resolved:
+                continue
+            if abs(plan_note_default["b_mm"] - float(cand["res"]["thickness_mm"])) <= BEAM_LABEL_WIDTH_TOL_MM:
+                resolved[i] = dict(plan_note_default)
+
+    return resolved, chain_id_map
 
 
 def _seg_proj_interval(seg_mm: tuple[tuple[float, float], tuple[float, float]], res: dict) -> tuple[float, float]:
@@ -575,16 +907,29 @@ def detect_beams_from_struct(
         mark_table = build_mark_section_table(labels)
         assign_label_owners(ann, [c["res"]["centerline_mm"] for c in paired])
         paired_idx = {id(c): i for i, c in enumerate(paired)}
+        chains = build_collinear_beam_chains(paired)
+        plan_note_default = _extract_plan_note_default_beam_section(
+            doc_struct, plan["bbox_mm"], precollected_text_ents=all_text_ents
+        )
+        resolved_sections, chain_id_map = resolve_beam_sections_with_chains(
+            paired, ann, mark_table, chains, plan_note_default=plan_note_default
+        )
         default_h = float(Counter(int(lb["h_mm"]) for lb in labels).most_common(1)[0][0]) if labels else 550.0
 
         beam_drop = float(struct_info.get("beam_struct_drop_mm", 0.0))
         targets: list[tuple[str, str, float, list[str]]] = []
         if target_sids:
+            plan_ez_map = plan.get("explicit_z_by_storey") or {}
             for sid in target_sids:
                 elev = storey_elev_map[sid]
                 t_fb: list[str] = []
+                z_src: str | None = None
                 if elev.get("struct_top_z_mm") is not None and not elev.get("struct_level_fallback"):
                     z_top = float(elev["struct_top_z_mm"])
+                elif elev.get("struct_level_fallback") and sid in plan_ez_map:
+                    # 仅对 Codex 双轨标高缺值层启用本图标题显式结构标高（如 "-0.05m 系梁结构平面图"），不污染楼板标高
+                    z_top = float(plan_ez_map[sid])
+                    z_src = "beam_plan_title"
                 else:
                     raw_z = float(elev["z_bottom_mm"])
                     # 若结构图显式声明“结构基准楼面标高”且存在统一 -100 mm 降标高，则在室内标准层扣减
@@ -595,16 +940,16 @@ def detect_beams_from_struct(
                     )
                     if elev.get("struct_level_fallback"):
                         t_fb.append("level_fallback:struct_from_arch")
-                targets.append((sid, elev["storey_name"], z_top, t_fb))
+                targets.append((sid, elev["storey_name"], z_top, t_fb, z_src))
         elif explicit_z is not None:
             ez_f = float(explicit_z)
             fallback_sid = min(
                 storey_elev_map.keys(),
                 key=lambda s: abs(float(storey_elev_map[s]["z_bottom_mm"]) - ez_f),
             )
-            targets.append((fallback_sid, storey_elev_map[fallback_sid]["storey_name"], ez_f, []))
+            targets.append((fallback_sid, storey_elev_map[fallback_sid]["storey_name"], ez_f, [], "beam_plan_explicit_z"))
 
-        for sid, sname, z_top, t_fb in targets:
+        for sid, sname, z_top, t_fb, z_src in targets:
             z_key = int(round(z_top / 50.0)) * 50
             exist_polys = accepted_polys_by_z.setdefault(z_key, [])
             exist_tree = STRtree(exist_polys) if exist_polys else None
@@ -623,13 +968,13 @@ def detect_beams_from_struct(
                     continue
 
                 res = cand["res"]
-                msec = match_beam_section(
-                    res["centerline_mm"], res["thickness_mm"], ann, mark_table, beam_idx=paired_idx[id(cand)],
-                )
+                b_i = paired_idx[id(cand)]
+                msec = resolved_sections.get(b_i)
                 if msec is not None:
                     h_mm, lbl_text, lbl_source = msec["h_mm"], msec["label"], msec["source"]
+                    lbl_handle = msec.get("label_handle")
                 else:
-                    h_mm, lbl_text, lbl_source = default_h, None, None
+                    h_mm, lbl_text, lbl_source, lbl_handle = default_h, None, None, None
                 z_bot = z_top - h_mm
                 exist_polys.append(poly)
                 added_this_target += 1
@@ -649,10 +994,26 @@ def detect_beams_from_struct(
                     "label_source": lbl_source,
                     "source_type": "struct_double_line_beam",
                 }
+                if z_src:
+                    prov["z_source"] = z_src
+                if lbl_handle:
+                    prov["label_handle"] = lbl_handle
+                if b_i in chain_id_map:
+                    prov["chain_id"] = f"{plan['view_id']}-CH{chain_id_map[b_i]:03d}"
                 if cand.get("insert_path"):
                     prov["insert_path"] = list(cand["insert_path"])
                 if beam_fb:
                     prov["fallback_reasons"] = list(beam_fb)
+                if not lbl_text:
+                    conf = 0.55
+                elif lbl_source == "same_mark_lookup":
+                    conf = 0.66
+                elif lbl_source == "chain_central_propagation":
+                    conf = 0.68
+                elif lbl_source == "plan_note_default":
+                    conf = 0.62
+                else:
+                    conf = 0.72
                 all_beams.append({
                     "element_id": f"B-{sid}-{len(all_beams) + 1:04d}",
                     "category": "beam",
@@ -671,7 +1032,7 @@ def detect_beams_from_struct(
                     "parent_id": None,
                     "provenance": prov,
                     "fallback_reasons": beam_fb,
-                    "confidence": (0.55 if not lbl_text else (0.66 if lbl_source == "same_mark_lookup" else 0.72)),
+                    "confidence": conf,
                     "warnings": [],
                 })
             if is_dedicated and added_this_target > 0:

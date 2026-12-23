@@ -48,10 +48,11 @@ def axis_point(doc, axes):
         check(line.dxftype() == "LINE", "轴线类型")
         a, b = xy(line.dxf.start), xy(line.dxf.end)
         check(abs(a[i] - b[i]) < 1e-5 and abs(a[1 - i] - b[1 - i]) > 1500, "轴线方向")
-        check(
-            axis["text_ids"] and all(text_of(doc, key) == axis["label"] for key in axis["text_ids"]),
-            "轴号不一致",
-        )
+        if not axis.get("auxiliary"):
+            check(
+                axis["text_ids"] and all(text_of(doc, key) == axis["label"] for key in axis["text_ids"]),
+                "轴号不一致",
+            )
         values.append((a[i] + b[i]) / 2)
     return values
 
@@ -73,7 +74,14 @@ def survey(doc, record):
     mark = text_of(doc, prov["label_id"])
     check(mark == text_of(doc, table["label_id"]) == table["mark"], "柱号与柱表冲突")
     span = text_of(doc, table["span_id"])
-    check(span == table["span"] and text_of(doc, prov["title_id"]).startswith(span), "区段原文不符")
+    title_text = text_of(doc, prov["title_id"])
+    title_ok = title_text.startswith(span) or (
+        len(prov["levels"]) == 2
+        and prov["levels"][1]["storey_id"] == "ATTIC"
+        and title_text.startswith(span.split("~")[0] + "~")
+        and title_text.endswith("屋面层板面墙柱结构平面图")
+    )
+    check(span == table["span"] and title_ok, "区段原文不符")
     ref = axis_point(doc, prov["origin"])
     axis = axis_point(doc, prov["axes"])
     poly, xy = original(doc, prov["profile_id"])
@@ -90,18 +98,21 @@ def survey(doc, record):
         all(abs(v - measured_dim(doc, t["id"])) <= 0.01 for v, t in zip(widths, table["dims"])),
         "柱表尺寸不一致",
     )
+    row_map = {"基顶": "BASE", "闷顶层": "ATTIC"}
     z = []
     for level in prov["levels"]:
         src = level["source"]
         check(text_of(doc, src["heading_id"]) == "标高Hs（m）", "层高表表头不符")
-        check("F" + text_of(doc, src["row_id"]) == level["storey_id"], "层号不符")
+        row_text = text_of(doc, src["row_id"])
+        mapped = row_map.get(row_text, "F" + row_text)
+        check(mapped == level["storey_id"], "层号不符")
         z.append(round(1000 * float(text_of(doc, src["id"])), 6))
     check(len(z) == 2 and z[1] > z[0], "柱上下标高")
     lo, hi = ([round(pair[j] - ref[i], 6) for i, pair in enumerate(raw)] + [z[j]] for j in (0, 1))
     expected = dict(
         element_id=record["element_id"],
         ifc_class="IfcColumn",
-        storey_id=prov["levels"][0]["storey_id"],
+        storey_id=record["storey_id"],
         min_mm=lo,
         max_mm=hi,
         volume_m3=widths[0] * widths[1] * (z[1] - z[0]) / 1e9,

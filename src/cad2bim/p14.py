@@ -258,9 +258,9 @@ def reserve(rows, unknown):
     return confirmed, deferred
 
 
-def process(p11, root=Path("artifacts")):
+def process(p11, root=Path("artifacts"), *, allow_xy_only=False):
     p11 = p11.resolve()
-    ds, cols = inputs(p11)
+    ds, cols = inputs(p11, allow_xy_only=allow_xy_only)
     report = Path(load(p11 / "report.json")["p07_report"])
     view_id = load(p11 / "report.json")["view_id"]
     rows, ctx = ds.view(ds.fr["views"][view_id]["title"], "architecture")

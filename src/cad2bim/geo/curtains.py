@@ -99,6 +99,18 @@ def storey_height(floors):
     return delta
 
 
+def storey_window(floors, storey_id):
+    """返回目标楼层的建筑完成面底标高与层高（优先使用下一层完成面标高差）。"""
+    order = ["F1", "F2", "F3", "ATTIC"]
+    require(storey_id in order[:-1], "不支持的幕墙楼层 " + str(storey_id))
+    idx = order.index(storey_id)
+    base = one_floor(floors, storey_id)
+    upper = one_floor(floors, order[idx + 1])
+    delta = upper - base
+    require(delta >= 2400, "层高不足 " + storey_id)
+    return base, delta
+
+
 def one_floor(floors, storey_id):
     for row in floors:
         if row.get("storey_id") == storey_id and row.get("arch_finish_z_mm") is not None:
@@ -327,9 +339,10 @@ def on_side(gap, vertical, side):
     return False
 
 
-def attach_plane(unit, gaps, vertical, side):
+def attach_plane(unit, gaps, vertical, side, *, allow_stepped_facade=False):
     best = None
     width = unit["u1_mm"] - unit["u0_mm"]
+    candidates = []
     for gap in gaps:
         line = gap.get("line") or []
         if len(line) != 3:
@@ -338,8 +351,6 @@ def attach_plane(unit, gaps, vertical, side):
             continue
         if not vertical and abs(line[0]) < 1e-6:
             continue
-        if not on_side(gap, vertical, side):
-            continue
         span = gap_span(gap, vertical)
         overlap = min(unit["u1_mm"], span["u1"]) - max(unit["u0_mm"], span["u0"])
         if overlap <= 0:
@@ -347,16 +358,41 @@ def attach_plane(unit, gaps, vertical, side):
         ratio = overlap / max(width, 1.0)
         if ratio < OVERLAP_RATIO:
             continue
-        score = (ratio, -abs((span["u0"] + span["u1"]) / 2 - (unit["u0_mm"] + unit["u1_mm"]) / 2))
-        if best is None or score > best["score"]:
-            best = dict(
-                gap_id=gap.get("id"),
-                plane_mm=round(plane_of(gap, vertical), 3),
-                thickness_mm=float(gap.get("thickness_mm") or 0),
-                wall_id=gap.get("before"),
-                ratio=round(ratio, 6),
+        plane = plane_of(gap, vertical)
+        center_err = abs((span["u0"] + span["u1"]) / 2 - (unit["u0_mm"] + unit["u1_mm"]) / 2)
+        if on_side(gap, vertical, side):
+            score = (ratio, -center_err)
+            if best is None or score > best["score"]:
+                best = dict(
+                    score=score,
+                    gap_id=gap.get("id"),
+                    plane_mm=round(plane, 3),
+                    thickness_mm=float(gap.get("thickness_mm") or 0),
+                    wall_id=gap.get("before"),
+                    ratio=round(ratio, 6),
+                )
+        elif allow_stepped_facade and side == "南" and not vertical and plane < FACADE_NORTH_MM - 2000.0:
+            candidates.append(
+                dict(
+                    plane=plane,
+                    score=(ratio, -center_err),
+                    gap_id=gap.get("id"),
+                    plane_mm=round(plane, 3),
+                    thickness_mm=float(gap.get("thickness_mm") or 0),
+                    wall_id=gap.get("before"),
+                    ratio=round(ratio, 6),
+                )
             )
-    return best
+    if best is not None:
+        best.pop("score", None)
+        return best
+    if candidates:
+        # 退台南外墙取该横向重叠区间上最靠南（Y 最小）的外侧水平缺口。
+        chosen = min(candidates, key=lambda c: (round(c["plane"], 1), -c["score"][0], -c["score"][1]))
+        chosen.pop("score", None)
+        chosen.pop("plane", None)
+        return chosen
+    return None
 
 
 def group_bands(units, vertical):
@@ -518,18 +554,35 @@ def dedupe(openings, bands):
     return rows
 
 
-def build(elevations, gaps, openings, floors):
+def build(
+    elevations,
+    gaps,
+    openings,
+    floors,
+    *,
+    storey_id="F2",
+    allow_stepped_facade=False,
+    allow_empty=False,
+):
     """elevations 为已标定的立面；返回幕墙带、去重清单、汇总和立面单元。"""
     require(elevations, "没有立面")
-    height = storey_height(floors)
-    base = one_floor(floors, "F2")
+    if storey_id == "F2":
+        height = storey_height(floors)
+        base = one_floor(floors, "F2")
+    else:
+        base, height = storey_window(floors, storey_id)
+    storey_label = {"F1": "首层", "F2": "二层", "F3": "三层"}.get(storey_id, storey_id)
     units = []
     facades = []
     for elevation in elevations:
         attached = []
         for unit in elevation_units(elevation["rows"], elevation["cal"], base, height):
             plane = attach_plane(
-                unit, gaps, elevation["cal"]["vertical"], elevation["cal"]["side"]
+                unit,
+                gaps,
+                elevation["cal"]["vertical"],
+                elevation["cal"]["side"],
+                allow_stepped_facade=allow_stepped_facade,
             )
             if plane is None:
                 continue
@@ -555,7 +608,8 @@ def build(elevations, gaps, openings, floors):
                 units=attached,
             )
         )
-    require(units, "没有通高玻璃单元")
+    if not allow_empty:
+        require(units, "没有通高玻璃单元")
     bands = []
     for vertical in (False, True):
         subset = [unit for unit in units if unit["vertical"] is vertical]
@@ -577,7 +631,7 @@ def build(elevations, gaps, openings, floors):
         band["warnings"] = []
         if band["z0_mm"] > base + 1:
             band["warnings"].append(
-                f"窗台比二层完成面高 {round(band['z0_mm'] - base, 3)} mm，按通高玻璃单元暂列"
+                f"窗台比{storey_label}完成面高 {round(band['z0_mm'] - base, 3)} mm，按通高玻璃单元暂列"
             )
         result.append(band)
     rows = dedupe(openings, result)

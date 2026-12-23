@@ -20,6 +20,7 @@ from cad2bim.geo.curtains import (
     one_floor,
     plan_axes,
     storey_height,
+    storey_window,
 )
 from cad2bim.geo.framing_sources import DrawingSet
 from cad2bim.p02 import dump, embedded, load
@@ -33,7 +34,7 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def side_view(opening, facade):
+def side_view(opening, facade, *, allow_stepped_facade=False):
     start, end = opening["start_mm"][:2], opening["end_mm"][:2]
     if facade["vertical"]:
         if abs(start[0] - end[0]) > 1:
@@ -44,11 +45,20 @@ def side_view(opening, facade):
     if abs(start[1] - end[1]) > 1:
         return False
     if facade["side"] == "南":
+        if allow_stepped_facade:
+            return start[1] < FACADE_NORTH_MM - 2000.0
         return start[1] <= FACADE_SOUTH_MM
     return start[1] >= FACADE_NORTH_MM
 
 
-def process(p16, root=Path("artifacts")):
+def process(
+    p16,
+    root=Path("artifacts"),
+    *,
+    allow_empty=False,
+    allow_xy_only=False,
+    allow_stepped_facade=False,
+):
     p16 = p16.resolve()
     p16_report = load(p16 / "report.json")
     openings = load(p16 / "openings.json")["openings"]
@@ -58,14 +68,20 @@ def process(p16, root=Path("artifacts")):
         "需要 P16.1 批次",
     )
     require(p16_report.get("run_id") == p16.name, "P16 批次目录不符")
+    doors = p16_report.get("doors", 0)
+    windows = p16_report.get("windows", 0)
+    plain_openings = p16_report.get("openings", 0)
+    unresolved = p16_report.get("unresolved", 0)
     require(
-        p16_report.get("doors") == 12
-        and p16_report.get("windows") == 4
-        and p16_report.get("voids") == 16
-        and p16_report.get("unresolved") == 6,
-        "P16 门窗与开洞数量不符",
+        len(openings) == p16_report.get("eligible")
+        and doors + windows + plain_openings + unresolved == len(openings),
+        "P16 门窗与候选数量不符",
     )
-    require(len(openings) == 22, "P16 候选数量不符")
+    require(
+        p16_report.get("voids") == sum(row.get("void_profile_mm") is not None for row in openings),
+        "P16 开洞体数量与清单不符",
+    )
+    storey_id = p16_report["storey_id"]
     p14 = Path(p16_report["p14"]).resolve()
     p14_report = load(p14 / "report.json")
     require(p14_report.get("ok"), "P14 未放行")
@@ -73,7 +89,8 @@ def process(p16, root=Path("artifacts")):
     ds = DrawingSet(
         Path(p11["p07_report"]),
         p16_report["case_key"].split(":")[1],
-        p16_report["storey_id"],
+        storey_id,
+        allow_xy_only=allow_xy_only,
     )
     pair = one(
         (row for row in ds.fr["pairs"] if row["pair_id"] == p16_report["frame"]["pair"]),
@@ -85,7 +102,8 @@ def process(p16, root=Path("artifacts")):
     target = one((row for row in grids["views"] if row["view_id"] == pair["architecture"]), "平面轴网")
     axes = plan_axes(target["intersections"], p16_report["origin_mm"])
     heights = storey_height(ds.lv["floors"])
-    base = one_floor(ds.lv["floors"], "F2")
+    base, actual_height = storey_window(ds.lv["floors"], storey_id)
+    stepped = allow_stepped_facade
     views = [row for row in plans["views"] if "立面" in row["title"]]
     require(len(views) == 2, "建筑立面图框数量不符")
     elevations = []
@@ -100,7 +118,13 @@ def process(p16, root=Path("artifacts")):
                 )
             )
     bands, dedupe, summary, facades = build(
-        elevations, drawing["gaps"], openings, ds.lv["floors"]
+        elevations,
+        drawing["gaps"],
+        openings,
+        ds.lv["floors"],
+        storey_id=storey_id,
+        allow_stepped_facade=stepped,
+        allow_empty=allow_empty,
     )
     decisions = {row["opening_id"]: row for row in dedupe}
     for facade in facades:
@@ -115,7 +139,7 @@ def process(p16, root=Path("artifacts")):
                 category=row["category"],
             )
             for row in openings
-            if row.get("z_bottom_mm") is not None and side_view(row, facade)
+            if row.get("z_bottom_mm") is not None and side_view(row, facade, allow_stepped_facade=stepped)
         ]
     summary.update(
         version="P17.1",
@@ -123,7 +147,8 @@ def process(p16, root=Path("artifacts")):
         case_key=p16_report["case_key"],
         storey_id=p16_report["storey_id"],
         storey_base_z_mm=base,
-        storey_height_mm=heights,
+        storey_height_mm=actual_height,
+        datum_calibration_height_mm=heights,
         elevations=len(elevations),
         walls_added_mm=0,
         filled_mm=0,

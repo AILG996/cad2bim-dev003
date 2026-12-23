@@ -17,6 +17,7 @@ from collections import Counter, defaultdict
 
 from cad2bim.exceptions import InvalidGeometryError
 from cad2bim.views.dxf_utils import (
+    decode_dxf_escapes,
     get_text_anchor_xy,
     get_text_candidate_points,
     get_text_content,
@@ -26,6 +27,24 @@ from cad2bim.views.dxf_utils import (
 
 ELEV_TEXT_RE = re.compile(
     r"^(?:%%[pP]|±|\+)?(-?\d+(?:\.\d{1,3})?)(?:\s*[\(（]([^\)）]{1,12})[\)）])?$"
+)
+_ELEV_BLOCK_KEYWORDS = ("ELEV", "LEVL", "BG")
+_CN_STOREY_NUM = {
+    "首": 1, "一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
+    "六": 6, "七": 7, "八": 8, "九": 9, "十": 10,
+}
+_INLINE_STOREY_ELEV_RE = re.compile(
+    r"(地下[一二三四五1-5]层|负[一二三四五1-5]层|B[1-5]|"
+    r"屋面层?|屋顶层?|机房层|闷顶层?|首层|"
+    r"[一二三四五六七八九十1-9]\d?层|[1-9]\d?F)"
+    r"[^0-9\-±]{0,10}?(?:%%[pP]|±|\+)?(-?\d+\.\d{2,3})\s*[mM米]?",
+    re.IGNORECASE,
+)
+_STOREY_LABEL_ONLY_RE = re.compile(
+    r"^(地下[一二三四五1-5]层|负[一二三四五1-5]层|B[1-5]|"
+    r"屋面层?|屋顶层?|机房层|闷顶层?|首层|"
+    r"[一二三四五六七八九十1-9]\d?层|[1-9]\d?F)(?:结构|建筑|板面|楼面|完成面)?(?:标高)?$",
+    re.IGNORECASE,
 )
 
 INT_TO_CN_STOREY = {
@@ -199,8 +218,177 @@ def _select_above_ground_sequence(
     return [zero_cand] + [positives[i] for i in chosen_idxs]
 
 
-def _extract_verified_columns(doc) -> list[dict]:
-    """从 DXF 模型空间提取通过 1:1 物理比例自验的垂直标高列。"""
+def _attrib_candidate_points(att) -> list[tuple[float, float]]:
+    pts: list[tuple[float, float]] = []
+    if att.dxf.hasattr("insert"):
+        ins = att.dxf.insert
+        pts.append((float(ins.x), float(ins.y)))
+    halign = int(att.dxf.get("halign", 0) or 0)
+    valign = int(att.dxf.get("valign", 0) or 0)
+    if (halign != 0 or valign != 0) and att.dxf.hasattr("align_point"):
+        ap = att.dxf.align_point
+        ap_xy = (float(ap.x), float(ap.y))
+        if not pts or abs(ap_xy[0] - pts[0][0]) > 1e-6 or abs(ap_xy[1] - pts[0][1]) > 1e-6:
+            pts.append(ap_xy)
+    return pts
+
+
+def _iter_elevation_text_records(doc) -> list[tuple[float, float, str, str, list[tuple[float, float]]]]:
+    """统一读取模型空间文字、图块 ATTRIB 属性及轻量标高块内文字（去重）。"""
+    records: list[tuple[float, float, str, str, list[tuple[float, float]]]] = []
+    seen: set[tuple[float, float, str]] = set()
+    msp = doc.modelspace()
+
+    def _add(px: float, py: float, txt: str, layer: str, cand_pts: list[tuple[float, float]]) -> None:
+        if not txt:
+            return
+        key = (round(px, 1), round(py, 1), txt)
+        if key in seen:
+            return
+        seen.add(key)
+        records.append((px, py, txt, layer, cand_pts))
+
+    for ent in msp.query("TEXT MTEXT"):
+        txt = get_text_content(ent)
+        if not txt:
+            continue
+        cand_pts = get_text_candidate_points(ent)
+        px, py = get_text_anchor_xy(ent)
+        _add(px, py, txt, ent.dxf.layer, cand_pts)
+
+    for ins in msp.query("INSERT"):
+        try:
+            attribs = list(ins.attribs)
+        except Exception:
+            attribs = []
+        for att in attribs:
+            raw = decode_dxf_escapes(att.dxf.get("text", "") or "")
+            txt = raw.replace("\r", " ").replace("\n", " ").strip()
+            if not txt:
+                continue
+            cand_pts = _attrib_candidate_points(att)
+            if not cand_pts:
+                continue
+            px, py = cand_pts[1] if len(cand_pts) >= 2 else cand_pts[0]
+            _add(px, py, txt, att.dxf.layer, cand_pts)
+
+        blk_name = str(ins.dxf.get("name", "") or "")
+        blk_u = blk_name.upper()
+        if any(k in blk_u for k in _ELEV_BLOCK_KEYWORDS) or ("标高" in blk_name):
+            try:
+                for vent in ins.virtual_entities():
+                    if vent.dxftype() not in ("TEXT", "MTEXT"):
+                        continue
+                    txt = get_text_content(vent)
+                    if not txt:
+                        continue
+                    cand_pts = get_text_candidate_points(vent)
+                    if not cand_pts:
+                        continue
+                    px, py = get_text_anchor_xy(vent)
+                    _add(px, py, txt, vent.dxf.layer, cand_pts)
+            except Exception:
+                continue
+
+    return records
+
+
+def _parse_storey_id_from_label(label: str) -> str | None:
+    if not label:
+        return None
+    t = label.strip().upper().replace(" ", "")
+    if "闷顶" in t:
+        return "ATTIC"
+    if "机房" in t:
+        return "M1"
+    if any(k in t for k in ("屋面", "屋顶", "RF", "ROOF")):
+        return "RF"
+    if "首层" in t:
+        return "F1"
+    m_b = re.match(r"^(?:地下|负|B)([一二三四五1-5])层?$", t)
+    if m_b:
+        tok = m_b.group(1)
+        n = _CN_STOREY_NUM.get(tok) or (int(tok) if tok.isdigit() else None)
+        if n is not None:
+            return f"B{n}"
+    m_f = re.match(r"^([一二三四五六七八九十1-9]\d?)(?:层|F)$", t)
+    if m_f:
+        tok = m_f.group(1)
+        if tok.isdigit():
+            n = int(tok)
+        elif tok in _CN_STOREY_NUM:
+            n = _CN_STOREY_NUM[tok]
+        elif tok.startswith("十") and len(tok) == 2 and tok[1] in _CN_STOREY_NUM:
+            n = 10 + _CN_STOREY_NUM[tok[1]]
+        elif "十" in tok:
+            p0, p1 = tok.split("十", 1)
+            if p0 in _CN_STOREY_NUM and (p1 == "" or p1 in _CN_STOREY_NUM):
+                n = _CN_STOREY_NUM[p0] * 10 + (0 if p1 == "" else _CN_STOREY_NUM[p1])
+            else:
+                n = None
+        else:
+            n = None
+        if n is not None and 1 <= n <= 99:
+            return f"F{n}"
+    return None
+
+
+def _extract_struct_table_elevations(doc_struct) -> dict[str, list[float]]:
+    """从结构图文字/表格/属性中提取楼层标签对应的标高值（毫米）。"""
+    records = _iter_elevation_text_records(doc_struct)
+    if not records:
+        return {}
+
+    mapped: dict[str, list[float]] = defaultdict(list)
+    label_rows: list[tuple[float, float, str]] = []
+    num_rows: list[tuple[float, float, float]] = []
+
+    for px, py, txt, layer, _ in records:
+        # 1) 行内模式：二层板面标高 3.800 / 屋面层 10.500 / B1 -4.500
+        m_in = _INLINE_STOREY_ELEV_RE.search(txt)
+        if m_in:
+            sid = _parse_storey_id_from_label(m_in.group(1))
+            val_m = float(m_in.group(2))
+            if sid and -20.0 <= val_m <= 120.0:
+                mapped[sid].append(round(val_m * 1000.0, 1))
+                continue
+
+        # 2) 分格表格模式：分别收集楼层标签与独立标高数值
+        m_lbl = _STOREY_LABEL_ONLY_RE.match(txt)
+        if m_lbl:
+            sid = _parse_storey_id_from_label(m_lbl.group(1))
+            if sid:
+                label_rows.append((px, py, sid))
+            continue
+
+        m_num = ELEV_TEXT_RE.match(txt)
+        if m_num:
+            num_str = m_num.group(1)
+            val_m = float(num_str)
+            if not (-20.0 <= val_m <= 120.0):
+                continue
+            ly_u = layer.upper()
+            if "." not in num_str and not (
+                "ELEV" in ly_u or "LEVL" in ly_u or "标高" in layer or "±" in txt or "%%P" in txt.upper()
+            ):
+                continue
+            num_rows.append((px, py, val_m))
+
+    for lx, ly, sid in label_rows:
+        candidates = [
+            (nx - lx, val_m)
+            for nx, ny, val_m in num_rows
+            if abs(ny - ly) <= 600.0 and 0.0 < (nx - lx) <= 15000.0
+        ]
+        if candidates:
+            candidates.sort(key=lambda it: it[0])
+            mapped[sid].append(round(candidates[0][1] * 1000.0, 1))
+
+    return dict(mapped)
+
+
+def _extract_verified_columns(doc, min_uniq_pos: int = 3) -> list[dict]:
+    """从 DXF 模型空间、图块属性及轻量标高块提取通过 1:1 物理比例自验的垂直标高列。"""
     circles = _collect_axis_circles(doc)
     bucket_size = 2000.0
     circles_by_bucket: dict[tuple[int, int], list[tuple[float, float, float]]] = defaultdict(list)
@@ -208,8 +396,7 @@ def _extract_verified_columns(doc) -> list[dict]:
         circles_by_bucket[(int(cx // bucket_size), int(cy // bucket_size))].append((cx, cy, r))
 
     elev_pts: list[tuple[float, float, float, str, str]] = []
-    for ent in doc.modelspace().query("TEXT MTEXT"):
-        txt = get_text_content(ent)
+    for px, py, txt, ly, cand_pts in _iter_elevation_text_records(doc):
         m = ELEV_TEXT_RE.match(txt)
         if not m:
             continue
@@ -219,20 +406,17 @@ def _extract_verified_columns(doc) -> list[dict]:
         if not (-20.0 <= val_m <= 120.0):
             continue
 
-        ly = ent.dxf.layer
         ly_u = ly.upper()
         # 无小数点的纯整数（例如 '9' 或 '0(1F)'）仅在标高图层或带括号说明时保留
         if "." not in num_str:
             if not (("ELEV" in ly_u) or ("LEVL" in ly_u) or ("标高" in ly) or bool(tag)):
                 continue
 
-        cand_pts = get_text_candidate_points(ent)
         if not cand_pts:
             continue
         if _is_inside_any_circle(cand_pts, circles_by_bucket, bucket_size=bucket_size):
             continue
 
-        px, py = get_text_anchor_xy(ent)
         elev_pts.append((px, py, val_m, tag, txt))
 
     if not elev_pts:
@@ -276,7 +460,7 @@ def _extract_verified_columns(doc) -> list[dict]:
                     core_items.append(it)
 
             uniq_pos = {round(it[2], 3) for it in core_items if it[2] > 0.0}
-            if len(uniq_pos) < 3:
+            if len(uniq_pos) < min_uniq_pos:
                 continue
 
             max_core_val = max(uniq_pos)
@@ -313,6 +497,149 @@ def _extract_verified_columns(doc) -> list[dict]:
     return verified_cols
 
 
+def _build_result_from_columns(
+    verified_cols: list[dict],
+    target_above: list[str],
+    basement_storeys: list[str],
+    source_type: str,
+) -> tuple[list[dict] | None, str | None]:
+    if not verified_cols:
+        return None, "no_verified_columns"
+
+    vote_counter: Counter = Counter()
+    core_flags: dict[float, bool] = {}
+    tags_by_elev: dict[float, set[str]] = defaultdict(set)
+
+    for col in verified_cols:
+        for item in col["values"]:
+            v_mm = round(float(item["elevation_mm"]), 1)
+            vote_counter[v_mm] += 1
+            core_flags[v_mm] = core_flags.get(v_mm, False) or bool(item["is_core"])
+            tags_by_elev[v_mm].update(item["tags"])
+
+    above_cands = [
+        {
+            "elevation_mm": v_mm,
+            "votes": cnt,
+            "is_core": core_flags[v_mm],
+            "tags": sorted(tags_by_elev[v_mm]),
+        }
+        for v_mm, cnt in vote_counter.items()
+        if v_mm >= -1.0
+    ]
+
+    chosen_above = _select_above_ground_sequence(above_cands, target_above)
+    if not chosen_above:
+        return None, f"标高候选无法匹配楼层序列 {target_above}；已检出候选={sorted(vote_counter.items())}"
+
+    result: list[dict] = []
+    if basement_storeys:
+        neg_cands = sorted(
+            [(v_mm, cnt) for v_mm, cnt in vote_counter.items() if v_mm <= -2000.0],
+            key=lambda kv: (-kv[1], kv[0]),
+        )
+        if len(neg_cands) < len(basement_storeys):
+            return None, f"地下室楼层 {basement_storeys} 缺少通过 1:1 自验的负标高候选；已检出={neg_cands}"
+        chosen_neg = sorted([v for v, _ in neg_cands[: len(basement_storeys)]])
+        for sid, v_mm in zip(basement_storeys, chosen_neg):
+            result.append({
+                "storey_id": sid,
+                "storey_name": _storey_name_from_id(sid),
+                "elevation_mm": v_mm,
+                "kind": "arch_finish",
+                "source_type": source_type,
+                "votes": vote_counter[v_mm],
+                "verified_columns": len(verified_cols),
+                "is_core_1to1": core_flags.get(v_mm, False),
+            })
+
+    for sid, cand in zip(target_above, chosen_above):
+        v_mm = cand["elevation_mm"]
+        result.append({
+            "storey_id": sid,
+            "storey_name": _storey_name_from_id(sid),
+            "elevation_mm": v_mm,
+            "kind": "arch_finish",
+            "source_type": source_type,
+            "votes": cand["votes"],
+            "verified_columns": len(verified_cols),
+            "is_core_1to1": cand["is_core"],
+            "tags": cand["tags"],
+        })
+
+    result.sort(key=lambda e: e["elevation_mm"])
+    return result, None
+
+
+def _build_result_from_struct_table(
+    table_map: dict[str, list[float]],
+    target_above: list[str],
+    basement_storeys: list[str],
+) -> list[dict] | None:
+    if not table_map:
+        return None
+
+    vote_counter: Counter = Counter()
+    tags_by_elev: dict[float, set[str]] = defaultdict(set)
+    for sid, vals in table_map.items():
+        for v_mm in vals:
+            rv = round(float(v_mm), 1)
+            vote_counter[rv] += 1
+            tags_by_elev[rv].add(sid)
+
+    above_cands = [
+        {
+            "elevation_mm": v_mm,
+            "votes": cnt,
+            "is_core": True,
+            "tags": sorted(tags_by_elev[v_mm]),
+        }
+        for v_mm, cnt in vote_counter.items()
+        if v_mm >= -1.0
+    ]
+    chosen_above = _select_above_ground_sequence(above_cands, target_above)
+    if not chosen_above:
+        return None
+
+    result: list[dict] = []
+    if basement_storeys:
+        neg_cands = sorted(
+            [(v_mm, cnt) for v_mm, cnt in vote_counter.items() if v_mm <= -2000.0],
+            key=lambda kv: (-kv[1], kv[0]),
+        )
+        if len(neg_cands) < len(basement_storeys):
+            return None
+        chosen_neg = sorted([v for v, _ in neg_cands[: len(basement_storeys)]])
+        for sid, v_mm in zip(basement_storeys, chosen_neg):
+            result.append({
+                "storey_id": sid,
+                "storey_name": _storey_name_from_id(sid),
+                "elevation_mm": v_mm,
+                "kind": "arch_finish",
+                "source_type": "struct_elevation_table_fallback",
+                "votes": vote_counter[v_mm],
+                "verified_columns": 0,
+                "is_core_1to1": False,
+                "tags": sorted(tags_by_elev[v_mm]),
+            })
+
+    for sid, cand in zip(target_above, chosen_above):
+        result.append({
+            "storey_id": sid,
+            "storey_name": _storey_name_from_id(sid),
+            "elevation_mm": cand["elevation_mm"],
+            "kind": "arch_finish",
+            "source_type": "struct_elevation_table_fallback",
+            "votes": cand["votes"],
+            "verified_columns": 0,
+            "is_core_1to1": False,
+            "tags": cand["tags"],
+        })
+
+    result.sort(key=lambda e: e["elevation_mm"])
+    return result
+
+
 def extract_storey_elevations(
     doc_arch,
     views: list[dict],
@@ -323,6 +650,10 @@ def extract_storey_elevations(
     提取建筑全部楼层完成面标高表（含顶层封盖 RF/ATTIC）。
 
     返回与 `spec["elevations_mm"]` 兼容的字典列表（按标高升序）。
+    优先级：
+    1. 题规 `instruction.md` 完成面标高表；
+    2. 建筑图立/剖面 1:1 比例自验标高列（含 ATTRIB 与轻量标高块）；
+    3. 结构图回退（1:1 标高列 → 楼层标高表）。
     """
     # 展开所有非屋顶实体层 ID（按楼层顺序去重）
     physical_storeys: list[str] = []
@@ -338,30 +669,13 @@ def extract_storey_elevations(
     spec_elevs = [e for e in spec.get("elevations_mm", []) if e.get("kind") == "arch_finish"]
     spec_ids = {e["storey_id"] for e in spec_elevs}
     if spec_elevs and set(physical_storeys).issubset(spec_ids):
-        out = [
+        return [
             {
                 **e,
                 "source_type": "instruction_spec",
             }
             for e in sorted(spec_elevs, key=lambda e: e["elevation_mm"])
         ]
-        return out
-
-    # 优先级 2：立面/剖面图垂直标高列 + 1:1 物理比例自验 + 多列投票共识
-    verified_cols = _extract_verified_columns(doc_arch)
-    if not verified_cols:
-        raise InvalidGeometryError("未能从题规或立剖面图中提取到通过 1:1 比例自验的标高列。")
-
-    vote_counter: Counter = Counter()
-    core_flags: dict[float, bool] = {}
-    tags_by_elev: dict[float, set[str]] = defaultdict(set)
-
-    for col in verified_cols:
-        for item in col["values"]:
-            v_mm = round(float(item["elevation_mm"]), 1)
-            vote_counter[v_mm] += 1
-            core_flags[v_mm] = core_flags.get(v_mm, False) or bool(item["is_core"])
-            tags_by_elev[v_mm].update(item["tags"])
 
     # 拆分地下层与地上层（地上层顶部需要多 1 个顶板/屋顶封盖标高）
     basement_storeys = [s for s in physical_storeys if s.startswith("B")]
@@ -369,63 +683,46 @@ def extract_storey_elevations(
     if not above_storeys:
         above_storeys = ["F1"]
     target_above = above_storeys + ["RF"]
+    min_uniq_pos = min(3, max(1, len(above_storeys)))
 
-    # 仅保留“高票”或“紧贴已有楼层标签”的候选；去除孤立的楼梯半平台（与更高票主层差 < 2.2 m）
-    above_cands = [
-        {
-            "elevation_mm": v_mm,
-            "votes": cnt,
-            "is_core": core_flags[v_mm],
-            "tags": sorted(tags_by_elev[v_mm]),
-        }
-        for v_mm, cnt in vote_counter.items()
-        if v_mm >= -1.0
-    ]
+    # 优先级 2：建筑立面/剖面图垂直标高列 + 1:1 物理比例自验 + 多列投票共识
+    arch_cols = _extract_verified_columns(doc_arch, min_uniq_pos=min_uniq_pos)
+    arch_res, arch_err = _build_result_from_columns(
+        arch_cols,
+        target_above,
+        basement_storeys,
+        source_type="arch_elevation_column_consensus",
+    )
+    if arch_res is not None:
+        return arch_res
 
-    chosen_above = _select_above_ground_sequence(above_cands, target_above)
-    if not chosen_above:
+    # 优先级 3：结构图回退（仅当建筑图无可用 1:1 标高列或序列未匹配时）
+    struct_cols: list[dict] = []
+    table_keys: list[str] = []
+    if doc_struct is not None:
+        struct_cols = _extract_verified_columns(doc_struct, min_uniq_pos=min_uniq_pos)
+        struct_res, _ = _build_result_from_columns(
+            struct_cols,
+            target_above,
+            basement_storeys,
+            source_type="struct_elevation_column_consensus",
+        )
+        if struct_res is not None:
+            return struct_res
+
+        table_map = _extract_struct_table_elevations(doc_struct)
+        table_keys = sorted(table_map.keys())
+        table_res = _build_result_from_struct_table(table_map, target_above, basement_storeys)
+        if table_res is not None:
+            return table_res
+
+    if not arch_cols:
         raise InvalidGeometryError(
-            f"标高候选无法匹配楼层序列 {target_above}；已检出候选={sorted(vote_counter.items())}"
+            "未能从题规、建筑立剖面图或结构图中提取到有效标高。"
+            f"physical_storeys={physical_storeys}, arch_cols={len(arch_cols)}, "
+            f"struct_cols={len(struct_cols)}, struct_table_keys={table_keys}"
         )
-
-    result: list[dict] = []
-
-    # 匹配地下室标高（如 002 B1 = -4500 mm）
-    if basement_storeys:
-        neg_cands = sorted(
-            [(v_mm, cnt) for v_mm, cnt in vote_counter.items() if v_mm <= -2000.0],
-            key=lambda kv: (-kv[1], kv[0]),
-        )
-        if len(neg_cands) < len(basement_storeys):
-            raise InvalidGeometryError(
-                f"地下室楼层 {basement_storeys} 缺少通过 1:1 自验的负标高候选；已检出={neg_cands}"
-            )
-        chosen_neg = sorted([v for v, _ in neg_cands[: len(basement_storeys)]])
-        for sid, v_mm in zip(basement_storeys, chosen_neg):
-            result.append({
-                "storey_id": sid,
-                "storey_name": _storey_name_from_id(sid),
-                "elevation_mm": v_mm,
-                "kind": "arch_finish",
-                "source_type": "arch_elevation_column_consensus",
-                "votes": vote_counter[v_mm],
-                "verified_columns": len(verified_cols),
-                "is_core_1to1": core_flags.get(v_mm, False),
-            })
-
-    for sid, cand in zip(target_above, chosen_above):
-        v_mm = cand["elevation_mm"]
-        result.append({
-            "storey_id": sid,
-            "storey_name": _storey_name_from_id(sid),
-            "elevation_mm": v_mm,
-            "kind": "arch_finish",
-            "source_type": "arch_elevation_column_consensus",
-            "votes": cand["votes"],
-            "verified_columns": len(verified_cols),
-            "is_core_1to1": cand["is_core"],
-            "tags": cand["tags"],
-        })
-
-    result.sort(key=lambda e: e["elevation_mm"])
-    return result
+    raise InvalidGeometryError(
+        f"{arch_err}（physical_storeys={physical_storeys}, arch_cols={len(arch_cols)}, "
+        f"struct_cols={len(struct_cols)}, struct_table_keys={table_keys}）"
+    )

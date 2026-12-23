@@ -308,3 +308,261 @@ def test_p23_p19_rejects_cross_case_chain(tmp_path):
     (p18_dir / "railings.json").write_text(json.dumps(dict(rails=[])), "utf8")
     with pytest.raises(ValueError, match="题号|异题"):
         p19.process(p18_dir, root=tmp_path / "out")
+
+
+def test_p24_merge_accepts_structure_with_holes_eccentricity_and_roof_mesh():
+    """P24 错例/验证：geo/merge.build 须支持接入柱(偏心)、梁、带洞板、筏板与三角网坡屋面。"""
+    walls, openings, bands = fixture()
+    structure_items = [
+        dict(
+            element_id="F2-KZ-1",
+            category="column",
+            storey_id="F2",
+            ifc_class="IfcColumn",
+            predefined_type="COLUMN",
+            geometry_type="vertical_extrusion",
+            z_bottom_mm=3800.0,
+            z_top_mm=7100.0,
+            module="P11",
+            run_id="R11",
+            group="columns",
+            source_path="parts_columns.json",
+            source_sha256="a" * 64,
+            element=dict(
+                element_id="F2-KZ-1",
+                category="column",
+                ifc_class="IfcColumn",
+                predefined_type="COLUMN",
+                storey_id="F2",
+                geometry_type="vertical_extrusion",
+                profile_mm=[[10000, 10000], [10400, 10000], [10400, 10400], [10000, 10400], [10000, 10000]],
+                holes_mm=[],
+                z_bottom_mm=3800.0,
+                z_top_mm=7100.0,
+                offset_mm=[55.0, -80.0],
+                provenance=dict(file="structure.dxf", view_id="sample:001/S/1"),
+            ),
+        ),
+        dict(
+            element_id="F2-S-HOLE",
+            category="slab",
+            storey_id="F2",
+            ifc_class="IfcSlab",
+            predefined_type="FLOOR",
+            geometry_type="vertical_extrusion",
+            z_bottom_mm=3680.0,
+            z_top_mm=3800.0,
+            module="P12",
+            run_id="R12",
+            group="frame",
+            source_path="canonical_elements.json",
+            source_sha256="b" * 64,
+            element=dict(
+                element_id="F2-S-HOLE",
+                category="slab",
+                ifc_class="IfcSlab",
+                predefined_type="FLOOR",
+                storey_id="F2",
+                geometry_type="vertical_extrusion",
+                profile_mm=[[20000, 20000], [24000, 20000], [24000, 23000], [20000, 23000], [20000, 20000]],
+                holes_mm=[[[21000, 21000], [22000, 21000], [22000, 22000], [21000, 22000], [21000, 21000]]],
+                z_bottom_mm=3680.0,
+                z_top_mm=3800.0,
+                provenance=dict(file="structure.dxf", view_id="sample:001/S/2"),
+            ),
+        ),
+        dict(
+            element_id="ROOF-MESH-1",
+            category="roof",
+            storey_id="RF",
+            ifc_class="IfcSlab",
+            predefined_type="ROOF",
+            geometry_type="triangulated_mesh",
+            z_bottom_mm=10360.0,
+            z_top_mm=11000.0,
+            module="P13",
+            run_id="R13",
+            group="roof",
+            source_path="roof/parts.json",
+            source_sha256="c" * 64,
+            element=dict(
+                element_id="ROOF-MESH-1",
+                category="slab",
+                ifc_class="IfcSlab",
+                predefined_type="ROOF",
+                storey_id="RF",
+                geometry_type="triangulated_mesh",
+                profile_mm=[[30000, 30000], [32000, 30000], [32000, 32000], [30000, 32000], [30000, 30000]],
+                holes_mm=[],
+                vertices_mm=[
+                    [30000.0, 30000.0, 10360.0],
+                    [32000.0, 30000.0, 10360.0],
+                    [32000.0, 32000.0, 10860.0],
+                    [30000.0, 32000.0, 10860.0],
+                    [30000.0, 30000.0, 10500.0],
+                    [32000.0, 30000.0, 10500.0],
+                    [32000.0, 32000.0, 11000.0],
+                    [30000.0, 32000.0, 11000.0],
+                ],
+                faces=[
+                    [0, 2, 1], [0, 3, 2],
+                    [4, 5, 6], [4, 6, 7],
+                    [0, 1, 5], [0, 5, 4],
+                    [1, 2, 6], [1, 6, 5],
+                    [2, 3, 7], [2, 7, 6],
+                    [3, 0, 4], [3, 4, 7],
+                ],
+                z_bottom_mm=10360.0,
+                z_top_mm=11000.0,
+                thickness_mm=140.0,
+                provenance=dict(file="structure.dxf", view_id="sample:001/S/3"),
+            ),
+        ),
+    ]
+    _, components, _, summary = build(
+        walls,
+        openings,
+        bands,
+        decisions(),
+        [],
+        [],
+        {"F1": 0, "F2": 3900, "F3": 7200},
+        structure_items=structure_items,
+    )
+    by_id = {c["component_id"]: c for c in components}
+    assert summary["structure_components"] == 3
+    assert by_id["F2-KZ-1"]["offset_mm"] == [55.0, -80.0]
+    assert len(by_id["F2-S-HOLE"]["holes_mm"]) == 1
+    assert by_id["F2-S-HOLE"]["volume_m3"] == pytest.approx(1.32, abs=1e-6)
+    assert by_id["ROOF-MESH-1"]["category"] == "roof"
+    assert by_id["ROOF-MESH-1"]["geometry_type"] == "triangulated_mesh"
+    assert len(by_id["ROOF-MESH-1"]["vertices_mm"]) == 8
+    assert by_id["ROOF-MESH-1"]["volume_m3"] == pytest.approx(0.56, abs=1e-6)
+
+
+def test_p24_merge_rejects_overlapping_structure_elements():
+    """P24 错例：同标高空间相交的结构件必须检出并拦截。"""
+    walls, openings, bands = fixture()
+    box_el = dict(
+        element_id="B1",
+        category="beam",
+        ifc_class="IfcBeam",
+        predefined_type="BEAM",
+        storey_id="F2",
+        geometry_type="vertical_extrusion",
+        profile_mm=[[10000, 10000], [12000, 10000], [12000, 10240], [10000, 10240], [10000, 10000]],
+        holes_mm=[],
+        z_bottom_mm=3000.0,
+        z_top_mm=3800.0,
+        provenance=dict(file="structure.dxf", view_id="sample:001/S/1"),
+    )
+    box_el2 = dict(
+        box_el,
+        element_id="B2",
+        profile_mm=[[11000, 10000], [13000, 10000], [13000, 10240], [11000, 10240], [11000, 10000]],
+    )
+    items = [
+        dict(element_id="B1", category="beam", storey_id="F2", element=box_el),
+        dict(element_id="B2", category="beam", storey_id="F2", element=box_el2),
+    ]
+    with pytest.raises(ValueError, match="冲突|重叠|相交"):
+        build(
+            walls,
+            openings,
+            bands,
+            decisions(),
+            [],
+            [],
+            {"F1": 0, "F2": 3900, "F3": 7200},
+            structure_items=items,
+        )
+
+
+def test_p24_p19_and_acceptance_geometry_with_41_structures(tmp_path):
+    """P24 实测回归：P19 接入 41 个结构件后共 195 条，原 154 条不变，P20 漏建归零，验收几何与错例检出通过。"""
+    import hashlib
+    import json
+    from pathlib import Path
+    from cad2bim import p19, p20
+    from cad2bim.eval.codex_acceptance.geometry import codex_model
+
+    base_root = Path("artifacts/codex_acceptance/20261222-180839-993344")
+    p18_dir = base_root / "p18/sample/20261222-180859-406003"
+    p11_dir = base_root / "p11/001/20261222-180841-371634"
+    p12_dir = Path("artifacts/p12/sample/20261221-185042-507947")
+    p13_dir = Path("artifacts/p13/sample/20261222-123818-687302")
+    baseline_model = json.loads((base_root / "p19/sample/20261222-180859-588111/model.json").read_text("utf8"))
+
+    run_p19, rep_p19 = p19.process(p18_dir, root=tmp_path, p11=p11_dir, p12=p12_dir, p13=p13_dir)
+    assert rep_p19["version"] == "P19.2" and rep_p19["components"] == 195
+    merged_model = json.loads((run_p19 / "model.json").read_text("utf8"))
+    # 原 154 条逐项核对完全保留
+    assert merged_model["components"][:154] == baseline_model["components"]
+
+    # P20 核对漏建归零
+    run_p20, rep_p20 = p20.process(run_p19, root=tmp_path)
+    assert rep_p20["missing_structure"] == 0 and rep_p20["missing_total"] == 0 and rep_p20["overbuilt_total"] == 0
+
+    # 验收几何适配独立回读（不读标准答案）
+    frozen = dict(
+        chain=dict(P19=str(run_p19)),
+        sha256=hashlib.sha256((run_p19 / "model.json").read_bytes()).hexdigest(),
+        case_key="sample:001",
+        components=195,
+    )
+    (tmp_path / "frozen.json").write_text(json.dumps(frozen), "utf8")
+    geom_items, excluded, _ = codex_model(tmp_path)
+    assert len(geom_items) == 176  # 135 围护楼梯 + 41 结构
+    assert len(excluded) == 19
+    by_cat = {}
+    for g in geom_items:
+        by_cat[g["cat"]] = by_cat.get(g["cat"], 0) + 1
+    assert by_cat["column"] == 12 and by_cat["beam"] == 11 and by_cat["slab"] == 18  # 11板 + 1筏板 + 6屋面
+
+    # 100 mm 临时偏移错例、删件错例、同数量编号替换错例均须检出
+    from cad2bim.geo.compare import actual_inventory, build as compare_build, collect_structure_expected
+    struct_pack = collect_structure_expected(p11_dir, p12_dir, p13_dir, "sample:001")
+    comps_shift = json.loads((run_p19 / "model.json").read_text("utf8"))["components"]
+    for c in comps_shift:
+        if c["component_id"] == "F2-KZ6-3-A-A6C":
+            c["profile_mm"] = [[pt[0] + 100.0, pt[1]] for pt in c["profile_mm"]]
+    _, _, _, sum_shift = compare_build(
+        dict(column=12, beam=11, slab=11, foundation=1, roof=6),
+        actual_inventory(comps_shift),
+        comps_shift,
+        merged_model["wall_runs"],
+        [], [], [], [], [],
+        {},
+        structure_items=struct_pack["items"],
+        case_key="sample:001",
+    )
+    assert sum_shift["shifts"] == 1
+
+    comps_del = [c for c in merged_model["components"] if c["component_id"] != "BASE-1"]
+    _, _, _, sum_del = compare_build(
+        dict(column=12, beam=11, slab=11, foundation=1, roof=6),
+        actual_inventory(comps_del),
+        comps_del,
+        merged_model["wall_runs"],
+        [], [], [], [], [],
+        {},
+        structure_items=struct_pack["items"],
+        case_key="sample:001",
+    )
+    assert sum_del["missing_structure"] == 1
+
+    comps_sub = json.loads((run_p19 / "model.json").read_text("utf8"))["components"]
+    for c in comps_sub:
+        if c["component_id"] == "F2-KL2-1":
+            c["component_id"] = "F2-KL2-FAKE"
+    _, _, _, sum_sub = compare_build(
+        dict(column=12, beam=11, slab=11, foundation=1, roof=6),
+        actual_inventory(comps_sub),
+        comps_sub,
+        merged_model["wall_runs"],
+        [], [], [], [], [],
+        {},
+        structure_items=struct_pack["items"],
+        case_key="sample:001",
+    )
+    assert sum_sub["missing_structure"] == 1 and sum_sub["overbuilt_total"] >= 1

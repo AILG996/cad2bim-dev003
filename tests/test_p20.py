@@ -289,3 +289,106 @@ def test_p23_baseline_001_regression_exposes_41_real_structure(tmp_path):
     assert report["wrong_case"] == 0
     assert report["duplicates"] == 0
     assert (run / "issues.json").is_file()
+
+
+def test_p23_collect_structure_rejects_test_and_wrong_case_groups():
+    """P23 错例：强制纳入 P13 steps/gable 或 P12 drop/demo 时必须被 TEST/异题校验拦截。"""
+    import pytest
+    from pathlib import Path
+    from cad2bim.geo.compare import collect_structure_expected
+
+    p11_src = Path("artifacts/codex_acceptance/20261222-180839-993344/p11/001/20261222-180841-371634")
+    p12_src = Path("artifacts/p12/sample/20261221-185042-507947")
+    p13_src = Path("artifacts/p13/sample/20261222-123818-687302")
+    with pytest.raises(ValueError, match="TEST 混入"):
+        collect_structure_expected(p11_src, p12_src, p13_src, "sample:001", p13_groups=("raft", "roof", "steps"))
+    with pytest.raises(ValueError, match="TEST 混入"):
+        collect_structure_expected(p11_src, p12_src, p13_src, "sample:001", p13_groups=("raft", "roof", "gable"))
+    with pytest.raises(ValueError, match="异题混入"):
+        collect_structure_expected(p11_src, p12_src, p13_src, "sample:001", p12_groups=("frame", "drop"))
+    with pytest.raises(ValueError, match="TEST 混入"):
+        collect_structure_expected(p11_src, p12_src, p13_src, "sample:001", p12_groups=("frame", "before"))
+
+
+def test_p23_collect_structure_rejects_duplicate_element_id(tmp_path):
+    """P23 错例：上游结构清单存在重复编号必须拦截。"""
+    import json
+    import shutil
+    import pytest
+    from pathlib import Path
+    from cad2bim.geo.compare import collect_structure_expected
+
+    p11_src = Path("artifacts/codex_acceptance/20261222-180839-993344/p11/001/20261222-180841-371634")
+    p12_src = Path("artifacts/p12/sample/20261221-185042-507947")
+    p13_src = Path("artifacts/p13/sample/20261222-123818-687302")
+    p13_dup = tmp_path / p13_src.name
+    shutil.copytree(p13_src / "roof", p13_dup / "roof")
+    rep = json.loads((p13_src / "report.json").read_text("utf8"))
+    (p13_dup / "report.json").write_text(json.dumps(rep), "utf8")
+    parts = json.loads((p13_dup / "roof/parts.json").read_text("utf8"))
+    parts["elements"][1]["element_id"] = parts["elements"][0]["element_id"]
+    (p13_dup / "roof/parts.json").write_text(json.dumps(parts), "utf8")
+    with pytest.raises(ValueError, match="重复编号"):
+        collect_structure_expected(p11_src, p12_src, p13_dup, "sample:001")
+
+
+def test_geometry_shifts_detects_roof_mesh_vertex_shift_100mm():
+    """P24 对抗错例：三角网屋面仅平移 vertices_mm +100 mm（profile_mm/z0/z1 不变）必须检出。"""
+    verts = [[0.0, 0.0, 10500.0], [1000.0, 0.0, 10500.0], [500.0, 1000.0, 11000.0], [0.0, 0.0, 10360.0]]
+    shifted_verts = [[x + 100.0, y, z] for x, y, z in verts]
+    profile = [[0.0, 0.0], [1000.0, 0.0], [500.0, 1000.0], [0.0, 0.0]]
+    source = dict(
+        element_id="ROOF-T1",
+        category="roof",
+        geometry_type="triangulated_mesh",
+        profile_mm=profile,
+        holes_mm=[],
+        z_bottom_mm=10360.0,
+        z_top_mm=11000.0,
+        vertices_mm=verts,
+    )
+    comp = dict(
+        component_id="ROOF-T1",
+        category="roof",
+        geometry_type="triangulated_mesh",
+        profile_mm=profile,
+        holes_mm=[],
+        z0_mm=10360.0,
+        z1_mm=11000.0,
+        vertices_mm=shifted_verts,
+    )
+    shifts = geometry_shifts([comp], [], [], [], [], [], structure_items=[source])
+    assert len(shifts) == 1
+    assert shifts[0]["component_id"] == "ROOF-T1"
+    assert shifts[0]["shift_mm"] >= 100.0
+
+
+def test_geometry_shifts_detects_missing_mesh_faces_and_hole_shift():
+    """复核补测：单侧缺失 vertices_mm、faces 变更、洞口 +100 mm 偏移均须检出。"""
+    verts = [[0.0, 0.0, 10500.0], [1000.0, 0.0, 10500.0], [500.0, 1000.0, 11000.0], [0.0, 0.0, 10360.0]]
+    faces = [[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]]
+    profile = [[0.0, 0.0], [1000.0, 0.0], [500.0, 1000.0], [0.0, 0.0]]
+    hole = [[200.0, 200.0], [400.0, 200.0], [400.0, 400.0], [200.0, 400.0], [200.0, 200.0]]
+    hole_shifted = [[x + 100.0, y] for x, y in hole]
+    source = dict(
+        element_id="ROOF-H1",
+        category="roof",
+        geometry_type="triangulated_mesh",
+        profile_mm=profile,
+        holes_mm=[hole],
+        z_bottom_mm=10360.0,
+        z_top_mm=11000.0,
+        vertices_mm=verts,
+        faces=faces,
+    )
+    # 单侧缺失 vertices_mm
+    c_drop = dict(component_id="ROOF-H1", category="roof", profile_mm=profile, holes_mm=[hole], z0_mm=10360.0, z1_mm=11000.0)
+    assert len(geometry_shifts([c_drop], [], [], [], [], [], structure_items=[source])) == 1
+    assert geometry_shifts([c_drop], [], [], [], [], [], structure_items=[source])[0]["shift_mm"] == "mismatch"
+    # faces 变更
+    c_face = dict(c_drop, vertices_mm=verts, faces=[[0, 2, 1], [0, 2, 3], [0, 3, 1], [1, 3, 2]])
+    assert len(geometry_shifts([c_face], [], [], [], [], [], structure_items=[source])) == 1
+    # 洞口 +100 mm 偏移
+    c_hole = dict(c_drop, vertices_mm=verts, faces=faces, holes_mm=[hole_shifted])
+    shifts = geometry_shifts([c_hole], [], [], [], [], [], structure_items=[source])
+    assert len(shifts) == 1 and shifts[0]["shift_mm"] >= 100.0

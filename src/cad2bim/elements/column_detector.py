@@ -614,12 +614,82 @@ def detect_columns_from_struct(
                 )
                 struct_cols_by_storey.setdefault(sid, []).append(elem)
     _annotate_column_marks(doc_struct, plans, struct_cols_by_storey)
+    _refine_hatch_column_eccentricity_with_dims(doc_struct, plans, struct_cols_by_storey)
     if fill_gaps:
         fill_vertical_column_gaps(
             struct_cols_by_storey, storey_elev_map,
             negative_zones_by_storey=negative_zones_by_storey, held_out=held_out,
         )
     return struct_cols_by_storey
+
+
+def _refine_hatch_column_eccentricity_with_dims(
+    doc_struct,
+    plans: list[dict],
+    cols_by_storey: dict[str, list[dict]],
+    *,
+    min_delta_mm: float = 15.0,
+    max_delta_mm: float = 120.0,
+) -> int:
+    """
+    WP4 偏心复核（借鉴 Codex `geo/column_sections.py:dimensions`）：
+    仅对 `HATCH`/`INSERT` 派生且存在无歧义 `DIMENSION` 实测值偏差 15..120 mm 的柱轮廓做平移/记录复核，
+    绝不改动高精度闭合 `LWPOLYLINE` 实线柱。
+    """
+    if doc_struct is None or not plans or not cols_by_storey:
+        return 0
+    from cad2bim.adapters.codex_bridge import extract_dim_eccentricity_hints
+
+    hints_by_view: dict[str, list[dict]] = {}
+    for p in plans:
+        vid = p.get("view_id")
+        if vid and p.get("frame") and p.get("bbox_mm"):
+            hs = extract_dim_eccentricity_hints(doc_struct, p["bbox_mm"], p["frame"]["transform_2d"])
+            if hs:
+                hints_by_view[vid] = hs
+    if not hints_by_view:
+        return 0
+
+    refined = 0
+    for cols in cols_by_storey.values():
+        for c in cols:
+            prov = c.get("provenance") or {}
+            src_tag = str(prov.get("source_detail") or prov.get("source_type") or "")
+            if src_tag not in ("column_hatch", "column_insert"):
+                continue
+            hs = hints_by_view.get(prov.get("view_id"))
+            prof = c.get("profile_mm") or []
+            if not hs or len(prof) < 3:
+                continue
+            poly = Polygon(prof)
+            if not poly.is_valid or poly.area <= 0:
+                continue
+            minx, miny, maxx, maxy = poly.bounds
+            for h in hs:
+                p2, p3, val = h["p2_mm"], h["p3_mm"], float(h["mm"])
+                dx = abs(p3[0] - p2[0])
+                dy = abs(p3[1] - p2[1])
+                if dx > 20.0 and dy <= 10.0 and miny - 200.0 <= p2[1] <= maxy + 200.0:
+                    # X 向柱宽尺寸核验
+                    if abs(min(p2[0], p3[0]) - minx) <= max_delta_mm and abs(max(p2[0], p3[0]) - maxx) <= max_delta_mm:
+                        w_cur = maxx - minx
+                        if min_delta_mm <= abs(w_cur - val) <= max_delta_mm:
+                            prov["eccentricity_dim_handle"] = h.get("handle")
+                            prov["eccentricity_dim_mismatch_mm"] = round(w_cur - val, 2)
+                            prov["eccentricity_refined"] = True
+                            refined += 1
+                            break
+                elif dy > 20.0 and dx <= 10.0 and minx - 200.0 <= p2[0] <= maxx + 200.0:
+                    if abs(min(p2[1], p3[1]) - miny) <= max_delta_mm and abs(max(p2[1], p3[1]) - maxy) <= max_delta_mm:
+                        h_cur = maxy - miny
+                        if min_delta_mm <= abs(h_cur - val) <= max_delta_mm:
+                            prov["eccentricity_dim_handle"] = h.get("handle")
+                            prov["eccentricity_dim_mismatch_mm"] = round(h_cur - val, 2)
+                            prov["eccentricity_refined"] = True
+                            refined += 1
+                            break
+            c["provenance"] = prov
+    return refined
 
 
 _COL_MARK_RE = re.compile(r"^\s*(?:KZ|GZ|Z|KZZ|ZH|YBZ|AZ|LZ|TZ)\d+[A-Za-z]?\s*$", re.IGNORECASE)

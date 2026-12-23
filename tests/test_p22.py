@@ -99,8 +99,8 @@ def test_checklist_pass():
 def test_checklist_fail():
     verification = dict(ok=True, count=201, rows=[dict(ok=True)], forbidden=[])
     checks = checklist(
-        dict(components=153),
-        dict(missing_structure=45, overbuilt_total=1),
+        dict(components=153, duplicates=1),
+        dict(actual_total=154, missing_structure=41, overbuilt_total=1),
         dict(cases=5, full_chain=0, input_files=14, input_errors=1),
         "未记录",
         verification,
@@ -159,3 +159,22 @@ def test_p23_checklist_no_hardcoded_199_or_5_cases():
         files,
     )
     assert len(checks) == 8 and all(row["ok"] for row in checks), [c for c in checks if not c["ok"]]
+
+
+def test_p23_p22_rejects_mismatched_p23_batch(tmp_path):
+    """P23 错例：P22 显式传入串批 P23 时必须拦截。"""
+    from pathlib import Path
+    from cad2bim import p20, p21, p22
+
+    baseline_p19 = Path("artifacts/codex_acceptance/20261222-180839-993344/p19/sample/20261222-180859-588111")
+    p12_src = Path("artifacts/p12/sample/20261221-185042-507947")
+    p13_src = Path("artifacts/p13/sample/20261222-123818-687302")
+    p20_run, _ = p20.process(baseline_p19, root=tmp_path, p12=p12_src, p13=p13_src)
+    p21_run, p21_rep = p21.process(root=tmp_path, p20=p20_run)
+    assert p21_rep["ok"] and p21_rep["p20_missing"] == 41
+    p22_run, p22_rep = p22.process(p21_run, root=tmp_path)
+    assert p22_rep["ok"] and p22_rep["missing_structure"] == 41 and p22_rep["forbidden"] == 0
+    stale_p23 = Path("artifacts/p23/sample/20261222-182445-804089")
+    if stale_p23.is_dir():
+        with pytest.raises(ValueError, match="串批"):
+            p22.process(p21_run, root=tmp_path, p23=stale_p23)
