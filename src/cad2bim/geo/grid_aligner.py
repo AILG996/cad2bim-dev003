@@ -360,17 +360,37 @@ def _extract_axes_in_view(doc, bbox_mm: list[float]) -> tuple[dict[str, float], 
 
     # 通道 B：圆圈 + 内部合法轴号文字配对（取任一候选锚点距离圆心 ≤ 1.6*r 的最近文字）
     circle_bubbles: list[tuple[str, float, float]] = []
+    paired_text_idx: set[int] = set()
     for cx, cy, r in circles:
         limit = r * 1.6
         best_dist = limit + 1.0
         best_lbl: str | None = None
-        for txt, cand_pts in texts:
+        best_idx = -1
+        for i, (txt, cand_pts) in enumerate(texts):
             d = min(math.hypot(px - cx, py - cy) for px, py in cand_pts)
             if d <= limit and d < best_dist:
                 best_dist = d
                 best_lbl = txt
+                best_idx = i
         if best_lbl is not None:
             circle_bubbles.append((best_lbl, cx, cy))
+            paired_text_idx.add(best_idx)
+
+    # 通道 C：纯文字轴号（轴号写在气泡位置、但圈缺失/半径在提取窗外的天正画法）。
+    # 010 实测：F1 框内两条 "A" 文字位于同一 Y(-58387)、分居轴线两端——就是横轴 A 的
+    # 两端轴号，因无圈配对，此前整个视图拿不到 A 轴 → 缺基准轴 → 六视图全 held。
+    # 安全边界（与 mechga-align/core/axes.py 的"标签贴线"证据思路同型，不抄代码）：
+    #   ① 伪气泡**不参与第一步 150mm 投票**（不干扰既有气泡-轴线绑定的票数与 counts 语义）；
+    #   ② 只在第二步作为"补全证据"，与真气泡同走 _best_collinear_cluster
+    #      （同标签、同固定坐标、跨度 ≥4000 才成轴），已有轴线的标签直接跳过；
+    #   ③ 补出来的轴集仍要过 P07 轴距门禁——只放宽"从哪儿取输入"，红线一字未动。
+    text_bubbles: list[tuple[str, float, float]] = []
+    for i, (txt, cand_pts) in enumerate(texts):
+        if i in paired_text_idx:
+            continue
+        mx = sum(px for px, _ in cand_pts) / len(cand_pts)
+        my = sum(py for _, py in cand_pts) / len(cand_pts)
+        text_bubbles.append((txt, mx, my))
 
     bubbles = attrib_bubbles + circle_bubbles
     v_clusters = _cluster_coords_with_counts(v_xs, tol_mm=50.0)
@@ -419,9 +439,10 @@ def _extract_axes_in_view(doc, bbox_mm: list[float]) -> tuple[dict[str, float], 
                 h_best[lbl] = (score[0], score[1], coord)
                 h_axes[lbl] = coord
 
-    # 第二步：气泡对补全（解决 F2/M1/RF 等省略内部长轴线的楼层）
+    # 第二步：气泡对补全（解决 F2/M1/RF 等省略内部长轴线的楼层）。
+    # 证据池 = 真气泡 + 通道 C 伪气泡；判据与门禁完全复用，见通道 C 注释③。
     pts_by_lbl: dict[str, list[tuple[float, float]]] = defaultdict(list)
-    for lbl, bx, by in bubbles:
+    for lbl, bx, by in bubbles + text_bubbles:
         pts_by_lbl[lbl].append((bx, by))
 
     for lbl, pts in pts_by_lbl.items():
