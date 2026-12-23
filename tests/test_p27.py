@@ -26,7 +26,7 @@ def test_p27_guard_blocks_forbidden_paths():
         "src/cad2bim/batch_v01.py",
         "src/cad2bim/codex_bridge.py",
         "artifacts/showcase/model.json",
-        "D:\\开发003\\反重力工作成品区\\a.ifc",
+        "<repo>\\反重力工作成品区\\a.ifc",
     ):
         with pytest.raises(PermissionError):
             guard("open", (path,))

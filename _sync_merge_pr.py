@@ -1,6 +1,6 @@
 """更新指定 PR 正文（PATCH），轮询 mergeable_state，clean 才合并。
 
-跑法： python _sync_merge_pr.py 4 D:\\天池赛2个\\pr4_body.md
+跑法： python _sync_merge_pr.py 4 ../pr4_body.md
 """
 
 import json

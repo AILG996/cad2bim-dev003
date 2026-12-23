@@ -1,7 +1,7 @@
 """解剖 PNG2SVG 参考 SVG：元素类型、transform 用法、语义类别分布、坐标写法。
 
 目的：判定"合规适配器"的工作量（赛题只允许 line/path/circle/text，几何禁用 transform）。
-跑法： python _svg_anatomy.py D:\天池赛2个\data\sample-png2svg 001 006
+跑法： python _svg_anatomy.py ../data/sample-png2svg 001 006
 """
 
 import collections
@@ -9,7 +9,7 @@ import re
 import sys
 from pathlib import Path
 
-root = Path(sys.argv[1] if len(sys.argv) > 1 else r"D:\天池赛2个\data\sample-png2svg")
+root = Path(sys.argv[1] if len(sys.argv) > 1 else r"../data/sample-png2svg")
 cases = sys.argv[2:] or ["001", "006"]
 
 ATTR = re.compile(r'([a-zA-Z:-]+)\s*=\s*"([^"]*)"')

@@ -1,4 +1,4 @@
-﻿import sys, math, re
+import sys, math, re
 sys.path.insert(0,"src")
 import numpy as np, ezdxf
 from collections import defaultdict, Counter

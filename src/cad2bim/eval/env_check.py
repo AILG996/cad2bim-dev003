@@ -67,7 +67,7 @@ def find_blender() -> Path | None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="检查开发003本地 CAD2BIM 与三维验收环境")
-    parser.add_argument("--out-root", type=Path, default=Path(r"D:\开发003\artifacts\sample"))
+    parser.add_argument("--out-root", type=Path, default=Path(r"artifacts/sample"))
     args = parser.parse_args()
     out_root = args.out_root.resolve()
 

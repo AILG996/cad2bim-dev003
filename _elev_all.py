@@ -1,4 +1,4 @@
-﻿import ezdxf
+import ezdxf
 from cad2bim.views.plan_splitter import detect_floor_plan_views
 from cad2bim.io.spec_parser import parse_instruction
 from cad2bim.geo.elevation_extractor import extract_storey_elevations

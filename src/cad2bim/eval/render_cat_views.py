@@ -8,7 +8,7 @@
 
 命令行示例：
     python -m cad2bim.eval.render_cat_views --pred-ifc ... --ref-ifc ... --work-dir ...
-    python -m cad2bim.eval.render_cat_views --out-root D:\\开发003\\artifacts\\sample --pack-dir D:\\开发003\\data\\sample
+    python -m cad2bim.eval.render_cat_views --out-root artifacts/sample --pack-dir data/sample
 """
 
 from __future__ import annotations

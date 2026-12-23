@@ -8,9 +8,9 @@
   输出 3 张直观对照图与 8 类本地近似基线表（明确标注：不等价官方最终分）。
 
 命令行示例：
-    python -m cad2bim.eval.compare_v01 --pred-ifc d:\\开发003\\artifacts\\sample\\001\\001.ifc ^
-        --ref-ifc d:\\开发003\\data\\sample\\001\\reference.ifc ^
-        --work-dir d:\\开发003\\artifacts\\sample\\001
+    python -m cad2bim.eval.compare_v01 --pred-ifc artifacts/sample\\001\\001.ifc ^
+        --ref-ifc data/sample\\001\\reference.ifc ^
+        --work-dir artifacts/sample\\001
 """
 
 from __future__ import annotations

@@ -1,4 +1,4 @@
-﻿import sys, math
+import sys, math
 sys.path.insert(0,"src")
 from collections import defaultdict
 import ezdxf

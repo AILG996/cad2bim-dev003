@@ -7,7 +7,7 @@ CAD2BIM v0.1 批量跑通与可选隔离评测入口。
 - 仅在显式传入 `--eval` 且题目目录存在 `reference.ifc` 时，才单独调用隔离评测模块 `compare_v01`。
 
 命令行示例：
-    python -m cad2bim.batch_v01 --pack-dir d:\\开发003\\data\\sample --out-root d:\\开发003\\artifacts\\sample --eval
+    python -m cad2bim.batch_v01 --pack-dir data/sample --out-root artifacts/sample --eval
 """
 
 from __future__ import annotations

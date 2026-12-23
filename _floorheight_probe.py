@@ -1,4 +1,4 @@
-﻿import sys, re
+import sys, re
 sys.path.insert(0,"src")
 import ezdxf
 from cad2bim.views.dxf_utils import get_text_content, get_text_anchor_xy

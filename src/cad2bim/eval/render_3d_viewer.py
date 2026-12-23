@@ -8,7 +8,7 @@
 - 输出纯单文件 HTML（数据 base64 内嵌，无 fetch() / 无 CDN），可直接双击 `file:///` 打开。
 
 命令行示例：
-    python -m cad2bim.eval.render_3d_viewer --out-root D:\\开发003\\artifacts\\sample --pack-dir D:\\开发003\\data\\sample
+    python -m cad2bim.eval.render_3d_viewer --out-root artifacts/sample --pack-dir data/sample
 """
 
 from __future__ import annotations
@@ -798,8 +798,8 @@ def render_3d_viewers(out_root: str | Path, pack_dir: str | Path, case_ids: list
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="生成零外网离线交互式 WebGL2 3D IFC 对比查看器")
-    parser.add_argument("--out-root", type=Path, default=Path(r"D:\开发003\artifacts\sample"))
-    parser.add_argument("--pack-dir", type=Path, default=Path(r"D:\开发003\data\sample"))
+    parser.add_argument("--out-root", type=Path, default=Path(r"artifacts/sample"))
+    parser.add_argument("--pack-dir", type=Path, default=Path(r"data/sample"))
     parser.add_argument("--cases", nargs="*", default=None, help="可选指定题号列表，如 001 002")
     args = parser.parse_args()
     render_3d_viewers(args.out_root, args.pack_dir, args.cases)

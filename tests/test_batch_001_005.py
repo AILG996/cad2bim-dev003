@@ -136,7 +136,7 @@ def test_elevation_extractor_rejects_scaled_and_outdoor_levels():
 @pytest.mark.parametrize("cid", ["001", "002", "003", "004", "005"])
 def test_batch_artifacts_valid_for_all_samples(cid: str):
     """核验 artifacts/sample/001..005 批量跑通产物合规性（零失败件、轴距达标、标高单调）。"""
-    art_dir = Path(r"D:\开发003\artifacts\sample") / cid
+    art_dir = Path(r"artifacts/sample") / cid
     summary_path = art_dir / "pipeline_summary.json"
     if not summary_path.exists():
         pytest.skip(f"请先运行 batch_v01 生成 {cid} 产物")

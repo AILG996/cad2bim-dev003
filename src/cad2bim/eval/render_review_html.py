@@ -3,7 +3,7 @@
 生成 v0.9.3 全八类构件离线交互式可视化验收页（内嵌 3D WebGL2 对比查看器，零外网依赖，严格位于隔离评测模块）。
 
 命令行示例：
-    python -m cad2bim.eval.render_review_html --out-root D:\\开发003\\artifacts\\sample --open
+    python -m cad2bim.eval.render_review_html --out-root artifacts/sample --open
 """
 
 from __future__ import annotations
@@ -435,7 +435,7 @@ def render_review_html(out_root: str | Path, open_browser: bool = False) -> Path
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="生成并可选打开 v0.9 全八类构件离线可视化验收页")
-    parser.add_argument("--out-root", type=Path, default=Path(r"D:\开发003\artifacts\sample"))
+    parser.add_argument("--out-root", type=Path, default=Path(r"artifacts/sample"))
     parser.add_argument("--open", action="store_true", help="在默认浏览器中打开验收页")
     args = parser.parse_args()
     out_html = render_review_html(args.out_root, open_browser=args.open)

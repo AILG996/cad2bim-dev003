@@ -8,7 +8,7 @@ CAD2BIM v0.5 八类全构件端到端主程序。
 - 代码内严禁出现对 `reference.ifc` 的任何读取逻辑。
 
 命令行示例：
-    python -m cad2bim.pipeline_v01 --case-dir d:\\开发003\\data\\sample\\001 --out-dir d:\\开发003\\artifacts\\sample\\001
+    python -m cad2bim.pipeline_v01 --case-dir data/sample\\001 --out-dir artifacts/sample\\001
 """
 
 from __future__ import annotations
