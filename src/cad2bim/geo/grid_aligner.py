@@ -53,6 +53,11 @@ def _select_fit_triangle(target_pts: np.ndarray) -> list[int]:
     return fit
 
 
+def _is_secondary_axis_pair(pair: str) -> bool:
+    """间距对里是否含附轴（插轴）标签，如 `1/0A`、`3/B`、`1/01`。"""
+    return "/" in (pair or "")
+
+
 def verify_frame_alignment_p07(
     frame: dict,
     reference_frame: dict | None = None,
@@ -65,6 +70,7 @@ def verify_frame_alignment_p07(
     3. 当存在参考帧与本地/全局轴表时，执行留出轴交点残差与正逆往返误差校验。
     """
     reasons: list[str] = []
+    secondary_spacing_warns: list[str] = []
     out: dict = {
         "passed": False,
         "det_r": None,
@@ -73,6 +79,7 @@ def verify_frame_alignment_p07(
         "holdout_max_residual_mm": None,
         "roundtrip_max_mm": None,
         "outlier_axes": {"x": [], "y": []},
+        "secondary_spacing_warnings": secondary_spacing_warns,
         "reasons": reasons,
     }
     raw_m = frame.get("transform_2d")
@@ -107,8 +114,13 @@ def verify_frame_alignment_p07(
 
     for sc in frame.get("spacing_checks") or []:
         err = abs(float(sc.get("error_mm", 0.0) or 0.0))
+        pair = str(sc.get("pair", "?"))
+        if math.isfinite(err) and err > max_residual_mm and _is_secondary_axis_pair(pair):
+            # 附轴间距超差：记警告，不否决整层（整层由主轴最小二乘决定）
+            secondary_spacing_warns.append(f"{pair}={err:.2f}mm")
+            continue
         if not math.isfinite(err) or err > max_residual_mm or not sc.get("ok_10mm", True):
-            reasons.append(f"spacing_check_failed:{sc.get('pair','?')}={err:.2f}mm")
+            reasons.append(f"spacing_check_failed:{pair}={err:.2f}mm")
 
     # 留出轴交点检查（仅当双方均具备轴坐标字典且刚体矩阵可逆）
     if reference_frame and det_r > 0.0 and ortho_err <= 1e-4:
@@ -316,7 +328,8 @@ def _extract_axes_in_view(doc, bbox_mm: list[float]) -> tuple[dict[str, float], 
             if not (x0 <= pt.x <= x1 and y0 <= pt.y <= y1):
                 continue
             blk_name = ent.dxf.get("name", "")
-            if is_grid_bubble_layer(ly) or "GRID" in blk_name.upper() or "AXIS" in blk_name.upper() or "轴" in blk_name:
+            if (is_grid_bubble_layer(ly) or "GRID" in blk_name.upper() or "AXIS" in blk_name.upper() or "轴" in blk_name
+                    or "AXNO" in blk_name.upper() or "轴号" in blk_name):
                 for attrib in ent.attribs:
                     lbl = (attrib.dxf.text or "").strip()
                     if VALID_AXIS_LABEL_RE.match(lbl):

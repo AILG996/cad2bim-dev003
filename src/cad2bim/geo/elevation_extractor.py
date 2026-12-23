@@ -129,6 +129,46 @@ def _label_matches_storey(tag: str, storey_id: str) -> bool:
     return False
 
 
+def _extrapolate_above_sequence(
+    candidates: list[dict],
+    target_above: list[str],
+    min_step_mm: float = 2200.0,
+    max_step_mm: float = 6500.0,
+) -> list[dict] | None:
+    """候选档位少于目标层数时，按中位层高等层高向上外推补齐。
+
+    仅当已有档位从 0 起单调、步长落在合理层高区间时才允许外推，
+    否则返回 None 交由上层报错（避免凭空造楼层）。
+    """
+    need = len(target_above)
+    have = sorted({round(float(c["elevation_mm"]), 1) for c in candidates if float(c["elevation_mm"]) >= -1.0})
+    if need < 2 or len(have) < 3 or len(have) >= need:
+        return None
+    steps = [have[i + 1] - have[i] for i in range(len(have) - 1)]
+    steps = [s for s in steps if min_step_mm <= s <= max_step_mm]
+    if len(steps) < 2:
+        return None
+    steps_sorted = sorted(steps)
+    med = steps_sorted[len(steps_sorted) // 2]
+    by_val = {round(float(c["elevation_mm"]), 1): c for c in candidates}
+    out: list[dict] = []
+    cur = have[0]
+    for i in range(need):
+        if i < len(have) and have[i] is not None:
+            val = have[i]
+        else:
+            cur = (out[-1]["elevation_mm"] if out else 0.0) + med
+            val = round(cur, 1)
+        base = by_val.get(val) or by_val.get(min(by_val, key=lambda k: abs(k - val)))
+        entry = dict(base) if base else {"elevation_mm": val, "votes": 0, "tags": [], "is_core": False}
+        entry["elevation_mm"] = val
+        if val not in by_val:
+            entry["extrapolated"] = True
+            entry["extrapolated_step_mm"] = med
+        out.append(entry)
+    return out
+
+
 def _select_above_ground_sequence(
     candidates: list[dict],
     target_storeys: list[str],
@@ -422,11 +462,14 @@ def _extract_verified_columns(doc, min_uniq_pos: int = 3) -> list[dict]:
     if not elev_pts:
         return []
 
-    # 按 X 坐标 800 mm 聚类成垂直列
+    # 按 X 坐标聚类成垂直列。
+    # 阈值放宽到 3000 mm：立面标高文字的插入点沿引出线天然有横向偏移，
+    # 800 mm 会把一整列打散成 1–2 个点，导致 min_uniq_pos 永远不满足。
+    # 同列内不同图纸的分隔仍由下方 25000 mm 的 Y 向断档保证。
     elev_pts.sort(key=lambda t: t[0])
     x_cols: list[list[tuple[float, float, float, str, str]]] = []
     for it in elev_pts:
-        if not x_cols or abs(it[0] - x_cols[-1][0][0]) > 800.0:
+        if not x_cols or abs(it[0] - x_cols[-1][0][0]) > 3000.0:
             x_cols.append([it])
         else:
             x_cols[-1].append(it)
@@ -639,6 +682,175 @@ def _build_result_from_struct_table(
     result.sort(key=lambda e: e["elevation_mm"])
     return result
 
+_ELEV_BLOCK_SCAN_MIN_TOP = 40
+_ELEV_BLOCK_SCAN_MAX_INSERTS = 80
+_ELEV_BLOCK_SCAN_MAX_SUBS = 25000
+
+
+def _iter_elev_text_owners(doc):
+    """产出 (entity, is_from_block)：顶层 TEXT/MTEXT，必要时补顶层 INSERT 展开。
+
+    部分初赛图纸把整张图（含全部标注文字）放进若干 AR_SHEET_xx 块，模型空间只剩
+    图名与插入点。此时必须展开块才能拿到标高文字；为避免大图性能退化，仅在顶层
+    候选确实稀少时才展开，并限制展开规模。
+    """
+    top = list(doc.modelspace().query("TEXT MTEXT"))
+    yield from ((ent, False) for ent in top)
+
+    top_elev_like = 0
+    for ent in top:
+        txt = get_text_content(ent)
+        m = ELEV_TEXT_RE.match(txt) if txt else None
+        if m:
+            try:
+                v = float(m.group(1))
+            except ValueError:
+                continue
+            if -20.0 <= v <= 120.0:
+                top_elev_like += 1
+    if top_elev_like >= _ELEV_BLOCK_SCAN_MIN_TOP:
+        return
+
+    inserts = [e for e in doc.modelspace().query("INSERT")][:_ELEV_BLOCK_SCAN_MAX_INSERTS]
+    for ent in inserts:
+        try:
+            subs = list(ent.virtual_entities())
+        except Exception:  # noqa: BLE001
+            continue
+        if not subs or len(subs) > _ELEV_BLOCK_SCAN_MAX_SUBS:
+            continue
+        for sub in subs:
+            if sub.dxftype() in ("TEXT", "MTEXT"):
+                yield (sub, True)
+
+
+def _collect_elev_candidate_points(doc) -> list[tuple[float, float, float, str, str]]:
+    """候选标高文字点 (px, py, val_m, tag, txt)。口径与 1:1 列提取一致，含块内补采。"""
+    circles = _collect_axis_circles(doc)
+    bucket_size = 2000.0
+    circles_by_bucket: dict[tuple[int, int], list[tuple[float, float, float]]] = defaultdict(list)
+    for cx, cy, r in circles:
+        circles_by_bucket[(int(cx // bucket_size), int(cy // bucket_size))].append((cx, cy, r))
+
+    elev_pts: list[tuple[float, float, float, str, str]] = []
+    seen: set[tuple[float, float, float]] = set()
+    for ent, _from_block in _iter_elev_text_owners(doc):
+        txt = get_text_content(ent)
+        m = ELEV_TEXT_RE.match(txt)
+        if not m:
+            continue
+        num_str = m.group(1)
+        tag = (m.group(2) or "").strip()
+        val_m = float(num_str)
+        if not (-20.0 <= val_m <= 120.0):
+            continue
+        ly = ent.dxf.layer
+        ly_u = ly.upper()
+        if "." not in num_str:
+            if not (("ELEV" in ly_u) or ("LEVL" in ly_u) or ("标高" in ly) or bool(tag)):
+                continue
+        cand_pts = get_text_candidate_points(ent)
+        if not cand_pts:
+            continue
+        if _is_inside_any_circle(cand_pts, circles_by_bucket, bucket_size=bucket_size):
+            continue
+        px, py = get_text_anchor_xy(ent)
+        key = (round(px), round(py), round(val_m * 1000))
+        if key in seen:
+            continue
+        seen.add(key)
+        elev_pts.append((px, py, val_m, tag, txt))
+    return elev_pts
+
+
+def _extract_elevation_chain_columns(doc) -> list[dict]:
+    """按同 X 竖列找"标高链"：相邻高差 2200–6500 mm 视为一层。
+
+    初赛图纸的立面标高文字不是 1:1 绘制（1:1 物理自验全灭），但同一竖列上
+    的标高文字仍按楼层顺序排列、层高落在合理范围。返回结构与
+    _extract_verified_columns 相同，供上层投票共识复用。
+    """
+    pts = _collect_elev_candidate_points(doc)
+    if not pts:
+        return []
+    buckets: dict[int, list[tuple[float, float]]] = defaultdict(list)
+    for px, py, val_m, _tag, _txt in pts:
+        buckets[int(px // 3000.0)].append((py, round(val_m * 1000.0, 1)))
+    runs: list[list[tuple[float, float]]] = []
+    for items in buckets.values():
+        items.sort(key=lambda it: it[0])
+        run = [items[0]]
+        for it in items[1:]:
+            dv = it[1] - run[-1][1]
+            dy = it[0] - run[-1][0]
+            # 层高落在合理区间，且几何高差与标注值同步（1:1 立面），才计入同一条链
+            if 2200.0 <= dv <= 6500.0 and abs(dy - dv) <= 400.0:
+                run.append(it)
+            else:
+                if len(run) >= 4:
+                    runs.append(run)
+                run = [it]
+        if len(run) >= 4:
+            runs.append(run)
+    if not runs:
+        return []
+    return [
+        {
+            "x_mm": 0.0,
+            "y0_mm": 0.0,
+            "values": [{"elevation_mm": v, "tags": [], "is_core": True} for _y, v in run],
+        }
+        for run in runs
+    ]
+
+
+def _storey_table_columns(doc, n_target: int) -> list[dict]:
+    """读『工程概况表』的"各层层高 + 地上层数"，构造等层高候选带。"""
+    texts: list[tuple[str, float, float]] = []
+    for ent in doc.modelspace().query("TEXT MTEXT"):
+        t = get_text_content(ent).strip()
+        if t:
+            x, y = get_text_anchor_xy(ent)
+            texts.append((t, x, y))
+
+    label = next(((t, x, y) for t, x, y in texts if "各层层高" in t), None)
+    if label is None:
+        return []
+    _lt, _lx, ly = label
+
+    h_mm = None
+    for t, _x, y in texts:
+        if abs(y - ly) <= 2000.0 and re.fullmatch(r"\d+(?:\.\d+)?\s*[mM]", t):
+            v = float(re.sub(r"[^0-9.]", "", t))
+            if 2000.0 <= v * 1000.0 <= 7000.0:
+                h_mm = round(v * 1000.0, 1)
+                break
+    if h_mm is None:
+        return []
+
+    n = None
+    for t, _x, y in texts:
+        if t == "地上":
+            for t2, _x2, y2 in texts:
+                if abs(y2 - y) <= 2000.0 and re.fullmatch(r"\d+\s*/\s*\d+", t2):
+                    n = int(t2.split("/")[0])
+                    break
+            break
+    if n is None:
+        n = max(1, n_target - 1)
+    n = min(n, max(1, n_target - 1))
+    if n <= 0:
+        return []
+
+    vals = [round(h_mm * i, 1) for i in range(n + 1)]
+    return [
+        {
+            "x_mm": 0.0,
+            "y0_mm": 0.0,
+            "values": [{"elevation_mm": v, "tags": [], "is_core": True} for v in vals],
+        }
+    ]
+
 
 def extract_storey_elevations(
     doc_arch,
@@ -695,6 +907,56 @@ def extract_storey_elevations(
     )
     if arch_res is not None:
         return arch_res
+
+    # 优先级 2b：初赛立面非 1:1 绘制 → 同 X 竖列"标高链"（相邻高差 2.2–6.5 m 记一层）
+    chain_cols = _extract_elevation_chain_columns(doc_arch)
+    chain_res, _ = _build_result_from_columns(
+        chain_cols,
+        target_above,
+        basement_storeys,
+        source_type="arch_elevation_chain_consensus",
+    )
+    if chain_res is not None:
+        return chain_res
+
+    # 优先级 2c：工程概况表「各层层高 + 地上层数」→ 等层高候选带
+    if chain_res is None and chain_cols:
+        # 候选档位数不足目标层数：按中位层高等层高外推补齐（逐条标记来源）
+        chain_vals = [
+            {"elevation_mm": round(float(i["elevation_mm"]), 1), "votes": 1, "tags": [], "is_core": True}
+            for col in chain_cols
+            for i in col.get("values", [])
+        ]
+        uniq = sorted({v["elevation_mm"] for v in chain_vals})
+        if len(uniq) < len(target_above):
+            ext = _extrapolate_above_sequence(chain_vals, target_above)
+            if ext is not None:
+                out_ext: list[dict] = []
+                for sid, cand in zip(target_above, ext):
+                    out_ext.append(
+                        {
+                            "storey_id": sid,
+                            "storey_name": _storey_name_from_id(sid),
+                            "elevation_mm": cand["elevation_mm"],
+                            "kind": "arch_finish",
+                            "source_type": "arch_elevation_chain_extrapolated",
+                            "votes": cand.get("votes", 1),
+                            "is_core_1to1": bool(cand.get("is_core", False)),
+                            "extrapolated": bool(cand.get("extrapolated", False)),
+                        }
+                    )
+                if out_ext:
+                    return out_ext
+
+    table_cols = _storey_table_columns(doc_arch, len(target_above))
+    table_res, _ = _build_result_from_columns(
+        table_cols,
+        target_above,
+        basement_storeys,
+        source_type="arch_storey_height_table",
+    )
+    if table_res is not None:
+        return table_res
 
     # 优先级 3：结构图回退（仅当建筑图无可用 1:1 标高列或序列未匹配时）
     struct_cols: list[dict] = []

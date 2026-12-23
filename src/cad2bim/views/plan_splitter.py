@@ -94,6 +94,16 @@ F_SINGLE_PLAN_RE = re.compile(
     re.IGNORECASE,
 )
 
+# 初赛实测图名补充形式（公开样题不出现，故为纯增量）
+#   三层-五层平面图 / 三至六层平面布置图 / 三、四层平面图
+LAYER_SUFFIX_RANGE_RE = re.compile(
+    rf"^({_FLOOR_TOKEN_EXT})\s*层\s*[~～至\-—到、]\s*({_FLOOR_TOKEN_EXT})\s*层\s*(?:建筑)?平面(?:布置)?图$"
+)
+#   地下室平面图 / 地下车库平面图 / 负一层防护平面图 / 地下一层人防平面图
+BARE_BASEMENT_PLAN_RE = re.compile(
+    r"^(?:地下(?:室|车库|层)|负\s*(?:[一二三123])?\s*层?\s*(?:防护|人防)?\s*地下室?)\s*(?:建筑)?平面(?:布置)?图$"
+)
+
 FRAME_INSERT_KEYWORDS = ("图框", "TK", "FRAME", "TLBK", "TITLE", "A0", "A1", "A2")
 TITLE_BLOCK_LAYER_KEYWORDS = ("TK", "PUB_TITLE")
 
@@ -145,6 +155,16 @@ def _storey_sort_key(storey_id: str) -> int:
 
 
 def _match_floor_plan_title_core(s: str, display_title: str) -> dict | None:
+    m_bare = BARE_BASEMENT_PLAN_RE.match(s)
+    if m_bare:
+        return {
+            "view_id": "B1",
+            "storey_ids": ["B1"],
+            "storey_name": "地下室",
+            "title_text": display_title,
+            "is_roof": False,
+        }
+
     m_base = BASEMENT_PLAN_RE.match(s)
     if m_base:
         n = _parse_floor_num(m_base.group(1))
@@ -170,6 +190,20 @@ def _match_floor_plan_title_core(s: str, display_title: str) -> dict | None:
             "title_text": display_title,
             "is_roof": False,
         }
+
+    m_pair = LAYER_SUFFIX_RANGE_RE.match(s)
+    if m_pair:
+        n1 = _parse_floor_num_ext(m_pair.group(1))
+        n2 = _parse_floor_num_ext(m_pair.group(2))
+        if n1 is not None and n2 is not None and n1 < n2:
+            sids = [f"F{k}" for k in range(n1, n2 + 1)]
+            return {
+                "view_id": f"F{n1}-F{n2}",
+                "storey_ids": sids,
+                "storey_name": f"{m_pair.group(1)}~{m_pair.group(2)}层",
+                "title_text": display_title,
+                "is_roof": False,
+            }
 
     m_rng = RANGE_PLAN_RE.match(s)
     if m_rng:
@@ -280,6 +314,13 @@ def parse_floor_plan_title(text: str) -> dict | None:
         stripped = _BUILDING_PREFIX_RE.sub("", base, count=1).strip()
         if stripped and stripped != base and stripped not in candidates:
             candidates.append(stripped)
+
+    # 图号前缀（"01 地下室平面图"、"05 三层-五层平面图"）作为追加候选处理：
+    # 必须先试原串，否则 "12层平面图" 的 "12" 会被误当图号剥成 "层平面图"。
+    for base in list(candidates):
+        unprefixed = re.sub(r"^\d{1,3}\s*(?=[\u4e00-\u9fff])", "", base, count=1).strip()
+        if unprefixed and unprefixed != base and unprefixed not in candidates:
+            candidates.append(unprefixed)
 
     for cand in candidates:
         matched = _match_floor_plan_title_core(cand, s)
@@ -646,8 +687,12 @@ def detect_floor_plan_views(
         if not inside_raw:
             continue
         deduped = _dedupe_titles_in_frame(inside_raw)
-        if len(deduped) >= 4:
-            # 疑似图纸目录，跳过
+        # 目录页与"多平面共框"的区分依据是轴网证据密度，而不是标题个数：
+        # 真目录页只列图名，框内几乎不存在轴线/轴号；而一张大图纸上并排多个楼层
+        # 平面时，框内轴网密集，应按标题切分为多个视图，不能整框丢弃。
+        g_in = sum(1 for gx, gy in grid_midpoints if x0 <= gx <= x1 and y0 <= gy <= y1)
+        c_in = sum(1 for cx, cy in grid_circles if x0 <= cx <= x1 and y0 <= cy <= y1)
+        if len(deduped) >= 4 and (g_in + c_in) < max(8, 2 * len(deduped)):
             continue
 
         if len(deduped) == 1:
@@ -705,6 +750,112 @@ def detect_floor_plan_views(
         best_by_view.values(),
         key=lambda v: (_storey_sort_key(v["storey_ids"][0]), v["view_id"]),
     )
+
+    # 5. 回退：图纸未画标准图框（初赛部分图纸只有轴网与图名，没有封闭图框多段线）
+    #    此时按"图名栅格 + 轴网点分布"自建视图边界，而不是让整题视图数归零。
+    covered = set(best_by_view)
+    missing = [t for t in _dedupe_titles_in_frame(titles) if t["view_id"] not in covered]
+    grid_pts = grid_midpoints + grid_circles
+    if missing and len(grid_pts) >= min_grid_lines:
+        gx_lo = min(a for a, _ in grid_pts)
+        gx_hi = max(a for a, _ in grid_pts)
+        gy_lo = min(b for _, b in grid_pts)
+        gy_hi = max(b for _, b in grid_pts)
+
+        # 图名排布主轴：跨度更大的一维即多张平面图的排列方向
+        along_y = (max(t["y"] for t in missing) - min(t["y"] for t in missing)) >= (
+            max(t["x"] for t in missing) - min(t["x"] for t in missing)
+        )
+        ordered = sorted(missing, key=lambda t: t["y"] if along_y else t["x"])
+        MARGIN = 3000.0
+
+        for idx, t in enumerate(ordered):
+            ck = "y" if along_y else "x"
+            cc = "x" if along_y else "y"
+            c_t, c_o = float(t[ck]), float(t[cc])
+
+            # 主方向切线：相邻图名的中点；无邻居一侧退回轴网总范围
+            lo = (ordered[idx - 1][ck] + c_t) / 2.0 if idx > 0 else (gy_lo if along_y else gx_lo)
+            hi = (c_t + ordered[idx + 1][ck]) / 2.0 if idx + 1 < len(ordered) else (
+                gy_hi if along_y else gx_hi
+            )
+
+            def coord_main(a: float, b: float) -> float:
+                return b if along_y else a
+
+            def coord_cross(a: float, b: float) -> float:
+                return a if along_y else b
+
+            # 图名贴在图样外侧：比较两侧轴网证据量，取更集中的一舷作为图样区
+            half = 60000.0
+            n_lo = sum(
+                1
+                for a, b in grid_pts
+                if lo <= coord_main(a, b) <= c_t and abs(coord_cross(a, b) - c_o) <= half
+            )
+            n_hi = sum(
+                1
+                for a, b in grid_pts
+                if c_t <= coord_main(a, b) <= hi and abs(coord_cross(a, b) - c_o) <= half
+            )
+            if n_hi >= n_lo:
+                m_lo, m_hi, m_n = c_t, hi, n_hi
+            else:
+                m_lo, m_hi, m_n = lo, c_t, n_lo
+            if m_n < min_grid_lines:
+                continue
+
+            # 副方向：按窗口内轴网点的真实分布收紧，避免吃进邻图
+            cross = [
+                coord_cross(a, b)
+                for a, b in grid_pts
+                if m_lo <= coord_main(a, b) <= m_hi and abs(coord_cross(a, b) - c_o) <= half
+            ]
+            if len(cross) < min_grid_lines:
+                continue
+            c_lo, c_hi = min(cross), max(cross)
+
+            if along_y:
+                sy0, sy1 = max(gy_lo, m_lo - MARGIN), min(gy_hi, m_hi + MARGIN)
+                sx0, sx1 = max(gx_lo, c_lo - MARGIN), min(gx_hi, c_hi + MARGIN)
+            else:
+                sx0, sx1 = max(gx_lo, m_lo - MARGIN), min(gx_hi, m_hi + MARGIN)
+                sy0, sy1 = max(gy_lo, c_lo - MARGIN), min(gy_hi, c_hi + MARGIN)
+            if sx1 <= sx0 or sy1 <= sy0:
+                continue
+
+            g_lines = sum(1 for a, b in grid_midpoints if sx0 <= a <= sx1 and sy0 <= b <= sy1)
+            g_circles = sum(1 for a, b in grid_circles if sx0 <= a <= sx1 and sy0 <= b <= sy1)
+            g_total = g_lines + g_circles
+            if g_total < min_grid_lines:
+                continue
+
+            cand = {
+                "view_id": t["view_id"],
+                "storey_ids": list(t["storey_ids"]),
+                "storey_name": t["storey_name"],
+                "discipline": discipline,
+                "title_text": t["title_text"],
+                "is_roof": bool(t["is_roof"]),
+                "frame_layer": "inferred#no-frame",
+                "bbox_mm": [round(sx0, 3), round(sy0, 3), round(sx1, 3), round(sy1, 3)],
+                "width_mm": round(sx1 - sx0, 1),
+                "height_mm": round(sy1 - sy0, 1),
+                "grid_line_count": g_lines,
+                "grid_circle_count": g_circles,
+                "_g_total": g_total,
+                "_area": (sx1 - sx0) * (sy1 - sy0),
+                "_split": 1,
+            }
+            prev = best_by_view.get(t["view_id"])
+            if prev is None or cand["_g_total"] > prev["_g_total"]:
+                best_by_view[t["view_id"]] = cand
+
+    result = sorted(
+        best_by_view.values(),
+        key=lambda v: (_storey_sort_key(v["storey_ids"][0]), v["view_id"]),
+    )
+
     for item in result:
         item.pop("_g_total", None)
         item.pop("_area", None)

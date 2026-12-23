@@ -66,7 +66,8 @@ BASEMENT_STOREY_RE = re.compile(r"(?:负|地下)\s*(一|二|三|四|五|[1-5])\s
 F_CODE_RANGE_RE = re.compile(r"(?<![A-Za-z0-9])F?\s*([1-9]\d?)\s*[~～至\-—到]\s*F?\s*([1-9]\d?)\s*F(?![A-Za-z0-9])", re.IGNORECASE)
 F_CODE_SINGLE_RE = re.compile(r"(?<![A-Za-z0-9])(?:F\s*([1-9]\d?)|([1-9]\d?)\s*F)(?![A-Za-z0-9])", re.IGNORECASE)
 LOOSE_TITLE_RE = re.compile(
-    r"(?:结构梁配筋图|梁配筋图|梁结构平面图|墙柱结构平面图|柱平面图|柱配筋平面图|基础平面布置图|基础平面图)"
+    r"(?:结构梁配筋图|梁配筋图|梁结构平面图|墙柱结构平面图|柱平面图|柱配筋平面图|基础平面布置图|基础平面图"
+    r"|结构平面布置及板配筋图|结构平面布置及板配筋|结构平面布置图|板配筋图|梁平法施工图|柱平面布置图)"
 )
 
 
@@ -1292,8 +1293,10 @@ def detect_and_align_struct_views(
         is_pure_slab_primary = (
             any(k in primary_title for k in ("楼板结构平面图", "屋面板结构平面图", "板配筋图", "空心板结构施工图"))
             and "梁" not in primary_title
+            and "结构平面布置图" not in primary_title
+            and "结构平面布置及板配筋" not in primary_title
         )
-        has_beam_title = any(k in t_joined for k in ("梁配筋", "梁结构", "地梁", "系梁"))
+        has_beam_title = any(k in t_joined for k in ("梁配筋", "梁结构", "地梁", "系梁", "结构平面布置图", "结构平面布置及板配筋"))
         has_col_title = any(k in t_joined for k in ("柱平面", "柱配筋", "墙柱", "柱结构"))
         has_found_title = any(k in t_joined for k in ("基础平面", "基础布置", "桩基础", "承台", "独立基础", "筏板"))
 
