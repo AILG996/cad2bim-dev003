@@ -288,6 +288,7 @@ def _match_floor_plan_title_core(s: str, display_title: str) -> dict | None:
 # 空白带分区（移植自 cad2revit-mcp engine/regions.py，单位毫米）
 # ---------------------------------------------------------------------------
 
+_SHEET_BBOX_CTX: dict = {}
 _SHEET_GAP_MIN_MM = 8000.0
 _SHEET_MAX_DEPTH = 6
 _SHEET_MIN_ITEMS = 12
@@ -322,9 +323,14 @@ def _collect_sheet_item_boxes(doc, gap_min: float = _SHEET_GAP_MIN_MM):
                 length = 0.0
                 is_closed = bool(getattr(ent, "closed", False))
             elif et == "INSERT":
-                from ezdxf import bbox as _ezbbox
+                # 用缓存上下文取块尺寸：逐个 extents 会递归展开整块，大图分钟级
+                cache = _SHEET_BBOX_CTX.get(id(doc))
+                if cache is None:
+                    from ezdxf import bbox as _ezbbox
 
-                ext = _ezbbox.extents([ent], fast=True)
+                    cache = _ezbbox.CachedContext(doc)
+                    _SHEET_BBOX_CTX[id(doc)] = cache
+                ext = cache.extents([ent])
                 if not ext.has_data:
                     continue
                 mn, mx = ext.min, ext.max
