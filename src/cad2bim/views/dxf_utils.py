@@ -114,6 +114,70 @@ def is_grid_bubble_layer(layer_name: str) -> bool:
     return any(k in u for k in ("GRID", "AXIS", "DOTE", "IDEN")) or ("轴" in layer_name)
 
 
+# 轴号标签写法，与 geo/grid_aligner.VALID_AXIS_LABEL_RE 同口径。此处独立定义是
+# 为了避免 dxf_utils → geo.grid_aligner 的反向依赖（grid_aligner 已 import 本模块）。
+_AXIS_LABEL_RE = re.compile(
+    r"^(?:[0-9]{1,2}|[A-Za-z]|[0-9]{1,2}/[0-9A-Za-z]+"
+    r"|[A-Za-z]/[0-9A-Za-z]+|[0-9A-Za-z]['\-][0-9A-Za-z]?)$"
+)
+
+# 轴号气泡圆半径带（mm）。实测初赛：004 建筑 AXIS 层 r=500（47 个）、
+# 004 结构 DIMEN 层 r=400（641 个）、样题轴号圆同量级。
+_AXIS_BUBBLE_R_MIN = 150.0
+_AXIS_BUBBLE_R_MAX = 600.0
+
+
+def block_has_axis_bubble_geometry(doc, block_name: str, cache: dict[str, bool]) -> bool:
+    """几何结构判据：块内同时含「轴号气泡圆」与「≥2 个合法轴号文字」即视为轴号块。
+
+    为什么需要它：`block_contains_grid` 只认块名关键词与轴网图层，而初赛实测把轴号
+    装在天正生成块里——010 建筑 `GGH4FG`/`HT5`/`HHFFD`/`3GH4`，005 的 `$0$A$C1121567A`、
+    `ST_SHEET_xx`（**005 顶层轴网类图层线段数为 0，轴网 100% 在块内**）。这些块名不含
+    AXIS/GRID/轴，判 False 后整块不展开，直接造成 005 `横轴=[]`、010 `竖轴=[]`。
+
+    只放宽「从哪儿取输入」：展开出的实体仍要过 `_relevant` 与调用方的轴号正则、
+    气泡圆配对、P07 间距门禁，对齐红线一字未动。
+    """
+    key = f"axisgeom:{block_name}"
+    if key in cache:
+        return cache[key]
+    try:
+        blk = doc.blocks.get(block_name)
+    except Exception:
+        cache[key] = False
+        return False
+    if blk is None:
+        cache[key] = False
+        return False
+    n_bubble = 0
+    n_label = 0
+    scanned = 0
+    for ent in blk:
+        scanned += 1
+        if scanned > 2000:
+            break
+        et = ent.dxftype()
+        if et == "CIRCLE":
+            try:
+                r = float(ent.dxf.radius)
+            except Exception:
+                continue
+            if _AXIS_BUBBLE_R_MIN <= r <= _AXIS_BUBBLE_R_MAX:
+                n_bubble += 1
+        elif et in ("TEXT", "MTEXT", "ATTDEF", "ATTRIB"):
+            try:
+                raw = ent.dxf.get("text", "") if et != "MTEXT" else ent.text
+            except Exception:
+                continue
+            if raw and _AXIS_LABEL_RE.match(str(raw).strip()):
+                n_label += 1
+        if n_bubble >= 1 and n_label >= 2:
+            cache[key] = True
+            return True
+    cache[key] = False
+    return False
+
+
 def block_contains_grid(doc, block_name: str, cache: dict[str, bool]) -> bool:
     """带缓存检查指定块定义是否包含轴网图元（块名含关键词或含 ≥3 个轴网图层图元）。"""
     if block_name in cache:
@@ -142,11 +206,14 @@ def block_contains_grid(doc, block_name: str, cache: dict[str, bool]) -> bool:
         if grid_lines >= 1 and grid_count >= 3:
             cache[block_name] = True
             return True
+    if block_has_axis_bubble_geometry(doc, block_name, cache):
+        cache[block_name] = True
+        return True
     cache[block_name] = False
     return False
 
 
-def iter_grid_entities(doc, max_depth: int = 2) -> Iterator:
+def iter_grid_entities(doc, max_depth: int = 5) -> Iterator:
     """
     安全遍历模型空间及轴网块内部的虚拟实体。
 
@@ -156,6 +223,10 @@ def iter_grid_entities(doc, max_depth: int = 2) -> Iterator:
     - 异常或无效图块自动跳过，绝不中断主流程；
     - 同一文档对象上按 (max_depth) 缓存展开结果：轴网提取会对同一张结构图按视图
       重复调用，重复展开嵌套块是主要耗时来源。缓存挂在文档对象上，文档释放即回收。
+    - 块内 `layer == "0"`（BYBLOCK）子图元继承父级 INSERT 图层，与
+      `iter_filtered_entities` 保持同一口径（本函数此前缺这一条，导致块内轴号圆
+      读到图层 "0" 而被 `is_grid_bubble_layer` 判 False 丢弃）。
+    - 默认深度 2 → 5：010 建筑实测轴号块嵌套深度约 5 层。
     """
     cache_attr = "_cad2bim_grid_entity_cache"
     cached = getattr(doc, cache_attr, None)
@@ -164,20 +235,23 @@ def iter_grid_entities(doc, max_depth: int = 2) -> Iterator:
 
     block_cache: dict[str, bool] = {}
 
-    def _relevant(ent) -> bool:
+    def _relevant(ent, eff_ly: str) -> bool:
         et = ent.dxftype()
-        ly = ent.dxf.layer
         if et in ("LINE", "LWPOLYLINE"):
-            return is_grid_line_layer(ly)
+            return is_grid_line_layer(eff_ly)
         if et == "CIRCLE":
-            return is_grid_bubble_layer(ly)
+            return is_grid_bubble_layer(eff_ly)
         # 文字/多行文字用于轴号；INSERT 用于属性轴号块与图框；其余 DIMENSION/HATCH/ARC 等
         # 对轴网提取无用，展开后直接丢弃（004 结构图可少遍历约 3/4 图元）。
-        return et in ("TEXT", "MTEXT", "INSERT")
+        # ATTDEF/ATTRIB：004 结构图的 AxisMark 块是 LINE×4 + CIRCLE×1 + ATTDEF×1，
+        # 轴号写在属性定义里而非 TEXT，此前该通道完全取不到值。
+        return et in ("TEXT", "MTEXT", "INSERT", "ATTDEF", "ATTRIB")
 
-    def _walk(entities, depth: int) -> Iterator:
+    def _walk(entities, depth: int, inherited_layer: str | None = None) -> Iterator:
         for ent in entities:
-            if not _relevant(ent):
+            ent_ly = ent.dxf.layer
+            eff_ly = inherited_layer if (inherited_layer and ent_ly == "0") else ent_ly
+            if not _relevant(ent, eff_ly):
                 continue
             if ent.dxftype() == "INSERT":
                 yield ent
@@ -188,11 +262,18 @@ def iter_grid_entities(doc, max_depth: int = 2) -> Iterator:
                             children = list(ent.virtual_entities())
                         except Exception:
                             continue
-                        yield from _walk(children, depth + 1)
+                        yield from _walk(children, depth + 1, eff_ly)
             else:
+                # 把继承到的具名图层真正写回虚拟实体，使下游按 ent.dxf.layer 判定
+                # 的调用方（grid_aligner / struct_splitter 等）无需改动即可受益。
+                if depth > 0 and ent_ly == "0" and eff_ly != ent_ly:
+                    try:
+                        ent.dxf.layer = eff_ly
+                    except Exception:
+                        pass
                 yield ent
 
-    flattened = list(_walk(doc.modelspace(), 0))
+    flattened = list(_walk(doc.modelspace(), 0, None))
     try:
         setattr(doc, cache_attr, (max_depth, flattened))
     except Exception:
@@ -305,4 +386,3 @@ def iter_filtered_entities(
                     yield ent
 
     yield from _walk(doc.modelspace(), 0, None, ())
-

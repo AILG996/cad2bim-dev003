@@ -94,6 +94,16 @@ F_SINGLE_PLAN_RE = re.compile(
     re.IGNORECASE,
 )
 
+# 初赛实测图名补充形式（公开样题不出现，故为纯增量）
+#   三层-五层平面图 / 三至六层平面布置图 / 三、四层平面图
+LAYER_SUFFIX_RANGE_RE = re.compile(
+    rf"^({_FLOOR_TOKEN_EXT})\s*层\s*[~～至\-—到、]\s*({_FLOOR_TOKEN_EXT})\s*层\s*(?:建筑)?平面(?:布置)?图$"
+)
+#   地下室平面图 / 地下车库平面图 / 负一层防护平面图 / 地下一层人防平面图
+BARE_BASEMENT_PLAN_RE = re.compile(
+    r"^(?:地下(?:室|车库|层)|负\s*(?:[一二三123])?\s*层?\s*(?:防护|人防)?\s*地下室?)\s*(?:建筑)?平面(?:布置)?图$"
+)
+
 FRAME_INSERT_KEYWORDS = ("图框", "TK", "FRAME", "TLBK", "TITLE", "A0", "A1", "A2")
 TITLE_BLOCK_LAYER_KEYWORDS = ("TK", "PUB_TITLE")
 
@@ -145,6 +155,16 @@ def _storey_sort_key(storey_id: str) -> int:
 
 
 def _match_floor_plan_title_core(s: str, display_title: str) -> dict | None:
+    m_bare = BARE_BASEMENT_PLAN_RE.match(s)
+    if m_bare:
+        return {
+            "view_id": "B1",
+            "storey_ids": ["B1"],
+            "storey_name": "地下室",
+            "title_text": display_title,
+            "is_roof": False,
+        }
+
     m_base = BASEMENT_PLAN_RE.match(s)
     if m_base:
         n = _parse_floor_num(m_base.group(1))
@@ -170,6 +190,20 @@ def _match_floor_plan_title_core(s: str, display_title: str) -> dict | None:
             "title_text": display_title,
             "is_roof": False,
         }
+
+    m_pair = LAYER_SUFFIX_RANGE_RE.match(s)
+    if m_pair:
+        n1 = _parse_floor_num_ext(m_pair.group(1))
+        n2 = _parse_floor_num_ext(m_pair.group(2))
+        if n1 is not None and n2 is not None and n1 < n2:
+            sids = [f"F{k}" for k in range(n1, n2 + 1)]
+            return {
+                "view_id": f"F{n1}-F{n2}",
+                "storey_ids": sids,
+                "storey_name": f"{m_pair.group(1)}~{m_pair.group(2)}层",
+                "title_text": display_title,
+                "is_roof": False,
+            }
 
     m_rng = RANGE_PLAN_RE.match(s)
     if m_rng:
@@ -250,6 +284,135 @@ def _match_floor_plan_title_core(s: str, display_title: str) -> dict | None:
     return None
 
 
+# ---------------------------------------------------------------------------
+# 空白带分区（移植自 cad2revit-mcp engine/regions.py，单位毫米）
+# ---------------------------------------------------------------------------
+
+_SHEET_BBOX_CTX: dict = {}
+_SHEET_GAP_MIN_MM = 8000.0
+_SHEET_MAX_DEPTH = 6
+_SHEET_MIN_ITEMS = 12
+
+
+def _collect_sheet_item_boxes(doc, gap_min: float = _SHEET_GAP_MIN_MM):
+    """收集可用于分区的图元包围盒。
+
+    顶层 INSERT 不展开：一个图框块（如 AR_SHEET_01）本身就是一张图纸，
+    展开反而会把它内部的构件打散成碎片。
+    """
+    items: list[dict] = []
+    msp = doc.modelspace()
+    for ent in msp:
+        et = ent.dxftype()
+        try:
+            if et == "LINE":
+                s, e = ent.dxf.start, ent.dxf.end
+                box = (float(s.x), float(s.y), float(e.x), float(e.y))
+                length = math.hypot(box[2] - box[0], box[3] - box[1])
+                kind = "segment"
+            elif et in ("LWPOLYLINE", "POLYLINE"):
+                pts = [(float(a[0]), float(a[1])) for a in ent.get_points()] if et == "LWPOLYLINE" else [
+                    (float(v.dxf.start.x), float(v.dxf.start.y)) for v in ent.vertices
+                ]
+                if len(pts) < 2:
+                    continue
+                xs = [q[0] for q in pts]
+                ys = [q[1] for q in pts]
+                box = (min(xs), min(ys), max(xs), max(ys))
+                kind = "polyline"
+                length = 0.0
+                is_closed = bool(getattr(ent, "closed", False))
+            elif et == "INSERT":
+                # 用缓存上下文取块尺寸：逐个 extents 会递归展开整块，大图分钟级
+                cache = _SHEET_BBOX_CTX.get(id(doc))
+                if cache is None:
+                    from ezdxf import bbox as _ezbbox
+
+                    cache = _ezbbox.CachedContext(doc)
+                    _SHEET_BBOX_CTX[id(doc)] = cache
+                ext = cache.extents([ent])
+                if not ext.has_data:
+                    continue
+                mn, mx = ext.min, ext.max
+                box = (float(mn[0]), float(mn[1]), float(mx[0]), float(mx[1]))
+                kind = "block"
+                length = 0.0
+            else:
+                continue
+        except Exception:  # noqa: BLE001
+            continue
+        box = (min(box[0], box[2]), min(box[1], box[3]), max(box[0], box[2]), max(box[1], box[3]))
+        rec = {"box": box, "kind": kind}
+        if kind == "segment":
+            rec["length"] = length
+        elif kind == "polyline":
+            rec["closed"] = is_closed
+        items.append(rec)
+    return items
+
+
+def _largest_gap_on_axis(boxes, axis: int):
+    """返回某轴上最宽空白带 (gap_width, gap_start, gap_end)。"""
+    spans = sorted((b[axis], b[axis + 2]) if axis == 0 else (b[1], b[3]) for b in boxes)
+    if len(spans) < 2:
+        return (0.0, 0.0, 0.0)
+    best = (0.0, 0.0, 0.0)
+    reach = spans[0][1]
+    for lo, hi in spans[1:]:
+        if lo - reach > best[0]:
+            best = (lo - reach, reach, lo)
+        reach = max(reach, hi)
+    return best
+
+
+def _plan_like_group(items) -> bool:
+    """一组图元是否像一张平面图（而非图签/图例/详图）。沿用原作者判据。"""
+    if len(items) < 6:
+        return False
+    closed = sum(1 for it in items if it["kind"] == "polyline" and it.get("closed"))
+    blocks = sum(1 for it in items if it["kind"] == "block")
+    long_lines = sum(1 for it in items if it["kind"] == "segment" and it.get("length", 0.0) >= 1500.0)
+    return closed >= 1 or blocks >= 2 or long_lines >= 5
+
+
+def _split_by_whitespace(items, gap_min: float, depth: int = 0):
+    """沿最宽空白带递归切分，仅当两半都像平面图时才切。"""
+    if depth >= _SHEET_MAX_DEPTH or len(items) < _SHEET_MIN_ITEMS:
+        return [items]
+    boxes = [it["box"] for it in items]
+    gap_x = _largest_gap_on_axis(boxes, 0)
+    gap_y = _largest_gap_on_axis(boxes, 1)
+    use_x = gap_x[0] >= gap_y[0]
+    gap = gap_x if use_x else gap_y
+    if gap[0] < gap_min:
+        return [items]
+    cut = (gap[1] + gap[2]) / 2.0
+    axis = 0 if use_x else 1
+    left = [it for it in items if 0.5 * (it["box"][axis] + it["box"][axis + 2]) < cut]
+    right = [it for it in items if 0.5 * (it["box"][axis] + it["box"][axis + 2]) >= cut]
+    if not _plan_like_group(left) or not _plan_like_group(right):
+        return [items]
+    return _split_by_whitespace(left, gap_min, depth + 1) + _split_by_whitespace(right, gap_min, depth + 1)
+
+
+def detect_sheet_regions(doc, gap_min: float = _SHEET_GAP_MIN_MM) -> list[list[float]]:
+    """返回几何上独立、且看起来像平面图的区域包围盒列表 [x0,y0,x1,y1]。"""
+    items = _collect_sheet_item_boxes(doc, gap_min=gap_min)
+    if len(items) < _SHEET_MIN_ITEMS:
+        return []
+    groups = _split_by_whitespace(items, gap_min)
+    out: list[list[float]] = []
+    for grp in groups:
+        if not grp or not _plan_like_group(grp):
+            continue
+        xs0 = min(it["box"][0] for it in grp)
+        ys0 = min(it["box"][1] for it in grp)
+        xs1 = max(it["box"][2] for it in grp)
+        ys1 = max(it["box"][3] for it in grp)
+        out.append([float(xs0), float(ys0), float(xs1), float(ys1)])
+    return out
+
+
 def parse_floor_plan_title(text: str) -> dict | None:
     """
     将 DXF 中的平面图标题文字解析为规范视图描述。
@@ -280,6 +443,13 @@ def parse_floor_plan_title(text: str) -> dict | None:
         stripped = _BUILDING_PREFIX_RE.sub("", base, count=1).strip()
         if stripped and stripped != base and stripped not in candidates:
             candidates.append(stripped)
+
+    # 图号前缀（"01 地下室平面图"、"05 三层-五层平面图"）作为追加候选处理：
+    # 必须先试原串，否则 "12层平面图" 的 "12" 会被误当图号剥成 "层平面图"。
+    for base in list(candidates):
+        unprefixed = re.sub(r"^\d{1,3}\s*(?=[\u4e00-\u9fff])", "", base, count=1).strip()
+        if unprefixed and unprefixed != base and unprefixed not in candidates:
+            candidates.append(unprefixed)
 
     for cand in candidates:
         matched = _match_floor_plan_title_core(cand, s)
@@ -646,8 +816,12 @@ def detect_floor_plan_views(
         if not inside_raw:
             continue
         deduped = _dedupe_titles_in_frame(inside_raw)
-        if len(deduped) >= 4:
-            # 疑似图纸目录，跳过
+        # 目录页与"多平面共框"的区分依据是轴网证据密度，而不是标题个数：
+        # 真目录页只列图名，框内几乎不存在轴线/轴号；而一张大图纸上并排多个楼层
+        # 平面时，框内轴网密集，应按标题切分为多个视图，不能整框丢弃。
+        g_in = sum(1 for gx, gy in grid_midpoints if x0 <= gx <= x1 and y0 <= gy <= y1)
+        c_in = sum(1 for cx, cy in grid_circles if x0 <= cx <= x1 and y0 <= cy <= y1)
+        if len(deduped) >= 4 and (g_in + c_in) < max(8, 2 * len(deduped)):
             continue
 
         if len(deduped) == 1:
@@ -705,6 +879,136 @@ def detect_floor_plan_views(
         best_by_view.values(),
         key=lambda v: (_storey_sort_key(v["storey_ids"][0]), v["view_id"]),
     )
+
+    # 5. 回退：图纸未画标准图框（初赛部分图纸只有轴网与图名，没有封闭图框多段线）
+    #    此时按"图名栅格 + 轴网点分布"自建视图边界，而不是让整题视图数归零。
+    covered = set(best_by_view)
+    missing = [t for t in _dedupe_titles_in_frame(titles) if t["view_id"] not in covered]
+    grid_pts = grid_midpoints + grid_circles
+    if missing and len(grid_pts) >= min_grid_lines:
+        gx_lo = min(a for a, _ in grid_pts)
+        gx_hi = max(a for a, _ in grid_pts)
+        gy_lo = min(b for _, b in grid_pts)
+        gy_hi = max(b for _, b in grid_pts)
+
+        # 图名排布主轴：跨度更大的一维即多张平面图的排列方向
+        along_y = (max(t["y"] for t in missing) - min(t["y"] for t in missing)) >= (
+            max(t["x"] for t in missing) - min(t["x"] for t in missing)
+        )
+        ordered = sorted(missing, key=lambda t: t["y"] if along_y else t["x"])
+        MARGIN = 3000.0
+
+        CLUSTER_GAP = 9000.0  # 相邻轴网簇之间的典型空白（mm）
+
+        def _anchored_cluster(coords, anchor):
+            """把一维坐标按间隙切簇，返回包含离 anchor 最近点的那一簇范围。"""
+            if not coords:
+                return None
+            vals = sorted(coords)
+            groups = [[vals[0]]]
+            for v in vals[1:]:
+                if v - groups[-1][-1] <= CLUSTER_GAP:
+                    groups[-1].append(v)
+                else:
+                    groups.append([v])
+            best_g = min(groups, key=lambda g: min(abs(c - anchor) for c in g))
+            return best_g[0], best_g[-1]
+
+        for idx, t in enumerate(ordered):
+            ck = "y" if along_y else "x"
+            cc = "x" if along_y else "y"
+            c_t, c_o = float(t[ck]), float(t[cc])
+
+            # 主方向切线：相邻图名的中点；无邻居一侧退回轴网总范围
+            lo = (ordered[idx - 1][ck] + c_t) / 2.0 if idx > 0 else (gy_lo if along_y else gx_lo)
+            hi = (c_t + ordered[idx + 1][ck]) / 2.0 if idx + 1 < len(ordered) else (
+                gy_hi if along_y else gx_hi
+            )
+
+            main_of = (lambda a, b: b) if along_y else (lambda a, b: a)
+            cross_of = (lambda a, b: a) if along_y else (lambda a, b: b)
+
+            half = 60000.0
+            near = [
+                (main_of(a, b), cross_of(a, b))
+                for a, b in grid_pts
+                if abs(cross_of(a, b) - c_o) <= half
+            ]
+            if len(near) < min_grid_lines:
+                continue
+
+            # 图样在标题哪一舷：比较两侧轴网证据量
+            n_lo = sum(1 for m, _ in near if lo <= m <= c_t)
+            n_hi = sum(1 for m, _ in near if c_t <= m <= hi)
+            if n_hi >= n_lo:
+                m_lo, m_hi = c_t, hi
+            else:
+                m_lo, m_hi = lo, c_t
+
+            band = [m for m, _ in near if m_lo <= m <= m_hi]
+            if len(band) < min_grid_lines:
+                continue
+            got = _anchored_cluster(band, c_t)
+            if got is None:
+                continue
+            m0, m1 = got
+
+            band_c = [
+                cr for m, cr in near if m0 - MARGIN <= m <= m1 + MARGIN
+            ]
+            if len(band_c) < min_grid_lines:
+                continue
+            got_c = _anchored_cluster(band_c, c_o)
+            if got_c is None:
+                continue
+            c0, c1 = got_c
+
+            if along_y:
+                sy0, sy1 = m0 - MARGIN, m1 + MARGIN
+                sx0, sx1 = c0 - MARGIN, c1 + MARGIN
+            else:
+                sx0, sx1 = m0 - MARGIN, m1 + MARGIN
+                sy0, sy1 = c0 - MARGIN, c1 + MARGIN
+
+            # 图幅合理性：单张平面图不会超过 200m 见方，超限说明簇跨了图
+            if (sx1 - sx0) > 200000.0 or (sy1 - sy0) > 200000.0:
+                continue
+            sx0, sx1 = max(gx_lo, sx0), min(gx_hi, sx1)
+            sy0, sy1 = max(gy_lo, sy0), min(gy_hi, sy1)
+            if sx1 <= sx0 or sy1 <= sy0:
+                continue
+
+            g_lines = sum(1 for a, b in grid_midpoints if sx0 <= a <= sx1 and sy0 <= b <= sy1)
+            g_circles = sum(1 for a, b in grid_circles if sx0 <= a <= sx1 and sy0 <= b <= sy1)
+            g_total = g_lines + g_circles
+            if g_total < min_grid_lines:
+                continue
+
+            cand = {
+                "view_id": t["view_id"],
+                "storey_ids": list(t["storey_ids"]),
+                "storey_name": t["storey_name"],
+                "discipline": discipline,
+                "title_text": t["title_text"],
+                "is_roof": bool(t["is_roof"]),
+                "frame_layer": "inferred#no-frame",
+                "bbox_mm": [round(sx0, 3), round(sy0, 3), round(sx1, 3), round(sy1, 3)],
+                "width_mm": round(sx1 - sx0, 1),
+                "height_mm": round(sy1 - sy0, 1),
+                "grid_line_count": g_lines,
+                "grid_circle_count": g_circles,
+                "_g_total": g_total,
+                "_area": (sx1 - sx0) * (sy1 - sy0),
+                "_split": 1,
+            }
+            prev = best_by_view.get(t["view_id"])
+            if prev is None or cand["_g_total"] > prev["_g_total"]:
+                best_by_view[t["view_id"]] = cand
+    result = sorted(
+        best_by_view.values(),
+        key=lambda v: (_storey_sort_key(v["storey_ids"][0]), v["view_id"]),
+    )
+
     for item in result:
         item.pop("_g_total", None)
         item.pop("_area", None)

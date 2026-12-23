@@ -1,0 +1,26 @@
+候选图框 26
+  室内平面防滑地面等(含工业、商业建筑)      parse=None @(-145,719) PUB_TEXT
+  详总平面图、建筑设计、交通            parse=None @(-88,387) PUB_TEXT
+  详总平面图、室外声计算书             parse=None @(-136,273) PUB_TEXT
+  详总平面图、建筑规划设计             parse=None @(-136,191) PUB_TEXT
+  详总平面图、室外声计               parse=None @(-112,149) PUB_TEXT
+  详总平面图                    parse=None @(-111,142) PUB_TEXT
+  八层平面图                    parse=F8 @(-150,903) 图纸目录
+  四-七层平面图                  parse=F4-F7 @(-150,905) 图纸目录
+  二层平面图                    parse=F2 @(-150,908) 图纸目录
+  一层平面图                    parse=F1 @(-150,909) 图纸目录
+  屋顶层平面图                   parse=RF @(-150,901) 图纸目录
+  机房层平面图                   parse=M1 @(-150,902) 图纸目录
+  三层平面图                    parse=F3 @(-150,906) 图纸目录
+  负一层平面图                   parse=B1 @(-150,911) 图纸目录
+  负一层平面图                   parse=B1 @(-153,-69) PUB_TEXT
+  平面图                      parse=None @(-136,-69) PUB_TEXT
+  一层平面图                    parse=F1 @(-153,-82) PUB_TEXT
+  二层平面图                    parse=F2 @(-137,-82) PUB_TEXT
+  三层平面图                    parse=F3 @(-122,-67) PUB_TEXT
+  七层平面图                    parse=F7 @(-122,-80) PUB_TEXT
+  负一层平面图                   parse=B1 @(-4,-68) PUB_TEXT
+  平面图                      parse=None @(-3,-82) PUB_TEXT
+  一层平面图                    parse=F1 @(10,-68) PUB_TEXT
+  二层平面图                    parse=F2 @(10,-82) PUB_TEXT
+  三层平面图                    parse=F3 @(25,-68) PUB_TEXT
