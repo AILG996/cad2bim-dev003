@@ -769,6 +769,22 @@ def detect_floor_plan_views(
         ordered = sorted(missing, key=lambda t: t["y"] if along_y else t["x"])
         MARGIN = 3000.0
 
+        CLUSTER_GAP = 9000.0  # 相邻轴网簇之间的典型空白（mm）
+
+        def _anchored_cluster(coords, anchor):
+            """把一维坐标按间隙切簇，返回包含离 anchor 最近点的那一簇范围。"""
+            if not coords:
+                return None
+            vals = sorted(coords)
+            groups = [[vals[0]]]
+            for v in vals[1:]:
+                if v - groups[-1][-1] <= CLUSTER_GAP:
+                    groups[-1].append(v)
+                else:
+                    groups.append([v])
+            best_g = min(groups, key=lambda g: min(abs(c - anchor) for c in g))
+            return best_g[0], best_g[-1]
+
         for idx, t in enumerate(ordered):
             ck = "y" if along_y else "x"
             cc = "x" if along_y else "y"
@@ -780,47 +796,56 @@ def detect_floor_plan_views(
                 gy_hi if along_y else gx_hi
             )
 
-            def coord_main(a: float, b: float) -> float:
-                return b if along_y else a
+            main_of = (lambda a, b: b) if along_y else (lambda a, b: a)
+            cross_of = (lambda a, b: a) if along_y else (lambda a, b: b)
 
-            def coord_cross(a: float, b: float) -> float:
-                return a if along_y else b
-
-            # 图名贴在图样外侧：比较两侧轴网证据量，取更集中的一舷作为图样区
             half = 60000.0
-            n_lo = sum(
-                1
+            near = [
+                (main_of(a, b), cross_of(a, b))
                 for a, b in grid_pts
-                if lo <= coord_main(a, b) <= c_t and abs(coord_cross(a, b) - c_o) <= half
-            )
-            n_hi = sum(
-                1
-                for a, b in grid_pts
-                if c_t <= coord_main(a, b) <= hi and abs(coord_cross(a, b) - c_o) <= half
-            )
-            if n_hi >= n_lo:
-                m_lo, m_hi, m_n = c_t, hi, n_hi
-            else:
-                m_lo, m_hi, m_n = lo, c_t, n_lo
-            if m_n < min_grid_lines:
+                if abs(cross_of(a, b) - c_o) <= half
+            ]
+            if len(near) < min_grid_lines:
                 continue
 
-            # 副方向：按窗口内轴网点的真实分布收紧，避免吃进邻图
-            cross = [
-                coord_cross(a, b)
-                for a, b in grid_pts
-                if m_lo <= coord_main(a, b) <= m_hi and abs(coord_cross(a, b) - c_o) <= half
-            ]
-            if len(cross) < min_grid_lines:
+            # 图样在标题哪一舷：比较两侧轴网证据量
+            n_lo = sum(1 for m, _ in near if lo <= m <= c_t)
+            n_hi = sum(1 for m, _ in near if c_t <= m <= hi)
+            if n_hi >= n_lo:
+                m_lo, m_hi = c_t, hi
+            else:
+                m_lo, m_hi = lo, c_t
+
+            band = [m for m, _ in near if m_lo <= m <= m_hi]
+            if len(band) < min_grid_lines:
                 continue
-            c_lo, c_hi = min(cross), max(cross)
+            got = _anchored_cluster(band, c_t)
+            if got is None:
+                continue
+            m0, m1 = got
+
+            band_c = [
+                cr for m, cr in near if m0 - MARGIN <= m <= m1 + MARGIN
+            ]
+            if len(band_c) < min_grid_lines:
+                continue
+            got_c = _anchored_cluster(band_c, c_o)
+            if got_c is None:
+                continue
+            c0, c1 = got_c
 
             if along_y:
-                sy0, sy1 = max(gy_lo, m_lo - MARGIN), min(gy_hi, m_hi + MARGIN)
-                sx0, sx1 = max(gx_lo, c_lo - MARGIN), min(gx_hi, c_hi + MARGIN)
+                sy0, sy1 = m0 - MARGIN, m1 + MARGIN
+                sx0, sx1 = c0 - MARGIN, c1 + MARGIN
             else:
-                sx0, sx1 = max(gx_lo, m_lo - MARGIN), min(gx_hi, m_hi + MARGIN)
-                sy0, sy1 = max(gy_lo, c_lo - MARGIN), min(gy_hi, c_hi + MARGIN)
+                sx0, sx1 = m0 - MARGIN, m1 + MARGIN
+                sy0, sy1 = c0 - MARGIN, c1 + MARGIN
+
+            # 图幅合理性：单张平面图不会超过 200m 见方，超限说明簇跨了图
+            if (sx1 - sx0) > 200000.0 or (sy1 - sy0) > 200000.0:
+                continue
+            sx0, sx1 = max(gx_lo, sx0), min(gx_hi, sx1)
+            sy0, sy1 = max(gy_lo, sy0), min(gy_hi, sy1)
             if sx1 <= sx0 or sy1 <= sy0:
                 continue
 
@@ -850,7 +875,6 @@ def detect_floor_plan_views(
             prev = best_by_view.get(t["view_id"])
             if prev is None or cand["_g_total"] > prev["_g_total"]:
                 best_by_view[t["view_id"]] = cand
-
     result = sorted(
         best_by_view.values(),
         key=lambda v: (_storey_sort_key(v["storey_ids"][0]), v["view_id"]),
