@@ -17,6 +17,7 @@
 | `src/cad2bim/batch_v01.py` | 多题批量转换与可选隔离评测入口 | Antigravity 主链路 |
 | `src/cad2bim/decisions.py` / `decision_evidence.py` | 题面二选一许可条款的比赛自动决策与开发对比 | Codex 底座 |
 | `src/cad2bim/p01.py` ~ `p17.py` | 白盒分步工具入口（每步附带独立 HTML 离线查看模板） | Codex 底座 |
+| `src/cad2bim/p01.py` ~ `p14.py`（本分支代码至 P10） | 白盒分步工具入口（每步附带独立 HTML 离线查看模板） | Codex 底座 |
 
 ## 二、核心数据契约
 
@@ -53,4 +54,12 @@
 
 - 里程碑与单模块验收文档：[PROGRESS.md](../PROGRESS.md)、`docs/guides/P01_使用与验收.md` ~ `docs/guides/P22_使用与验收.md`、`docs/guides/P23_结构合拢.md`、`docs/guides/方案决策_使用与验收.md`
 - 早期调研与方案拆解：`docs/research/开发003_项目拆解与参考调研.docx`、`docs/research/开发003_同类型项目与参考调研.docx`
+5. **局部样本与墙边交接（P11–P14）**
+   - P11 引用 P07 的定位结果。P12 梁板、P13 基础与屋面、P14 墙边分别引用 P07 与 P11 的批次，样本范围见[进度与交接](../PROGRESS.md)。
+   - P14 输出全局 XY 毫米坐标的墙边对。P15 仅消费 `wall_edge_pairs.json` 的 `pairs`，按 `edges` 回查 `sources`。`aliases` 仅作追溯，待核和剔除记录不进入墙段连接。详见 [P14 验收说明](../P14_使用与验收.md)。
+
+## 三、关联资料索引
+
+- 里程碑与单模块验收文档：[PROGRESS.md](../PROGRESS.md)、根目录 `P01_使用与验收.md` ~ `P14_使用与验收.md`、`方案决策_使用与验收.md`
+- 早期调研与方案拆解：根目录 `开发003_项目拆解与参考调研.docx`、`开发003_同类型项目与参考调研.docx`
 - 展示成品包与脱敏摘要：[showcase/README.md](../showcase/README.md)

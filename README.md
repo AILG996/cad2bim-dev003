@@ -1,11 +1,16 @@
 # CAD2BIM（开发003）
 
+> **[查看 P01–P14 任务交接表](PROGRESS.md)** · [离线导航文件](开发003_任务导航.html)
+>
+> 本仓库同步截至 2026-12-22 的开发记录。代码基线为 P10 并加入 P11 轻量实现；P12–P14 仅附验收文档，P11 完整工程记录见 [P11_使用与验收_完整工程版.md](P11_使用与验收_完整工程版.md)。导航可下载后离线搜索，原图、模型和历史批次需在本地完整工程中查看。
+
 基于 **2D CAD 建筑 / 结构双专业 DXF 施工图**，全自动重建标准 **IFC4** 三维闭合实体 BIM 模型的模块化工程。
 
 - **八类等权构件**：墙、板/基础/屋面、柱、梁、门、窗/幕墙、楼梯、栏杆
 - **精度与几何要求**：统一毫米坐标，位置容许误差 50 mm，全部构件采用闭合三维实体（`Body`：`IfcExtrudedAreaSolid` / `IfcTriangulatedFaceSet`）
 - **完全离线 & 合规隔离**：零外网依赖、零题号硬编码；建模主链路**严禁读取 `reference.ifc`**，评测与可视化严格隔离在 `cad2bim.eval`
 - **双核并行架构**：端到端全自动建模主链路（Antigravity 线）+ 白盒审计高精度底座（Codex / GPT 线 `P01`–`P23`），通过薄适配桥逐步合流
+- **双核并行架构**：端到端全自动建模主链路（Antigravity 线）+ 白盒审计高精度底座（Codex / GPT 线 `P01`–`P14`），通过薄适配桥逐步合流
 
 > **免下载原图直看效果**：仓库内置轻量化示例 [`showcase/case_001/`](showcase/README.md)——双击离线 WebGL2 查看器 [3d_viewer.html](showcase/case_001/3d_viewer.html) 即可旋转/剖切三维模型，或用 Blender / BIMvision / Revit 直接打开 [001.ifc](showcase/case_001/001.ifc)。
 
@@ -54,6 +59,7 @@
 | :--- | :--- | :--- |
 | **Antigravity 线** | 端到端全自动建模主链路（`pipeline_v01.py`、`batch_v01.py`、`elements/*`、`ifc_engine/builder.py`、`eval/*`） | **`v0.9.3` 5/5 跑通**，21,253 有效 / 0 失败；持续攻关门、栏杆、楼梯与评测校准 |
 | **Codex / GPT 线** | 白盒审计与高精度底座，另有公共方案决策模块 | **`P01`–`P23` 共 23/23 项 `[已自检]`**，待人工验收。P11–P23 覆盖局部结构、墙边、墙段、门窗、幕墙、楼梯与 199 构件结构合拢 |
+| **Codex / GPT 线** | 白盒审计与高精度底座，另有公共方案决策模块 | **`P01`–`P14` 共 14/22 项 `[已自检]`**，待人工验收。P11–P14 覆盖局部结构与墙边样本。下一项是 P15 墙段连接与缺口检查 |
 | **合流适配层** | `src/cad2bim/adapters/codex_bridge.py` | 已实现无盘方案决策、双轨标高提取与 P08 前置体检只读桥接 |
 
 [进度与交接](PROGRESS.md) · [模块与数据契约](docs/ARCHITECTURE.md) · [离线任务导航](开发003_任务导航.html)。本机双击导航页即可查看各模块的验收说明与已有成果。成果链接依赖本机 `artifacts/` 目录。
@@ -110,6 +116,7 @@ python -m cad2bim.pipeline_v01 --case-dir data/sample/001 --out-dir artifacts/sa
 python -m cad2bim.batch_v01 --pack-dir data/sample --out-root artifacts/sample --eval
 
 # 运行白盒底座模块（P01–P23 均在 scripts/launchers/ 提供 .cmd 双击启动器，也支持命令行）
+# 运行白盒底座模块（此分支 P01–P10 均提供根目录 .cmd 双击启动器，也支持命令行）
 python -m cad2bim.p01 --help
 python -m cad2bim.p08 --help
 python -m cad2bim.p09 --help
@@ -136,6 +143,10 @@ python -m cad2bim.p23 --help
 ├── CONTRIBUTING.md              # 协作规范与合规铁律
 ├── PROGRESS.md                  # Codex / GPT 线里程碑进度表（P01–P23）
 ├── 开发003_任务导航.html         # 离线模块与验收导航主页
+├── PROGRESS.md                  # Codex / GPT 线里程碑进度表（P01–P14）
+├── P01_*.md ~ P14_*.md          # 各模块使用与验收说明
+├── P01_*.cmd ~ P10_*.cmd        # Windows 一键启动脚本
+├── 方案决策_使用与验收.md / .cmd  # 二选一题面条款自动决策与开发对比入口
 ├── pyproject.toml               # 包配置与 pytest 设置
 ├── requirements.txt / .lock     # 依赖清单与实测版本锁定
 ├── scripts/
