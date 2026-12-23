@@ -662,7 +662,14 @@ def _detect_views_by_grid_clusters(
         if not inside_raw:
             continue
         deduped = _dedupe_titles_in_frame(inside_raw)
-        if len(deduped) >= 4:
+        # 与图框主路径同口径（本文件 L824 那条已验证的判据）：区分「目录页」与「多平面共框」
+        # 的依据是**轴网证据密度**，不是标题个数。这条 fallback 上一轮漏改，后果实测在 010：
+        # 建筑图正 Y 区那一簇并排了 >=4 个楼层平面、轴网密集（_010_bbox.py 实测该簇
+        # longV=19 / longH=7、含 7 个轴号气泡），却因裸 `>=4` 被整簇丢弃；
+        # 剩下的负 Y 区杂线簇反而成框 → 010 三个视图框内轴号气泡全为 0、轴线全空。
+        g_in = sum(1 for gx, gy in grid_midpoints if sx0 <= gx <= sx1 and sy0 <= gy <= sy1)
+        c_in = sum(1 for cx, cy in grid_circles if sx0 <= cx <= sx1 and sy0 <= cy <= sy1)
+        if len(deduped) >= 4 and (g_in + c_in) < max(8, 2 * len(deduped)):
             continue
 
         if len(deduped) == 1:

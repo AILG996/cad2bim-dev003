@@ -576,13 +576,27 @@ def _build_result_from_columns(
         return None, f"标高候选无法匹配楼层序列 {target_above}；已检出候选={sorted(vote_counter.items())}"
 
     result: list[dict] = []
+    partial_note: str | None = None
     if basement_storeys:
         neg_cands = sorted(
             [(v_mm, cnt) for v_mm, cnt in vote_counter.items() if v_mm <= -2000.0],
             key=lambda kv: (-kv[1], kv[0]),
         )
         if len(neg_cands) < len(basement_storeys):
-            return None, f"地下室楼层 {basement_storeys} 缺少通过 1:1 自验的负标高候选；已检出={neg_cands}"
+            # 此处原实现 `return None, msg` → 整题 InvalidGeometryError、该题直接 0 分。
+            # 实测触发场景：010 多识别出一个 B1 视图，但题规只写「首层 ±0.000」、图纸里
+            # 没有任何负标高证据。改成**只剔除拿不到证据的地下室层**并留审计说明：
+            #   ① 有证据的 B 层照常建；
+            #   ② 无证据的 B 层不建——按猜测标高硬建会同时伤 P 与 R，也违反本模块
+            #      「缺值严禁静默混用、无证据即 held」的既有红线。
+            # 其余地上层不受影响，避免一个楼层的证据缺口拖垮全题。
+            kept = basement_storeys[:len(neg_cands)]
+            dropped = basement_storeys[len(neg_cands):]
+            partial_note = (
+                f"地下室层 {dropped} 缺少 1:1 自验的负标高候选，已剔除不建"
+                f"（保留 {kept or '无'}；已检出负候选={neg_cands}）"
+            )
+            basement_storeys = kept
         chosen_neg = sorted([v for v, _ in neg_cands[: len(basement_storeys)]])
         for sid, v_mm in zip(basement_storeys, chosen_neg):
             result.append({
@@ -611,7 +625,7 @@ def _build_result_from_columns(
         })
 
     result.sort(key=lambda e: e["elevation_mm"])
-    return result, None
+    return result, partial_note
 
 
 def _build_result_from_struct_table(
@@ -897,6 +911,25 @@ def extract_storey_elevations(
     target_above = above_storeys + ["RF"]
     min_uniq_pos = min(3, max(1, len(above_storeys)))
 
+    def _finish(res: list[dict], note: str | None) -> list[dict]:
+        """把"因缺证据而被剔除的层"作为审计条目挂在结果末尾后返回。
+
+        审计条目的 `kind` 不是 `arch_finish`，所以 `pipeline_v01._resolve_storey_elevations`
+        过滤后**不会**把它当成楼层（不建构件、不影响排序）；但它会随
+        `artifacts/prelim/<题号>/elevations.json` 一起落盘——排障时第一眼就能看到
+        "这层为什么没建"，而不是静默消失。
+        """
+        if note and res:
+            top = max(float(e["elevation_mm"]) for e in res)
+            res.append({
+                "storey_id": "HELD_NO_EVIDENCE",
+                "storey_name": note,
+                "elevation_mm": top + 1_000_000.0,
+                "kind": "audit_note",
+                "source_type": "audit_note",
+            })
+        return res
+
     # 优先级 2：建筑立面/剖面图垂直标高列 + 1:1 物理比例自验 + 多列投票共识
     arch_cols = _extract_verified_columns(doc_arch, min_uniq_pos=min_uniq_pos)
     arch_res, arch_err = _build_result_from_columns(
@@ -906,18 +939,18 @@ def extract_storey_elevations(
         source_type="arch_elevation_column_consensus",
     )
     if arch_res is not None:
-        return arch_res
+        return _finish(arch_res, arch_err)
 
     # 优先级 2b：初赛立面非 1:1 绘制 → 同 X 竖列"标高链"（相邻高差 2.2–6.5 m 记一层）
     chain_cols = _extract_elevation_chain_columns(doc_arch)
-    chain_res, _ = _build_result_from_columns(
+    chain_res, chain_note = _build_result_from_columns(
         chain_cols,
         target_above,
         basement_storeys,
         source_type="arch_elevation_chain_consensus",
     )
     if chain_res is not None:
-        return chain_res
+        return _finish(chain_res, chain_note)
 
     # 优先级 2c：工程概况表「各层层高 + 地上层数」→ 等层高候选带
     if chain_res is None and chain_cols:
@@ -946,31 +979,31 @@ def extract_storey_elevations(
                         }
                     )
                 if out_ext:
-                    return out_ext
+                    return _finish(out_ext, chain_note)
 
     table_cols = _storey_table_columns(doc_arch, len(target_above))
-    table_res, _ = _build_result_from_columns(
+    table_res, table_note = _build_result_from_columns(
         table_cols,
         target_above,
         basement_storeys,
         source_type="arch_storey_height_table",
     )
     if table_res is not None:
-        return table_res
+        return _finish(table_res, table_note)
 
     # 优先级 3：结构图回退（仅当建筑图无可用 1:1 标高列或序列未匹配时）
     struct_cols: list[dict] = []
     table_keys: list[str] = []
     if doc_struct is not None:
         struct_cols = _extract_verified_columns(doc_struct, min_uniq_pos=min_uniq_pos)
-        struct_res, _ = _build_result_from_columns(
+        struct_res, struct_note = _build_result_from_columns(
             struct_cols,
             target_above,
             basement_storeys,
             source_type="struct_elevation_column_consensus",
         )
         if struct_res is not None:
-            return struct_res
+            return _finish(struct_res, struct_note)
 
         table_map = _extract_struct_table_elevations(doc_struct)
         table_keys = sorted(table_map.keys())
