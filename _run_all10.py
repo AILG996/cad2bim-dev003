@@ -1,4 +1,12 @@
-﻿import json, time
+import json, time
+from pathlib import Path
+
+# 未做 editable 安装时也能直接跑（本机 .venv 即未装 cad2bim，
+# 照 RUNBOOK 第 1 节 pip install -e . 亦可，此处兜底避免队友卡住）。
+import sys
+
+sys.path.insert(0, str(Path(__file__).parent / "src"))
+
 from cad2bim.pipeline_v01 import run_pipeline_v01
 res={}
 for c in ("001","002","003","004","005","006","007","008","009","010"):

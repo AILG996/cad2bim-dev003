@@ -23,6 +23,7 @@ import numpy as np
 
 from cad2bim.exceptions import InvalidGeometryError
 from cad2bim.views.dxf_utils import (
+    block_has_axis_bubble_geometry,
     get_text_candidate_points,
     get_text_content,
     is_grid_bubble_layer,
@@ -293,6 +294,8 @@ def _extract_axes_in_view(doc, bbox_mm: list[float]) -> tuple[dict[str, float], 
     attrib_bubbles: list[tuple[str, float, float]] = []
     circles: list[tuple[float, float, float]] = []
     texts: list[tuple[str, list[tuple[float, float]]]] = []
+    # 轴号块几何判据的按调用缓存（同一次视图提取内反复命中同名天正块）。
+    _axis_block_cache: dict[str, bool] = {}
 
     for ent in iter_grid_entities(doc):
         et = ent.dxftype()
@@ -328,8 +331,13 @@ def _extract_axes_in_view(doc, bbox_mm: list[float]) -> tuple[dict[str, float], 
             if not (x0 <= pt.x <= x1 and y0 <= pt.y <= y1):
                 continue
             blk_name = ent.dxf.get("name", "")
-            if (is_grid_bubble_layer(ly) or "GRID" in blk_name.upper() or "AXIS" in blk_name.upper() or "轴" in blk_name
-                    or "AXNO" in blk_name.upper() or "轴号" in blk_name):
+            # 原判据只认块名关键词（GRID/AXIS/轴/AXNO/轴号）。初赛实测轴号写在天正生成块内
+            # （010 `GGH4FG`/`HT5`/`HHFFD`、005 `$0$…`/`ST_SHEET_xx`），块名无关键词 → 属性轴号
+            # 整块取不到。改为「轴号气泡图层 或 块内含轴号气泡几何」，即从命名判据换成结构判据；
+            # 取到之后仍走原有 VALID_AXIS_LABEL_RE、圆圈配对与 P07 间距门禁，未放宽任何对齐约束。
+            if (is_grid_bubble_layer(ly) or "GRID" in blk_name.upper() or "AXIS" in blk_name.upper()
+                    or "轴" in blk_name or "AXNO" in blk_name.upper() or "轴号" in blk_name
+                    or block_has_axis_bubble_geometry(doc, blk_name, _axis_block_cache)):
                 for attrib in ent.attribs:
                     lbl = (attrib.dxf.text or "").strip()
                     if VALID_AXIS_LABEL_RE.match(lbl):
