@@ -663,6 +663,98 @@ def _align_via_shared_axes(
     return result
 
 
+def _collect_axis_lines(doc, bbox_mm: list[float]) -> tuple[list[float], list[float]]:
+    """视图内网格层长轴线坐标 (v_xs, h_ys)——spec 外推的"落点有无真轴"证据源。
+    与 _extract_axes_in_view 的取线判据同口径（≥4000、轴对齐容差 10mm），只回坐标。"""
+    x0, y0, x1, y1 = bbox_mm
+    v_xs: list[float] = []
+    h_ys: list[float] = []
+    for ent in iter_grid_entities(doc):
+        et = ent.dxftype()
+        ly = ent.dxf.layer
+        if not is_grid_line_layer(ly):
+            continue
+        segs: list[tuple[tuple[float, float], tuple[float, float]]] = []
+        if et == "LINE":
+            segs.append(((ent.dxf.start.x, ent.dxf.start.y), (ent.dxf.end.x, ent.dxf.end.y)))
+        elif et == "LWPOLYLINE":
+            pts = [(float(p[0]), float(p[1])) for p in ent.get_points()]
+            segs.extend(zip(pts, pts[1:]))
+        else:
+            continue
+        for (ax, ay), (bx, by) in segs:
+            mx, my = (ax + bx) / 2, (ay + by) / 2
+            if not (x0 <= mx <= x1 and y0 <= my <= y1):
+                continue
+            dx, dy = abs(bx - ax), abs(by - ay)
+            if dx < 10.0 and dy >= 4000.0:
+                v_xs.append(mx)
+            elif dy < 10.0 and dx >= 4000.0:
+                h_ys.append(my)
+    return v_xs, h_ys
+
+
+def _spec_extrapolate_missing(
+    missing: list[str],
+    v_axes: dict[str, float],
+    h_axes: dict[str, float],
+    spec: dict,
+    v_xs: list[float],
+    h_ys: list[float],
+) -> set[str]:
+    """按 spec.axis_spacings_mm 迭代补全缺轴，返回本轮被补上的标签集合。"""
+    filled: set[str] = set()
+    all_lines = (
+        [("v", float(c)) for c in v_xs] + [("h", float(c)) for c in h_ys]
+    )
+    spacings = spec.get("axis_spacings_mm") or []
+    for _round in range(4):  # 轴距链最多迭代 4 跳，防环
+        progress = False
+        for sp in spacings:
+            fa, ta_lbl, d = sp["from_axis"], sp["to_axis"], float(sp["distance_mm"])
+            for known, lack in ((fa, ta_lbl), (ta_lbl, fa)):
+                if lack in filled or lack in v_axes or lack in h_axes:
+                    continue
+                orient = None
+                if known in v_axes:
+                    base, orient = v_axes[known], "v"
+                elif known in h_axes:
+                    base, orient = h_axes[known], "h"
+                if orient is None:
+                    continue
+                target = {0.0: base + d, 180.0: base - d}
+                ev: dict[float, int] = {}
+                for cand in target.values():
+                    ev[cand] = sum(
+                        1 for o, x in all_lines if o == orient and abs(x - cand) <= 2500.0
+                    )
+                hits = [c for c, n in ev.items() if n >= 1]
+                # 与已知轴冲突的候选剔除（±500mm 内已有别的轴 → 是重复证据不是新轴）
+                known_pos = list(v_axes.values()) if orient == "v" else list(h_axes.values())
+                hits = [c for c in hits if all(abs(c - kp) > 500.0 for kp in known_pos)]
+                chosen: float | None = None
+                if len(hits) == 1:
+                    chosen = hits[0]
+                elif len(hits) == 2:
+                    # 双向都压着网格层长线属罕见（多为标注共用段）：
+                    # 强证据（≤600mm 贴线）优先，仍平手则取与标称间距最吻合的一侧。
+                    strong = [c for c in hits if _nearest_line_gap(all_lines, orient, c) <= 600.0]
+                    pool = strong if strong else hits
+                    chosen = min(pool, key=lambda c: (_nearest_line_gap(all_lines, orient, c), abs(abs(c - base) - d)))
+                if chosen is None:
+                    continue
+                bucket = v_axes if orient == "v" else h_axes
+                bucket[lack] = round(chosen, 3)
+                filled.add(lack)
+                progress = True
+        if not progress:
+            break
+    return filled
+
+def _nearest_line_gap(lines: list[tuple[str, float]], orient: str, cand: float) -> float:
+    gaps = [abs(x - cand) for o, x in lines if o == orient and abs(x - cand) <= 2500.0]
+    return min(gaps, default=math.inf)
+
 def align_floor_view(doc, view: dict, spec: dict, reference_frame: dict | None = None) -> dict:
     """
     自动识别单个平面图视图中的轴网并计算 local → global 2D 刚体变换矩阵。
@@ -686,6 +778,25 @@ def align_floor_view(doc, view: dict, spec: dict, reference_frame: dict | None =
     px_from, px_to = spec["pos_x_axes"]
     py_from, py_to = spec["pos_y_axes"]
     required_labels = {orig_a, orig_b, px_from, px_to, py_from, py_to}
+
+    if not required_labels.issubset(all_axes_coords):
+        # 题规轴距外推兜底（8.7 思路，参考 CanvasAnvil build_axis 的约束求解，MIT）：
+        # 轴号文字会缺（010 F1 的 B 端头没写），但题规「两轴 + distance」把相对位置写死了。
+        # 从已知锚轴 ± 标称轴距生成双向候选，**候选落点必须有网格层长线证据**才采纳；
+        # 双向都命中视为杂线噪声再比"与标称间距最吻合"。补出的轴写进
+        # view["spec_extrapolated_axes"] 供审计，对齐矩阵仍由 P07 门禁终审。
+        _miss = sorted(required_labels - set(all_axes_coords))
+        _v_xs, _h_ys = _collect_axis_lines(doc, view["bbox_mm"])
+        _added = _spec_extrapolate_missing(
+            _miss, v_axes, h_axes, spec,
+            _v_xs, _h_ys,
+        )
+        all_axes_coords = {k: ("v", v) for k, v in v_axes.items()}
+        all_axes_coords.update({k: ("h", v) for k, v in h_axes.items()})
+        if _added:
+            view["spec_extrapolated_axes"] = sorted(_added)
+        if reference_frame is not None and not required_labels.issubset(all_axes_coords):
+            return _align_via_shared_axes(view, v_axes, h_axes, reference_frame, spec)
 
     if not required_labels.issubset(all_axes_coords):
         if reference_frame is not None:

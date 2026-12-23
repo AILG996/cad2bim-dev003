@@ -302,6 +302,23 @@ _run_all10：002 wall 932→935、column 160→166（+9 件，正向）；其余
 
 其余第四轮情报：`_raw\cross_context.py`（MIT，轴号正则含 A-HJ-Z 排除 I/O、`1-5轴` 范围写法）；`research\pointcloud-eval`（双向 kd-tree 阈值命中，可照搬成官方 50mm 采样 F1 的本地评测器）；`dwg-quantity-takeoff` 的 proxy 结论已被 8.6 实测取代。
 
+### 8.8 spec 轴距外推已落地（grid_aligner._spec_extrapolate_missing + 单测 5 条）
+
+按 8.7 的最小版先接了**题规轴距链**证据（CanvasAnvil build_axis 的尺寸链完整版仍未做）：
+缺基准轴时从已知锚轴 ± 标称距离生成双向候选，候选落点必须有网格层长线（≥1 条、±2500mm、
+离其他已知轴 >500mm）才补入，补的轴记入 `view["spec_extrapolated_axes"]` 审计；P07 终审不变。
+
+实测边界（诚实记录）：**010/005 的 valid 均未因此变化**——
+
+- 010 F1：B 候选位 ±2500mm 内网格层长线为 0（F1 的 h_ys 只有 [-61951,-60341,-57451,-57142]，
+  都贴着 A），B 轴**线本身**不在 F1 框内 → 外推正确地拒绝凭空造轴；
+- 005：已识别竖轴是 `1..6` 命名系，题规链是 `D-1/D-2` 系，两套标签无交集 → 链式外推无从起锚。
+  005 的正解仍是 8.6 的结论：按题规**整表直接建 D 系轴网，再对实测 1..6 系做间距序列链匹配
+  重标**，或走尺寸链（8.7 完整版）——这就是下一根支柱的立项依据。
+
+回归：`pytest -q` = 18 failed / **532 passed** / 32 skipped；`_run_all10` 十题与 8.6 时点逐字一致
+（合计 20829）。新增 `tests/test_spec_extrapolate.py` 5 条（补全 / 拒无证据 / 拒撞轴 / 双向择强 / 链式两跳）。
+
 ## 9. 与上游的同步约定
 
 - 团队真实进度在 `codex/three-demo` / `codex/p25-p27-updates`，**不是 `main`**（`main` 缺 P15–P23）。本分支以 `e4534b1`(`codex/p25-p27-updates`) 为基线。
