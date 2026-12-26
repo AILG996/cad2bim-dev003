@@ -46,6 +46,8 @@ EVIDENCE_POLICIES = ("balanced", "strict")
 _T1_SOURCE_DETAILS = {
     "computed_double_line",
     "struct_double_line_beam",
+    "struct_shear_wall",
+    "struct_shear_wall_supplemented",
     "column_contour",
     "insert_block",
     "vector_cluster",
@@ -547,7 +549,7 @@ def normalize_provenance_for_p08(elements: list[dict]) -> None:
             if _has_real_str(stype):
                 detail = str(stype).strip()
                 prov.setdefault("source_detail", detail)
-                if any(k in detail for k in ("explicit", "insert_block", "double_line", "layer_line", "step_flight", "table")):
+                if any(k in detail for k in ("explicit", "insert_block", "double_line", "layer_line", "step_flight", "table", "shear_wall")):
                     prov["source_type"] = "explicit_drawing"
                 elif any(k in detail for k in ("auto", "inferred", "approx", "fallback", "text_anchored")):
                     prov["source_type"] = "inferred_ai"
@@ -955,7 +957,7 @@ def apply_evidence_policy(
         gtype = el.get("geometry_type", "vertical_extrusion")
         missing_geom = (
             (gtype == "triangulated_mesh" and (not el.get("vertices_mm") or not el.get("faces")))
-            or (gtype != "triangulated_mesh" and not el.get("profile_mm"))
+            or (gtype not in ("triangulated_mesh", "aggregate_container") and not el.get("profile_mm"))
         )
         missing_file = not _has_real_str(prov.get("file"))
         missing_conf = el.get("confidence") is None
@@ -1007,9 +1009,25 @@ def audit_batch_with_p08(elements: list[dict], storeys: list[dict]) -> dict[str,
     """
     直接调用 Codex `ifc_engine/records.py:validate_batch` 做只读前置体检。
     真实保留缺失句柄/缺源/缺置信度缺陷，并按类别汇总 T1/T2/T3 与兜底原因。
+    对 IFC4 聚合容器（`geometry_type == "aggregate_container"`）执行独立元数据/溯源/标高校验，
+    对 `IfcPlate` / `IfcMember` 子构件在体检副本上做只读类别适配（不修改 Codex `record_schema.py`）。
     """
+    import math
+
     storey_set = {s["storey_id"] for s in storeys if s.get("storey_id")}
+    id_counts = Counter(
+        str(el["element_id"])
+        for el in elements
+        if isinstance(el, dict) and isinstance(el.get("element_id"), str) and el["element_id"].strip()
+    )
     mesh_count = 0
+    agg_container_count = 0
+    accepted_agg_count = 0
+    rejected_agg_count = 0
+    valid_agg_ids: set[str] = set()
+    agg_issue_counts: Counter[str] = Counter()
+    agg_rejected_by_cat: Counter[str] = Counter()
+
     adapted: list[dict] = []
     tier_counts: Counter[str] = Counter()
     tier_by_cat: dict[str, Counter[str]] = defaultdict(Counter)
@@ -1038,11 +1056,54 @@ def audit_batch_with_p08(elements: list[dict], storeys: list[dict]) -> dict[str,
             fallback_counts[str(r)] += 1
 
         gtype = el.get("geometry_type", "vertical_extrusion")
+        if gtype == "aggregate_container":
+            agg_container_count += 1
+            agg_issues: list[str] = []
+            eid = el.get("element_id")
+            if not _has_real_str(eid):
+                agg_issues.append("missing")
+            elif id_counts[str(eid)] > 1:
+                agg_issues.append("duplicate")
+            sid = el.get("storey_id")
+            if not _has_real_str(sid):
+                agg_issues.append("missing")
+            elif storey_set and str(sid) not in storey_set:
+                agg_issues.append("unknown_storey")
+            if not _has_real_str(prov.get("file")):
+                agg_issues.append("missing")
+            if not clean_handles(prov):
+                agg_issues.append("missing")
+            if not _has_real_str(prov.get("view_id")):
+                agg_issues.append("missing")
+            if prov.get("source_type") not in _VALID_SOURCE_TYPES:
+                agg_issues.append("enum")
+            conf = el.get("confidence")
+            if not (isinstance(conf, (int, float)) and not isinstance(conf, bool) and math.isfinite(conf) and 0.0 <= float(conf) <= 1.0):
+                agg_issues.append("missing" if conf is None else "minimum")
+            zb = el.get("z_bottom_mm")
+            zt = el.get("z_top_mm")
+            if zb is not None and zt is not None:
+                if not (
+                    isinstance(zb, (int, float)) and not isinstance(zb, bool) and math.isfinite(zb)
+                    and isinstance(zt, (int, float)) and not isinstance(zt, bool) and math.isfinite(zt)
+                    and float(zt) > float(zb)
+                ):
+                    agg_issues.append("height")
+            if agg_issues:
+                rejected_agg_count += 1
+                agg_rejected_by_cat[cat] += 1
+                for code in agg_issues:
+                    agg_issue_counts[code] += 1
+            else:
+                accepted_agg_count += 1
+                valid_agg_ids.add(str(eid))
+            continue
+
         if gtype not in _VALID_GEOM_TYPES:
             mesh_count += 1
             continue
         item = dict(el)
-        # 仅在体检副本上校正类别别名（IfcRoof/IfcFooting/IfcCurtainWall 在赛题口径分别并入 slab/window）
+        # 仅在体检副本上校正类别别名（IfcRoof/IfcFooting/IfcCurtainWall/IfcPlate/IfcMember）
         ifc_cls = item.get("ifc_class")
         if cat == "slab" and ifc_cls == "IfcRoof":
             item["category"] = "roof"
@@ -1050,13 +1111,24 @@ def audit_batch_with_p08(elements: list[dict], storeys: list[dict]) -> dict[str,
             item["category"] = "footing"
         elif cat == "window" and ifc_cls == "IfcCurtainWall":
             item["category"] = "curtain_wall"
+        elif ifc_cls in ("IfcPlate", "IfcMember"):
+            item["category"] = "curtain_wall"
+            item["ifc_class"] = "IfcCurtainWall"
         if item.get("category") in CLASSES and item.get("ifc_class") in CLASSES[item["category"]]:
             pass
         adapted.append(item)
 
+    # 仅在体检副本上解除指向已通过聚合容器的 parent_id，避免 validate_batch 误报 unresolved
+    if valid_agg_ids:
+        for item in adapted:
+            pid = item.get("parent_id")
+            if isinstance(pid, str) and pid in valid_agg_ids:
+                item["parent_id"] = None
+
     accepted, entries = validate_batch(adapted, unit="mm", storeys=storey_set)
     issue_counts = Counter(iss["code"] for row in entries for iss in row["issues"])
-    rejected_by_cat: Counter[str] = Counter()
+    issue_counts.update(agg_issue_counts)
+    rejected_by_cat: Counter[str] = Counter(agg_rejected_by_cat)
     for row, item in zip(entries, adapted):
         if row["issues"]:
             rejected_by_cat[str(item.get("category") or "unknown")] += 1
@@ -1068,8 +1140,9 @@ def audit_batch_with_p08(elements: list[dict], storeys: list[dict]) -> dict[str,
         "total_elements": len(elements),
         "checked_extrusion_count": len(adapted),
         "skipped_mesh_count": mesh_count,
-        "accepted_count": len(accepted),
-        "rejected_count": len(adapted) - len(accepted),
+        "aggregate_container_count": agg_container_count,
+        "accepted_count": len(accepted) + accepted_agg_count,
+        "rejected_count": (len(adapted) - len(accepted)) + rejected_agg_count,
         "missing_handle_count": missing_handle_count,
         "missing_file_count": missing_file_count,
         "missing_confidence_count": missing_confidence_count,
@@ -1093,3 +1166,519 @@ def audit_batch_with_p08(elements: list[dict], storeys: list[dict]) -> dict[str,
         "host_wrong_storey_count": host_wrong_storey,
         "issue_counts": dict(issue_counts),
     }
+
+
+def merge_collinear_wall_runs_via_codex(
+    walls: list[dict],
+    openings: list[dict] | None = None,
+    *,
+    corner_gap_tol_mm: float = 400.0,
+    collinear_gap_tol_mm: float = 80.0,
+) -> list[dict]:
+    """
+    只读复用 Codex `geo/wall_topology.py`（P15 轴向参数化 `unit()` / `point()` 与墙跑归并原则），
+    按楼层执行两步拓扑整理：
+    1. L/T 墙角端头延伸与收口裁剪（仅在延伸区不越过洞口且不穿透无关墙体时收口）；
+    2. 共线墙跑归并（厚度差 <= 15 mm、Z 上下界差 <= 5 mm、中心线侧偏 <= 15 mm、间隙 <= `collinear_gap_tol_mm`，
+       且交接处无任何门/窗/幕墙洞口阻隔），严格保留并去重合并全部来源 `provenance["handles"]`。
+    """
+    if not walls:
+        return []
+
+    import copy
+    import math
+    from shapely.geometry import LineString, Polygon
+    from shapely.strtree import STRtree
+    from cad2bim.geo import wall_topology as _p15_wall_topo
+
+    def _to_seg(w: dict) -> dict | None:
+        if w.get("geometry_type", "vertical_extrusion") != "vertical_extrusion":
+            return None
+        zb = w.get("z_bottom_mm")
+        zt = w.get("z_top_mm")
+        if zb is None or zt is None or float(zt) <= float(zb):
+            return None
+
+        prof = w.get("profile_mm") or []
+        pg_check: Polygon | None = None
+        if len(prof) >= 3:
+            pg_check = Polygon(prof)
+            if not pg_check.is_valid or pg_check.area <= 1.0:
+                return None
+            mrr_check = pg_check.minimum_rotated_rectangle
+            if not mrr_check.is_valid or mrr_check.area <= 0.0 or (pg_check.area / mrr_check.area) < 0.95:
+                return None
+
+        cl = w.get("centerline_mm")
+        thick = w.get("thickness_mm")
+        a = b = None
+        if isinstance(cl, (list, tuple)) and len(cl) == 2 and thick is not None and float(thick) > 1.0:
+            a = (float(cl[0][0]), float(cl[0][1]))
+            b = (float(cl[1][0]), float(cl[1][1]))
+            thick_f = float(thick)
+        else:
+            if pg_check is None or len(prof) < 4:
+                return None
+            mrr = pg_check.minimum_rotated_rectangle
+            cs = list(mrr.exterior.coords)
+            e1 = math.hypot(cs[1][0] - cs[0][0], cs[1][1] - cs[0][1])
+            e2 = math.hypot(cs[2][0] - cs[1][0], cs[2][1] - cs[1][1])
+            if e1 <= e2:
+                thick_f = e1
+                a = (0.5 * (cs[0][0] + cs[1][0]), 0.5 * (cs[0][1] + cs[1][1]))
+                b = (0.5 * (cs[2][0] + cs[3][0]), 0.5 * (cs[2][1] + cs[3][1]))
+            else:
+                thick_f = e2
+                a = (0.5 * (cs[1][0] + cs[2][0]), 0.5 * (cs[1][1] + cs[2][1]))
+                b = (0.5 * (cs[3][0] + cs[0][0]), 0.5 * (cs[3][1] + cs[0][1]))
+        if a is None or b is None or math.dist(a, b) <= _p15_wall_topo.TOL_MM or thick_f <= 1.0:
+            return None
+        ux, uy, length = _p15_wall_topo.unit(a, b)
+        if ux < -_p15_wall_topo.PARALLEL_DOT or (abs(ux) <= _p15_wall_topo.PARALLEL_DOT and uy < 0.0):
+            ux, uy = -ux, -uy
+        off = a[0] * (-uy) + a[1] * ux
+        ta = a[0] * ux + a[1] * uy
+        tb = b[0] * ux + b[1] * uy
+        start, end = min(ta, tb), max(ta, tb)
+        if end - start <= _p15_wall_topo.TOL_MM:
+            return None
+        return {
+            "wall": copy.deepcopy(w),
+            "ux": ux,
+            "uy": uy,
+            "off": off,
+            "start": start,
+            "end": end,
+            "thickness": thick_f,
+            "zb": float(zb),
+            "zt": float(zt),
+            "predefined_type": w.get("predefined_type"),
+            "material": w.get("material"),
+            "trimmed": False,
+        }
+
+    def _seg_poly(seg: dict, s0: float | None = None, s1: float | None = None, thick: float | None = None) -> Polygon | None:
+        a_lo = seg["start"] if s0 is None else float(s0)
+        a_hi = seg["end"] if s1 is None else float(s1)
+        t_val = seg["thickness"] if thick is None else float(thick)
+        if a_hi - a_lo <= 1.0 or t_val <= 1.0:
+            return None
+        ht = 0.5 * t_val
+        pts = [
+            _p15_wall_topo.point(seg, a_lo, -ht),
+            _p15_wall_topo.point(seg, a_hi, -ht),
+            _p15_wall_topo.point(seg, a_hi, ht),
+            _p15_wall_topo.point(seg, a_lo, ht),
+        ]
+        pg = Polygon(pts)
+        return pg if (pg.is_valid and pg.area > 0.0) else None
+
+    def _seg_coords(seg: dict) -> tuple[list[list[float]], list[list[float]]]:
+        ht = 0.5 * seg["thickness"]
+        p_s = _p15_wall_topo.point(seg, seg["start"], 0.0)
+        p_e = _p15_wall_topo.point(seg, seg["end"], 0.0)
+        prof = [
+            _p15_wall_topo.point(seg, seg["start"], -ht),
+            _p15_wall_topo.point(seg, seg["end"], -ht),
+            _p15_wall_topo.point(seg, seg["end"], ht),
+            _p15_wall_topo.point(seg, seg["start"], ht),
+        ]
+        cl_out = [[round(p_s[0], 2), round(p_s[1], 2)], [round(p_e[0], 2), round(p_e[1], 2)]]
+        prof_out = [[round(pt[0], 2), round(pt[1], 2)] for pt in prof]
+        return cl_out, prof_out
+
+    # 按楼层准备洞口（门 / 窗 / 幕墙）空间索引
+    openings_by_storey: dict[str, list[tuple[Polygon, float | None, float | None]]] = defaultdict(list)
+    for op in openings or []:
+        sid = str(op.get("storey_id") or "")
+        prof = op.get("profile_mm") or []
+        pg: Polygon | None = None
+        if len(prof) >= 3:
+            cand_pg = Polygon(prof)
+            if not cand_pg.is_valid:
+                cand_pg = cand_pg.buffer(0)
+            if cand_pg.geom_type == "Polygon" and not cand_pg.is_empty and cand_pg.area > 0.0:
+                pg = cand_pg
+        elif isinstance(op.get("centerline_mm"), (list, tuple)) and len(op["centerline_mm"]) == 2:
+            ln = LineString(op["centerline_mm"])
+            if ln.length > 1.0:
+                pg = ln.buffer(max(float(op.get("thickness_mm") or 200.0) * 0.5, 50.0))
+        if pg is not None:
+            o_zb = float(op["z_bottom_mm"]) if op.get("z_bottom_mm") is not None else None
+            o_zt = float(op["z_top_mm"]) if op.get("z_top_mm") is not None else None
+            openings_by_storey[sid].append((pg, o_zb, o_zt))
+
+    def _opening_blocks(
+        region: Polygon | None,
+        zb: float,
+        zt: float,
+        op_tree: STRtree | None,
+        op_items: list[tuple[Polygon, float | None, float | None]],
+    ) -> bool:
+        if region is None or op_tree is None or not op_items:
+            return False
+        probe = region.buffer(15.0)
+        for oi in op_tree.query(probe):
+            op_poly, o_zb, o_zt = op_items[int(oi)]
+            if o_zb is not None and o_zt is not None:
+                if min(o_zt, zt) <= max(o_zb, zb) + 1.0:
+                    continue
+            if probe.intersects(op_poly):
+                inter = probe.intersection(op_poly)
+                if inter.area > 10.0 or region.intersects(op_poly):
+                    return True
+        return False
+
+    # 按楼层分组输入墙体
+    walls_by_storey: dict[str, list[dict]] = defaultdict(list)
+    storey_order: list[str] = []
+    seen_s: set[str] = set()
+    for w in walls:
+        sid = str(w.get("storey_id") or "")
+        walls_by_storey[sid].append(w)
+        if sid not in seen_s:
+            seen_s.add(sid)
+            storey_order.append(sid)
+
+    result: list[dict] = []
+    ortho_sin_tol = math.sin(math.radians(3.0))
+    parallel_cos_tol = math.cos(math.radians(1.5))
+
+    for sid in storey_order:
+        op_items = openings_by_storey.get(sid) or []
+        op_tree = STRtree([it[0] for it in op_items]) if op_items else None
+
+        segs: list[dict] = []
+        passthrough: list[dict] = []
+        for w in walls_by_storey[sid]:
+            sg = _to_seg(w)
+            if sg is None:
+                passthrough.append(copy.deepcopy(w))
+            else:
+                segs.append(sg)
+
+        # ---- Step 1: L/T 墙角端头延伸与收口裁剪 ----
+        if len(segs) >= 2 and corner_gap_tol_mm > 0.0:
+            seg_polys = [_seg_poly(s) for s in segs]
+            valid_idx = [i for i, pg in enumerate(seg_polys) if pg is not None]
+            valid_polys = [seg_polys[i] for i in valid_idx]
+            wall_tree = STRtree(valid_polys) if valid_polys else None
+
+            def _hits_third_wall(strip: Polygon | None, skip_a: int, skip_b: int, zb: float, zt: float) -> bool:
+                if strip is None or wall_tree is None:
+                    return False
+                shrunk = strip.buffer(-5.0)
+                if shrunk.is_empty:
+                    return False
+                for ti in wall_tree.query(shrunk):
+                    wi = valid_idx[int(ti)]
+                    if wi == skip_a or wi == skip_b:
+                        continue
+                    if min(segs[wi]["zt"], zt) <= max(segs[wi]["zb"], zb) + 1.0:
+                        continue
+                    wpg = seg_polys[wi]
+                    if wpg is not None and shrunk.intersects(wpg) and shrunk.intersection(wpg).area > 25.0:
+                        return True
+                return False
+
+            t_junctions: list[tuple[float, int, int, float, float]] = []
+            l_corners: list[tuple[float, int, int, float, float]] = []
+            if wall_tree is not None:
+                for pos_a, ia in enumerate(valid_idx):
+                    sa = segs[ia]
+                    pa = seg_polys[ia]
+                    assert pa is not None
+                    for ti_b in wall_tree.query(pa.buffer(corner_gap_tol_mm + 50.0)):
+                        ib = valid_idx[int(ti_b)]
+                        if ib <= ia:
+                            continue
+                        sb = segs[ib]
+                        if abs(sa["zb"] - sb["zb"]) > 5.0 or abs(sa["zt"] - sb["zt"]) > 5.0:
+                            continue
+                        dot = sa["ux"] * sb["ux"] + sa["uy"] * sb["uy"]
+                        if abs(dot) > ortho_sin_tol:
+                            continue
+                        cross = sa["ux"] * sb["uy"] - sa["uy"] * sb["ux"]
+                        if abs(cross) <= _p15_wall_topo.PARALLEL_DOT:
+                            continue
+                        oa = _p15_wall_topo.point(sa, sa["start"], 0.0)
+                        ob = _p15_wall_topo.point(sb, sb["start"], 0.0)
+                        dx_o, dy_o = ob[0] - oa[0], ob[1] - oa[1]
+                        along_a = (dx_o * sb["uy"] - dy_o * sb["ux"]) / cross
+                        ix = oa[0] + along_a * sa["ux"]
+                        iy = oa[1] + along_a * sa["uy"]
+                        ta = ix * sa["ux"] + iy * sa["uy"]
+                        tb = ix * sb["ux"] + iy * sb["uy"]
+
+                        ext_a = max(0.0, sa["start"] - ta, ta - sa["end"])
+                        ext_b = max(0.0, sb["start"] - tb, tb - sb["end"])
+                        if ext_a > corner_gap_tol_mm or ext_b > corner_gap_tol_mm:
+                            continue
+
+                        through_a = (sa["start"] + 1.0) < ta < (sa["end"] - 1.0)
+                        through_b = (sb["start"] + 1.0) < tb < (sb["end"] - 1.0)
+                        if through_a and through_b:
+                            continue
+                        if through_a and not through_b:
+                            t_junctions.append((ext_b, ia, ib, ta, tb))
+                        elif through_b and not through_a:
+                            t_junctions.append((ext_a, ib, ia, tb, ta))
+                        else:
+                            l_corners.append((ext_a + ext_b, ia, ib, ta, tb))
+
+            locked_ends: set[tuple[int, str]] = set()
+
+            # 先处理 T 型丁字口：支墙端头延伸/裁剪至主墙贴面
+            t_junctions.sort(key=lambda it: it[0])
+            for _dist, i_thru, i_abut, _t_thru, t_abut in t_junctions:
+                s_thru = segs[i_thru]
+                s_abut = segs[i_abut]
+                mid_abut = 0.5 * (s_abut["start"] + s_abut["end"])
+                if mid_abut >= t_abut:
+                    slot = "start"
+                    target = t_abut + 0.5 * s_thru["thickness"]
+                    old_val = s_abut["start"]
+                    if (i_abut, slot) in locked_ends:
+                        continue
+                    if abs(target - old_val) > corner_gap_tol_mm or (s_abut["end"] - target) < 100.0:
+                        continue
+                    if target < old_val - 1.0:
+                        strip = _seg_poly(s_abut, target, old_val)
+                        if _opening_blocks(strip, s_abut["zb"], s_abut["zt"], op_tree, op_items):
+                            continue
+                        if _hits_third_wall(strip, i_thru, i_abut, s_abut["zb"], s_abut["zt"]):
+                            continue
+                    if abs(target - old_val) > 0.5:
+                        s_abut["start"] = target
+                        s_abut["trimmed"] = True
+                    locked_ends.add((i_abut, slot))
+                else:
+                    slot = "end"
+                    target = t_abut - 0.5 * s_thru["thickness"]
+                    old_val = s_abut["end"]
+                    if (i_abut, slot) in locked_ends:
+                        continue
+                    if abs(target - old_val) > corner_gap_tol_mm or (target - s_abut["start"]) < 100.0:
+                        continue
+                    if target > old_val + 1.0:
+                        strip = _seg_poly(s_abut, old_val, target)
+                        if _opening_blocks(strip, s_abut["zb"], s_abut["zt"], op_tree, op_items):
+                            continue
+                        if _hits_third_wall(strip, i_thru, i_abut, s_abut["zb"], s_abut["zt"]):
+                            continue
+                    if abs(target - old_val) > 0.5:
+                        s_abut["end"] = target
+                        s_abut["trimmed"] = True
+                    locked_ends.add((i_abut, slot))
+
+            # 再处理 L 型转角：主墙延至外皮齐平，次墙收口至主墙内皮（零缺口、零角部重叠）
+            l_corners.sort(key=lambda it: it[0])
+            for _dist, ia, ib, ta, tb in l_corners:
+                sa, sb = segs[ia], segs[ib]
+                len_a = sa["end"] - sa["start"]
+                len_b = sb["end"] - sb["start"]
+                if len_a >= len_b:
+                    ip, iq, tp, tq = ia, ib, ta, tb
+                else:
+                    ip, iq, tp, tq = ib, ia, tb, ta
+                sp, sq = segs[ip], segs[iq]
+
+                mid_p = 0.5 * (sp["start"] + sp["end"])
+                if mid_p <= tp:
+                    slot_p = "end"
+                    old_p = sp["end"]
+                    new_p = tp + 0.5 * sq["thickness"]
+                    rem_p = new_p - sp["start"]
+                    strip_p = _seg_poly(sp, old_p, new_p) if new_p > old_p + 1.0 else None
+                else:
+                    slot_p = "start"
+                    old_p = sp["start"]
+                    new_p = tp - 0.5 * sq["thickness"]
+                    rem_p = sp["end"] - new_p
+                    strip_p = _seg_poly(sp, new_p, old_p) if new_p < old_p - 1.0 else None
+
+                mid_q = 0.5 * (sq["start"] + sq["end"])
+                if mid_q <= tq:
+                    slot_q = "end"
+                    old_q = sq["end"]
+                    new_q = tq - 0.5 * sp["thickness"]
+                    rem_q = new_q - sq["start"]
+                    strip_q = _seg_poly(sq, old_q, new_q) if new_q > old_q + 1.0 else None
+                else:
+                    slot_q = "start"
+                    old_q = sq["start"]
+                    new_q = tq + 0.5 * sp["thickness"]
+                    rem_q = sq["end"] - new_q
+                    strip_q = _seg_poly(sq, new_q, old_q) if new_q < old_q - 1.0 else None
+
+                if (ip, slot_p) in locked_ends or (iq, slot_q) in locked_ends:
+                    continue
+                if rem_p < 100.0 or rem_q < 100.0:
+                    continue
+                if abs(new_p - old_p) > (corner_gap_tol_mm + 0.5 * sq["thickness"] + 10.0):
+                    continue
+                if abs(new_q - old_q) > (corner_gap_tol_mm + 0.5 * sp["thickness"] + 10.0):
+                    continue
+                if _opening_blocks(strip_p, sp["zb"], sp["zt"], op_tree, op_items):
+                    continue
+                if _opening_blocks(strip_q, sq["zb"], sq["zt"], op_tree, op_items):
+                    continue
+                if _hits_third_wall(strip_p, ip, iq, sp["zb"], sp["zt"]) or _hits_third_wall(strip_q, ip, iq, sq["zb"], sq["zt"]):
+                    continue
+
+                if abs(new_p - old_p) > 0.5:
+                    sp[slot_p] = new_p
+                    sp["trimmed"] = True
+                if abs(new_q - old_q) > 0.5:
+                    sq[slot_q] = new_q
+                    sq["trimmed"] = True
+                locked_ends.add((ip, slot_p))
+                locked_ends.add((iq, slot_q))
+
+        # ---- Step 2: 共线墙跑归并（洞口阻断 + 严格句柄并集保留）----
+        clusters: list[list[dict]] = []
+        for sg in segs:
+            placed = False
+            mid_s = _p15_wall_topo.point(sg, 0.5 * (sg["start"] + sg["end"]), 0.0)
+            for cl in clusters:
+                rep = cl[0]
+                if abs(sg["ux"] * rep["ux"] + sg["uy"] * rep["uy"]) < parallel_cos_tol:
+                    continue
+                if abs(sg["thickness"] - rep["thickness"]) > 15.0:
+                    continue
+                if abs(sg["zb"] - rep["zb"]) > 5.0 or abs(sg["zt"] - rep["zt"]) > 5.0:
+                    continue
+                if sg["predefined_type"] != rep["predefined_type"] or sg["material"] != rep["material"]:
+                    continue
+                # 计算本段中点到代表轴线的法向侧偏（<= 15 mm）
+                perp = abs(mid_s[0] * (-rep["uy"]) + mid_s[1] * rep["ux"] - rep["off"])
+                if perp > 15.0:
+                    continue
+                cl.append(sg)
+                placed = True
+                break
+            if not placed:
+                clusters.append([sg])
+
+        for cl in clusters:
+            rep = cl[0]
+            # 统一投影到代表方向，按起点排序
+            for sg in cl:
+                p0 = _p15_wall_topo.point(sg, sg["start"], 0.0)
+                p1 = _p15_wall_topo.point(sg, sg["end"], 0.0)
+                t0 = p0[0] * rep["ux"] + p0[1] * rep["uy"]
+                t1 = p1[0] * rep["ux"] + p1[1] * rep["uy"]
+                sg["_r_start"] = min(t0, t1)
+                sg["_r_end"] = max(t0, t1)
+                sg["_r_off"] = 0.5 * ((p0[0] + p1[0]) * (-rep["uy"]) + (p0[1] + p1[1]) * rep["ux"])
+            cl.sort(key=lambda s: (s["_r_start"], s["_r_end"]))
+
+            runs: list[list[dict]] = [[cl[0]]]
+            run_end = cl[0]["_r_end"]
+            for cur in cl[1:]:
+                prev_group = runs[-1]
+                prev_last = prev_group[-1]
+                gap = cur["_r_start"] - run_end
+                can_merge = (
+                    gap <= collinear_gap_tol_mm
+                    and abs(cur["thickness"] - prev_last["thickness"]) <= 15.0
+                    and abs(cur["zb"] - prev_last["zb"]) <= 5.0
+                    and abs(cur["zt"] - prev_last["zt"]) <= 5.0
+                    and abs(cur["_r_off"] - prev_last["_r_off"]) <= 15.0
+                )
+                if can_merge:
+                    j_lo = min(run_end, cur["_r_start"]) - 20.0
+                    j_hi = max(run_end, cur["_r_start"]) + 20.0
+                    j_seg = {
+                        "ux": rep["ux"],
+                        "uy": rep["uy"],
+                        "off": 0.5 * (prev_last["_r_off"] + cur["_r_off"]),
+                        "start": j_lo,
+                        "end": j_hi,
+                        "thickness": max(prev_last["thickness"], cur["thickness"]) + 20.0,
+                    }
+                    j_poly = _seg_poly(j_seg)
+                    if _opening_blocks(j_poly, prev_last["zb"], prev_last["zt"], op_tree, op_items):
+                        can_merge = False
+                if can_merge:
+                    prev_group.append(cur)
+                    run_end = max(run_end, cur["_r_end"])
+                else:
+                    runs.append([cur])
+                    run_end = cur["_r_end"]
+
+            for members in runs:
+                if len(members) == 1:
+                    sg = members[0]
+                    w_out = sg["wall"]
+                    if sg["trimmed"]:
+                        cl_out, prof_out = _seg_coords(sg)
+                        pg = Polygon(prof_out)
+                        if pg.is_valid and pg.area > 0.0:
+                            w_out["centerline_mm"] = cl_out
+                            w_out["profile_mm"] = prof_out
+                            w_out["length_mm"] = round(sg["end"] - sg["start"], 2)
+                            w_out.setdefault("provenance", {})["p15_corner_trimmed"] = True
+                    result.append(w_out)
+                    continue
+
+                # 合并为单条连续墙跑，严格并集保留全部来源 handles
+                total_len = sum(max(m["_r_end"] - m["_r_start"], 1.0) for m in members)
+                avg_thick = sum(m["thickness"] * max(m["_r_end"] - m["_r_start"], 1.0) for m in members) / total_len
+                avg_off = sum(m["_r_off"] * max(m["_r_end"] - m["_r_start"], 1.0) for m in members) / total_len
+                merged_seg = {
+                    "ux": rep["ux"],
+                    "uy": rep["uy"],
+                    "off": avg_off,
+                    "start": min(m["_r_start"] for m in members),
+                    "end": max(m["_r_end"] for m in members),
+                    "thickness": avg_thick,
+                }
+                cl_out, prof_out = _seg_coords(merged_seg)
+                pg = Polygon(prof_out)
+                if not pg.is_valid or pg.area <= 0.0:
+                    for m in members:
+                        result.append(m["wall"])
+                    continue
+
+                base = copy.deepcopy(members[0]["wall"])
+                merged_handles: list[str] = []
+                seen_h: set[str] = set()
+                merged_layers: list[str] = []
+                seen_ly: set[str] = set()
+                merged_ids: list[str] = []
+                for m in members:
+                    mw = m["wall"]
+                    if mw.get("element_id"):
+                        merged_ids.append(str(mw["element_id"]))
+                    mprov = mw.get("provenance") if isinstance(mw.get("provenance"), dict) else {}
+                    for h in clean_handles(mprov):
+                        if h not in seen_h:
+                            seen_h.add(h)
+                            merged_handles.append(h)
+                    for ly in mprov.get("layers") or []:
+                        lys = str(ly)
+                        if lys and lys not in seen_ly:
+                            seen_ly.add(lys)
+                            merged_layers.append(lys)
+
+                base["centerline_mm"] = cl_out
+                base["profile_mm"] = prof_out
+                base["thickness_mm"] = round(avg_thick, 2)
+                base["length_mm"] = round(merged_seg["end"] - merged_seg["start"], 2)
+                bprov = base.get("provenance") if isinstance(base.get("provenance"), dict) else {}
+                bprov["handles"] = merged_handles
+                if merged_handles:
+                    bprov["handle"] = merged_handles[0]
+                if merged_layers:
+                    bprov["layers"] = merged_layers
+                bprov["merged_from_ids"] = merged_ids
+                bprov["p15_merged_count"] = len(members)
+                if any(m["trimmed"] for m in members):
+                    bprov["p15_corner_trimmed"] = True
+                base["provenance"] = bprov
+                result.append(base)
+
+        result.extend(passthrough)
+
+    return result

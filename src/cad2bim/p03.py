@@ -13,7 +13,7 @@ import ezdxf
 
 from cad2bim import p02
 from cad2bim.exceptions import Cad2BimError, UnitConflictError, AlreadyConvertedError
-from cad2bim.geo.grid_aligner import _extract_axes_in_view
+from cad2bim.geo.grid_aligner import _extract_axes_and_raw_grid_in_view, filter_axes_by_span_sequence
 from cad2bim.geo.measure import (
     AXIS_TOLERANCE_MM,
     check_axis_evidence,
@@ -95,9 +95,76 @@ def verified_spec(parent, case):
     if Path(case["spec_path"]) != path or path.resolve() != path:
         raise ValueError("题规路径与 P01 题号不匹配")
     spec = read_spec(checked_path(parent, case, "instruction_md"), cid)
-    if spec != load(path):
+    stored = load(path)
+    def _norm_spec(d):
+        return {
+            k: v
+            for k, v in d.items()
+            if not (k == "competition_pack" and v is False)
+            and not (k == "ref_storey_offset" and v is None)
+        }
+    if _norm_spec(spec) != _norm_spec(stored):
         raise ValueError("P01 单位依据与原始题规不一致")
     return spec
+
+
+def _axis_checks(candidates, spacings, factor, other_views):
+    """只让题规涉及的轴参与选轴。歧义轴须通过另一图框中留出轴的独立复量。"""
+    labels = {s[k] for s in spacings for k in ("from_axis", "to_axis")}
+    selected = [
+        filter_axes_by_span_sequence(
+            {k: v for k, v in group.items() if k in labels}, spacings, factor, AXIS_TOLERANCE_MM
+        )
+        for group in candidates
+    ]
+    checks = spacing_checks(spacings, selected, factor)
+    pending = {}
+    for i, (group, coords) in enumerate(zip(candidates, selected)):
+        for s in spacings:
+            a, b = s["from_axis"], s["to_axis"]
+            if a not in coords or b not in coords:
+                continue
+            for label in (a, b):
+                if len(group[label]) > 1:
+                    pending[i, label] = {
+                        "label": label,
+                        "candidates": group[label],
+                        "selected_mm": coords[label] * factor,
+                        "holdout": [],
+                    }
+    if not pending or not all(row["ok"] for row in checks):
+        return checks
+
+    def unique_lines(group):
+        return {k: rows[0][0] for k, rows in group.items() if len(rows) == 1 and rows[0][2] > 0}
+
+    # 固定首个能复量的独立图框。复量失败直接拦截，不再试其他图框或重选。
+    for box, other in other_views:
+        for (i, label), audit in pending.items():
+            if audit["holdout"]:
+                continue
+            source, target = unique_lines(candidates[i]), unique_lines(other[i])
+            if label not in target:
+                continue
+            for key in sorted(source.keys() & target.keys() - labels):
+                delta = (source[key] - selected[i][label]) * factor
+                ref = (target[key] - target[label]) * factor
+                if abs(delta - ref) > AXIS_TOLERANCE_MM:
+                    raise UnitConflictError(f"{label}-{key} 留出轴独立复核超差：{delta:g} / {ref:g} mm")
+                audit["holdout"].append(dict(label=key, delta_mm=delta, reference_delta_mm=ref))
+                audit["independent_bbox_mm"] = box
+        if all(a["holdout"] for a in pending.values()):
+            break
+    for (i, label), audit in pending.items():
+        if not audit["holdout"]:
+            raise UnitConflictError(f"{label} 同名多候选缺少独立图框的留出轴复核")
+        for row in checks:
+            if row["direction"] == "XY"[i] and any(
+                row["pair"] == f"{s['from_axis']}-{s['to_axis']}" and label in (s["from_axis"], s["to_axis"])
+                for s in spacings
+            ):
+                row.setdefault("axis_selection", []).append(audit)
+    return checks
 
 
 def axis_evidence(doc, name, spec, factor):
@@ -125,7 +192,13 @@ def axis_evidence(doc, name, spec, factor):
 
         boxes.sort(key=coverage, reverse=True)
     for box in boxes[:12]:
-        checks = spacing_checks(spacings, _extract_axes_in_view(doc, box), factor)
+        candidates = _extract_axes_and_raw_grid_in_view(doc, box)[:2]
+        other_views = (
+            (alt, _extract_axes_and_raw_grid_in_view(doc, alt)[:2])
+            for alt in boxes
+            if any(alt[i + 2] <= box[i] or alt[i] >= box[i + 2] for i in (0, 1))
+        )
+        checks = _axis_checks(candidates, spacings, factor, other_views)
         if checks:
             return checks, box
     return [], None

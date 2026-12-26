@@ -13,7 +13,16 @@ from ezdxf.lldxf.encoding import decode_mif_to_unicode
 
 from cad2bim import p03, p06
 from cad2bim.geo.levels import ARCH, STRUCT, extract, resolve
-from cad2bim.geo.registration import LIMIT, RULES, apply, demonstration, origin_frame, points, register
+from cad2bim.geo.registration import (
+    LIMIT,
+    RULES,
+    apply,
+    demonstration,
+    match_renumbered_grid,
+    origin_frame,
+    points,
+    register_robust,
+)
 from cad2bim.p02 import DRAWINGS, dump, embedded, load
 from cad2bim.views.catalog import flat_records
 
@@ -136,7 +145,7 @@ def reference(views, spec):
     if ref is None:
         return dict(status="暂缓", notes=["无可用的首层建筑图"], matrix=None, view_id=None), {}
     origin = origin_frame(ref, spec)
-    links = {v["view_id"]: register(v, ref) for v in arch if v != ref}
+    links = {v["view_id"]: register_robust(v, ref) for v in arch if v != ref}
     if origin["status"] == "待核方向":
         # 首层缺指定 Y 轴时，用已独立复核的其他建筑层核方向与题面轴距，绝不补造首层交点。
         m, n = origin["positive_y"]
@@ -192,7 +201,11 @@ def transforms(index, views, spec, heights):
                 )
             ):
                 raise ValueError("同层双图与楼层目录不符")
-            result = register(s, a)
+            result = register_robust(s, a)
+            if result["status"] != "通过" and "同名轴距与题面不符" in str(s.get("hold_reason") or ""):
+                remapped = match_renumbered_grid(s, a)
+                if remapped is not None:
+                    result = remapped
             pid = f"{sid}-{idx:02d}"
             qc["pairs"].append(dict(pair_id=pid, storey_id=sid, **result))
             link = links.get(a["view_id"])
@@ -219,6 +232,9 @@ def transforms(index, views, spec, heights):
                 global_to_arch=None,
                 global_to_struct=None,
                 ready_3d=usable and not h["issues"],
+                **({"outlier_axes": result["outlier_axes"]} if result.get("outlier_axes") else {}),
+                **({"axis_remap": result["axis_remap"]} if result.get("axis_remap") else {}),
+                **({"warnings": result["warnings"]} if result.get("warnings") else {}),
             )
             if usable:
                 world = np.array(origin["matrix"]) @ (np.array(link["matrix"]) if link else np.eye(3))

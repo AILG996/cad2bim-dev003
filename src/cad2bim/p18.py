@@ -2,28 +2,24 @@
 
 import argparse
 from datetime import datetime
-import hashlib
 from pathlib import Path
 import sys
 import webbrowser
 
+from cad2bim.common import sha256_file as sha256
 from cad2bim.geo.column_sections import one, require
 from cad2bim.geo.stairs import (
+    RAIL_LAYER,
+    STAIR_LAYER,
     build,
     demos,
     level_values,
     storey_flights,
+    terrace_rails,
     view_rows,
 )
+from cad2bim.geo.storey_helpers import case_id_from_key, ordered_arch_storeys
 from cad2bim.p02 import dump, embedded, load
-
-
-def sha256(path):
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def storey_view(frames, storey_id):
@@ -36,58 +32,129 @@ def storey_view(frames, storey_id):
     return pair, view
 
 
-def process(p17, root=Path("artifacts")):
+def process(
+    p17,
+    root=Path("artifacts"),
+    *,
+    expected_bands=None,
+    expected_panels=None,
+    expected_levels_mm=None,
+    allow_partial=False,
+):
     p17 = p17.resolve()
     p17_report = load(p17 / "report.json")
     require(p17_report.get("version") == "P17.1" and p17_report.get("ok"), "需要 P17.1 批次")
     require(p17_report.get("run_id") == p17.name, "P17 批次目录不符")
-    require(
-        p17_report.get("bands") == 4 and p17_report.get("panels") == 18,
-        "P17 幕墙带数量不符",
-    )
+    if expected_bands is not None:
+        require(p17_report.get("bands") == expected_bands, "P17 幕墙带数量不符")
+    if expected_panels is not None:
+        require(p17_report.get("panels") == expected_panels, "P17 幕墙分格数量不符")
     p16 = Path(p17_report["p16"]).resolve()
     p16_report = load(p16 / "report.json")
     require(p16_report.get("ok"), "P16 未放行")
+    cid = case_id_from_key(p17_report["case_key"])
     p07 = Path(p17_report["p07"])
-    frames = load(p07.parent / "001/frames.json")
-    heights = load(p07.parent / "001/elevations.json")
+    frames_path = p07.parent / cid / "frames.json"
+    elevations_path = p07.parent / cid / "elevations.json"
+    frames = load(frames_path)
+    heights = load(elevations_path)
     flat = load(Path(p17_report["p04"]) / "architecture/flat_geometry.json")
     views = load(Path(p17_report["p05"]) / "architecture/views.json")
     floors = heights["floors"]
     zones = {row["storey_id"]: row["arch_finish_z_mm"] for row in floors}
-    require(zones.get("F1") == 0 and zones.get("F2") == 3900 and zones.get("F3") == 7200, "楼层标高不符")
+    if expected_levels_mm:
+        for sid, expected_z in expected_levels_mm.items():
+            require(zones.get(sid) == expected_z, f"楼层标高不符: {sid}")
+    paired_storeys = {row["storey_id"] for row in frames["pairs"]}
+    active_storeys = [
+        sid
+        for sid in ordered_arch_storeys(floors)
+        if sid in paired_storeys and sid not in ("ATTIC", "RF", "BASE")
+    ]
+    require(len(active_storeys) >= 2, "具备定位与标高的楼层不足 2 层，无法生成楼梯")
     storeys = {}
     ready = {}
-    for storey_id in ("F1", "F2", "F3"):
+    skipped_storeys = []
+    for storey_id in active_storeys:
         pair, view = storey_view(frames, storey_id)
-        require(pair.get("xy_status") == "通过", "楼层定位未通过 " + storey_id)
+        if pair.get("xy_status") != "通过":
+            if allow_partial:
+                skipped_storeys.append((storey_id, "xy_not_passed"))
+                continue
+            require(False, "楼层定位未通过 " + storey_id)
         rows = view_rows(flat, view["bbox_mm"], pair["arch_to_global"])
+        try:
+            fl = storey_flights(rows)
+        except ValueError as exc:
+            if allow_partial:
+                skipped_storeys.append((storey_id, str(exc)))
+                continue
+            raise
         storeys[storey_id] = dict(
-            storey_flights(rows),
+            fl,
             sheet=view["sheet_number"],
             title=view["title"],
             ready_3d=bool(pair.get("ready_3d")),
         )
         ready[storey_id] = bool(pair.get("ready_3d"))
-    section_view = one((row for row in views["views"] if "剖面" in row["title"]), "剖面图")
+    active_storeys = [sid for sid in active_storeys if sid in storeys]
+    require(len(active_storeys) >= 2, "具备楼梯踏面与定位的楼层不足 2 层，无法生成楼梯")
+    section_candidates = [row for row in views["views"] if "剖面" in row["title"] and not row.get("exclusion")]
+    if allow_partial and section_candidates:
+        section_view = section_candidates[0]
+    else:
+        section_view = one(section_candidates, "剖面图")
     section = level_values(flat, section_view["bbox_mm"])
-    require(
-        any(abs(item["value_mm"] - 2340) <= 1 for item in section)
-        and any(abs(item["value_mm"] - 5786) <= 1 for item in section),
-        "剖面半平台标高缺失",
+    require(section, "剖面图未读取到标高候选")
+    terrace_sid = p17_report["storey_id"]
+    require(terrace_sid in zones and terrace_sid in paired_storeys, f"缺少当前楼层定位或标高: {terrace_sid}")
+    t_pair, t_view = storey_view(frames, terrace_sid)
+    t_rows = view_rows(flat, t_view["bbox_mm"], t_pair["arch_to_global"])
+    stairs, rails, summary, terrace = build(
+        storeys,
+        section,
+        [row for row in floors if row["storey_id"] in active_storeys],
+        t_rows,
+        terrace_storey=terrace_sid,
     )
-    f2_pair, f2_view = storey_view(frames, "F2")
-    f2_rows = view_rows(flat, f2_view["bbox_mm"], f2_pair["arch_to_global"])
-    stairs, rails, summary, terrace = build(storeys, section, floors, f2_rows)
-    require(summary["stairs"] == 2 and summary["flights"] == 4, "楼梯数量不符")
-    require(summary["landings"] == 2, "平台数量不符")
-    require(len(terrace) == 2, "露台栏杆数量不符")
+    # 逐层扫描其他活跃楼层的露台/阳台栏杆（min_points=3 排除首层建筑外轮廓直线）
+    extra_terrace = []
+    for sid in active_storeys:
+        if sid == terrace_sid:
+            continue
+        s_pair, s_view = storey_view(frames, sid)
+        s_rows = view_rows(flat, s_view["bbox_mm"], s_pair["arch_to_global"])
+        found_tr = terrace_rails(
+            s_rows,
+            zones[sid],
+            storey_id=sid,
+            id_prefix=f"TR-{sid}-",
+            min_points=3,
+        )
+        extra_terrace.extend(found_tr)
+    if extra_terrace:
+        rails.extend(extra_terrace)
+        terrace.extend(extra_terrace)
+        summary["terrace_rails"] = sum(1 for rail in rails if rail["kind"] == "terrace_guard")
+        summary["rail_length_mm"] = round(sum(rail["length_mm"] for rail in rails), 3)
+        summary["rail_ids"] = [rail["rail_id"] for rail in rails]
+    if not allow_partial:
+        require(summary["stairs"] == len(active_storeys) - 1, "楼梯数量与楼层间隔不符")
+        require(summary["flights"] == summary["stairs"] * 2, "梯段数量与楼梯数不符")
+        require(summary["landings"] == summary["stairs"], "平台数量与楼梯数不符")
+    unready = [sid for sid in active_storeys if not storeys[sid]["ready_3d"]]
+    warnings = [
+        "东侧转向踏步并入下跑，半平台取剖面建筑标高",
+        "平台板厚按 120 mm 暂定，楼梯扶手按 H+900、露台栏杆按 +1200 取值",
+    ]
+    if unready:
+        warnings.insert(0, f"{'/'.join(unready)} 平面 P07 ready_3d 未放行，只按已通过的同层二维定位取楼梯")
     summary.update(
         version="P18.1",
         unit="mm",
         case_key=p17_report["case_key"],
-        storey_id=p17_report["storey_id"],
-        storey_base_z_mm=zones["F2"],
+        storey_id=terrace_sid,
+        storey_base_z_mm=zones[terrace_sid],
         storeys=[
             dict(
                 storey_id=storey_id,
@@ -96,7 +163,7 @@ def process(p17, root=Path("artifacts")):
                 z_mm=zones[storey_id],
                 ready_3d=storeys[storey_id]["ready_3d"],
             )
-            for storey_id in ("F1", "F2", "F3")
+            for storey_id in active_storeys
         ],
         section_sheet=section_view["sheet_number"],
         landing_levels=[
@@ -109,11 +176,8 @@ def process(p17, root=Path("artifacts")):
         reference_read=False,
         ok=True,
     )
-    summary["warnings"] = [
-        "一层平面 P07 ready_3d 未放行，只按已通过的同层二维定位取楼梯",
-        "东侧 3–4 道转向踏步并入下跑，半平台取剖面建筑标高",
-        "平台板厚按 120 mm 暂定，楼梯扶手按 H+900、露台栏杆按 +1200 取值",
-    ]
+    summary["warnings"] = warnings
+    plan_sheets = "/".join(storeys[sid]["sheet"] for sid in active_storeys)
     run = (
         root.resolve()
         / "p18"
@@ -148,9 +212,12 @@ def process(p17, root=Path("artifacts")):
             p17_walls=sha256(p17 / "curtain_walls.json"),
             p16_drawing=sha256(p16 / "drawing.json"),
             p04_flat=sha256(Path(p17_report["p04"]) / "architecture/flat_geometry.json"),
-            p07_frames=sha256(p07.parent / "001/frames.json"),
+            p07_frames=sha256(frames_path),
         ),
-        note="楼梯只按 A-03/A-04/A-05 的 0A-E-STRS 踏面与 A-09 剖面半平台取值；栏杆按 0A-E-STRS-RAIL 与建筑说明第 12 条。",
+        note=(
+            f"楼梯按 {plan_sheets} 的 {STAIR_LAYER} 踏面与 {section_view['sheet_number']} 剖面半平台取值；"
+            f"栏杆按 {RAIL_LAYER} 与建筑说明取值。"
+        ),
     )
     report = dict(meta, **summary)
     dump(run / "stairs.json", dict(meta, stairs=stairs))

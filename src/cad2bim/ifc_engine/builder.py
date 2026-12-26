@@ -26,8 +26,8 @@ from cad2bim.exceptions import InvalidGeometryError
 
 ALLOWED_IFC_CLASSES = {
     "IfcWall", "IfcColumn", "IfcBeam", "IfcSlab", "IfcFooting",
-    "IfcRoof", "IfcDoor", "IfcWindow", "IfcCurtainWall", "IfcStair",
-    "IfcStairFlight", "IfcRailing",
+    "IfcRoof", "IfcDoor", "IfcWindow", "IfcCurtainWall", "IfcPlate",
+    "IfcMember", "IfcStair", "IfcStairFlight", "IfcRailing",
 }
 
 
@@ -38,6 +38,14 @@ def validate_canonical_element(elem: dict) -> None:
         raise InvalidGeometryError(f"不支持的 IFC 类别：{ifc_cls}（{elem.get('element_id')}）")
 
     geom_type = elem.get("geometry_type", "vertical_extrusion")
+    if geom_type == "aggregate_container":
+        zb = elem.get("z_bottom_mm")
+        zt = elem.get("z_top_mm")
+        if zb is not None and zt is not None and float(zt) <= float(zb):
+            raise InvalidGeometryError(
+                f"聚合容器顶标高必须大于底标高（{zb} -> {zt}）：{elem.get('element_id')}"
+            )
+        return
     if geom_type == "triangulated_mesh":
         verts = elem.get("vertices_mm") or []
         faces = elem.get("faces") or []
@@ -161,6 +169,8 @@ def export_elements_to_ifc(
     )
     class_counts: dict[str, int] = {}
     assigned: dict[str, list] = defaultdict(list)
+    element_id_map: dict[str, object] = {}
+    created_pairs: list[tuple[dict, object]] = []
 
     for elem in elements:
         ifc_cls = elem["ifc_class"]
@@ -173,17 +183,18 @@ def export_elements_to_ifc(
         if elem.get("predefined_type") and hasattr(ent, "PredefinedType"):
             ent.PredefinedType = elem["predefined_type"]
 
-        # 先按楼层分组，循环结束后批量 spatial.assign_container，避免逐件 API 开销。
-        st_key = elem.get("storey_id")
-        assigned[st_key].append(ent)
-
-        if elem.get("geometry_type") == "triangulated_mesh":
+        geom_type = elem.get("geometry_type", "vertical_extrusion")
+        if geom_type == "aggregate_container":
+            # IFC4 聚合容器（如 IfcCurtainWall / IfcStair）本身不承载 Body 几何，仅聚合子构件
+            pass
+        elif geom_type == "triangulated_mesh":
             coord_list = f.createIfcCartesianPointList3D(
                 [(float(x), float(y), float(z)) for x, y, z in elem["vertices_mm"]]
             )
             coord_index = [(int(a) + 1, int(b) + 1, int(c) + 1) for a, b, c in elem["faces"]]
             tfs = f.createIfcTriangulatedFaceSet(coord_list, None, True, coord_index)
             shape_rep = f.createIfcShapeRepresentation(ctx_body, "Body", "Tessellation", [tfs])
+            ent.Representation = f.createIfcProductDefinitionShape(None, None, [shape_rep])
         else:
             # 构造闭合二维轮廓（可选内环孔洞）并沿 Z 方向拉伸为闭合三维 Body
             pts = elem["profile_mm"]
@@ -217,7 +228,7 @@ def export_elements_to_ifc(
             solid = f.createIfcExtrudedAreaSolid(profile, solid_pos, z_dir, height_mm)
 
             shape_rep = f.createIfcShapeRepresentation(ctx_body, "Body", "SweptSolid", [solid])
-        ent.Representation = f.createIfcProductDefinitionShape(None, None, [shape_rep])
+            ent.Representation = f.createIfcProductDefinitionShape(None, None, [shape_rep])
         ent.ObjectPlacement = shared_placement
 
         # 直接构造溯源属性集，避免逐件 pset API 的对象查找/重建开销。
@@ -233,10 +244,37 @@ def export_elements_to_ifc(
         pset = f.createIfcPropertySet(ifcopenshell.guid.new(), None, "Pset_Cad2BimProvenance", None, props)
         f.createIfcRelDefinesByProperties(ifcopenshell.guid.new(), None, None, None, [ent], pset)
         class_counts[ifc_cls] = class_counts.get(ifc_cls, 0) + 1
+        element_id_map[str(elem["element_id"])] = ent
+        created_pairs.append((elem, ent))
+
+    # 建立 IFC4 聚合关系（IfcRelAggregates）：被聚合子构件不再重复挂入 IfcRelContainedInSpatialStructure
+    children_by_parent: dict[str, list] = defaultdict(list)
+    aggregated_child_ids: set[int] = set()
+    for elem, ent in created_pairs:
+        pid = elem.get("parent_id")
+        if pid is not None:
+            pid_str = str(pid)
+            if pid_str in element_id_map and pid_str != str(elem["element_id"]):
+                children_by_parent[pid_str].append(ent)
+                aggregated_child_ids.add(ent.id())
+
+    for pid_str, child_ents in children_by_parent.items():
+        parent_ent = element_id_map[pid_str]
+        f.createIfcRelAggregates(
+            ifcopenshell.guid.new(), None, None, None, parent_ent, child_ents
+        )
+
+    for elem, ent in created_pairs:
+        if ent.id() in aggregated_child_ids:
+            continue
+        st_key = elem.get("storey_id")
+        assigned[st_key].append(ent)
 
     # 直接建 IfcRelContainedInSpatialStructure：构件自身已用全局毫米坐标 + 恒等放置，
     # 不需要 assign_container 的逐件“相对楼层局部化”重算（004 上可省约 5–8 秒）。
     for st_key, products in assigned.items():
+        if not products:
+            continue
         st_ent = storey_entities.get(st_key, next(iter(storey_entities.values())))
         f.createIfcRelContainedInSpatialStructure(
             ifcopenshell.guid.new(), None, None, None, products, st_ent

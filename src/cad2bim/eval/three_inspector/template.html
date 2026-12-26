@@ -1,0 +1,391 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>/*TITLE*/</title>
+<style>
+  :root {
+    --bg: #eff2f6;
+    --panel: rgba(255, 255, 255, 0.88);
+    --panel-strong: rgba(255, 255, 255, 0.96);
+    --border: rgba(30, 41, 59, 0.14);
+    --text: #182230;
+    --muted: #5b6779;
+    --accent: #1d5fd6;
+    --accent-soft: rgba(29, 95, 214, 0.12);
+    --ok: #138a52;
+    --covered: #0f9d8a;
+    --warn: #b76e00;
+    --bad: #c4302b;
+    --extra: #7c3aed;
+    --miss: #0e7490;
+    --shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+    --radius: 10px;
+    --panel-top: 66px;
+    --font: "PingFang SC", "Microsoft YaHei", "Segoe UI", system-ui, sans-serif;
+    --mono: ui-monospace, "Cascadia Code", Consolas, monospace;
+  }
+  body.dark {
+    --bg: #11161d;
+    --panel: rgba(22, 28, 37, 0.88);
+    --panel-strong: rgba(24, 31, 41, 0.96);
+    --border: rgba(226, 232, 240, 0.14);
+    --text: #e6ecf4;
+    --muted: #93a1b5;
+    --accent: #4c8dff;
+    --accent-soft: rgba(76, 141, 255, 0.18);
+    --shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    overflow: hidden; background: var(--bg); color: var(--text);
+    font-family: var(--font); font-size: 12px;
+  }
+  #canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; outline: none; }
+  #split-divider {
+    display: none; position: fixed; top: 0; bottom: 0; left: 50%; width: 2px;
+    background: var(--accent); opacity: 0.65; pointer-events: none; z-index: 4;
+  }
+  .split-badge {
+    display: none; position: fixed; top: var(--panel-top); z-index: 5; pointer-events: none;
+    background: var(--panel-strong); border: 1px solid var(--border);
+    border-radius: 999px; padding: 4px 12px; font-weight: 600; font-size: 11px;
+    box-shadow: var(--shadow);
+  }
+  #badge-left { left: calc(25% - 48px); color: var(--accent); }
+  #badge-right { left: calc(75% - 48px); color: var(--miss); }
+
+  /* 顶部工具条 */
+  #topbar {
+    position: fixed; top: 10px; left: 12px; right: 12px; z-index: 10;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    pointer-events: none;
+  }
+  .bar-group {
+    pointer-events: auto; display: flex; align-items: center; gap: 6px;
+    background: var(--panel); backdrop-filter: blur(12px);
+    border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 6px 10px; box-shadow: var(--shadow); flex-wrap: wrap;
+  }
+  .title-box { max-width: min(56vw, 760px); }
+  .title-box h1 { margin: 0; font-size: 13px; font-weight: 700; letter-spacing: 0.2px; }
+  .title-box .sub { color: var(--muted); font-size: 11px; margin-top: 1px; font-family: var(--mono); }
+  .hdr-meta { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; align-items: center; }
+  .meta-pill {
+    display: inline-flex; align-items: center; gap: 3px;
+    padding: 1px 6px; border-radius: 999px; font-size: 10px; font-family: var(--mono);
+    border: 1px solid var(--border); background: var(--panel-strong); color: var(--muted);
+    white-space: nowrap;
+  }
+  .meta-pill.run { color: var(--accent); border-color: rgba(29,95,214,.35); background: var(--accent-soft); font-weight: 600; }
+  .meta-pill.ok { color: var(--ok); border-color: rgba(19,138,82,.35); background: rgba(19,138,82,.10); font-weight: 600; }
+  .meta-pill.warn { color: var(--warn); border-color: rgba(183,110,0,.35); background: rgba(183,110,0,.10); font-weight: 600; }
+  .meta-pill.bad { color: var(--bad); border-color: rgba(196,48,43,.35); background: rgba(196,48,43,.10); font-weight: 600; }
+  .nav-cases { display: none; flex-wrap: wrap; gap: 4px; margin-top: 4px; align-items: center; }
+  .nav-cases.show { display: flex; }
+  .nav-btn {
+    display: inline-flex; align-items: center; gap: 3px; text-decoration: none;
+    padding: 2px 7px; border-radius: 6px; font-size: 10px; font-family: var(--mono); font-weight: 600;
+    border: 1px solid var(--border); background: var(--panel-strong); color: var(--text);
+  }
+  .nav-btn:hover { border-color: var(--accent); color: var(--accent); }
+  .nav-btn.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .nav-btn.index-link { font-family: var(--font); background: var(--accent-soft); color: var(--accent); border-color: rgba(29,95,214,.35); }
+  button, select, input[type="text"] {
+    font-family: var(--font); font-size: 11px; color: var(--text);
+    border: 1px solid var(--border); background: var(--panel-strong);
+    border-radius: 7px; padding: 5px 9px; cursor: pointer;
+    transition: background .12s, border-color .12s, color .12s;
+  }
+  button:hover { border-color: var(--accent); }
+  button.active {
+    background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600;
+  }
+  button:disabled { opacity: 0.4; cursor: not-allowed; }
+  button.mini { padding: 3px 7px; font-size: 11px; }
+
+  /* 左右侧抽屉 */
+  .side-panel {
+    position: fixed; top: var(--panel-top); bottom: 58px; z-index: 9;
+    background: var(--panel); backdrop-filter: blur(12px);
+    border: 1px solid var(--border); border-radius: var(--radius);
+    box-shadow: var(--shadow); display: flex; flex-direction: column;
+    overflow: hidden; transition: transform .18s ease;
+  }
+  #left-panel { left: 12px; width: 256px; }
+  #right-panel { right: 12px; width: 296px; }
+  .side-panel.collapsed-left { transform: translateX(-272px); }
+  .side-panel.collapsed-right { transform: translateX(312px); }
+  .panel-scroll { overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 10px; flex: 1; }
+  .sec { border-top: 1px solid var(--border); padding-top: 8px; }
+  .sec:first-child { border-top: none; padding-top: 0; }
+  .sec-title {
+    font-weight: 700; font-size: 11px; color: var(--muted);
+    letter-spacing: 0.3px; margin-bottom: 6px;
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .chips { display: flex; flex-wrap: wrap; gap: 4px; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 3px 7px; border-radius: 6px; font-size: 11px;
+    border: 1px solid var(--border); background: var(--panel-strong);
+    cursor: pointer; user-select: none;
+  }
+  .chip.on { background: var(--accent-soft); border-color: var(--accent); color: var(--text); font-weight: 600; }
+  .chip .dot { width: 8px; height: 8px; border-radius: 2px; display: inline-block; border: 1px solid rgba(0,0,0,0.2); }
+  .chip .cnt { font-family: var(--mono); font-size: 10px; color: var(--muted); }
+  .slider-row { display: flex; flex-direction: column; gap: 3px; margin-bottom: 5px; }
+  .slider-row label { display: flex; justify-content: space-between; font-size: 11px; }
+  .slider-row span.val { font-family: var(--mono); color: var(--accent); font-weight: 600; }
+  input[type="range"] { width: 100%; accent-color: var(--accent); margin: 0; }
+
+  /* 汇总统计卡片（2 行 × 3 列，确保 6 状态标签与四位数字清晰可读） */
+  .kpi-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
+  .kpi {
+    border: 1px solid var(--border); border-radius: 7px; padding: 5px 4px; text-align: center;
+    background: var(--panel-strong); cursor: pointer;
+  }
+  .kpi b { display: block; font-size: 13px; font-family: var(--mono); }
+  .kpi small { font-size: 10px; color: var(--muted); }
+  .kpi.ok b { color: var(--ok); }
+  .kpi.covered b { color: var(--covered); }
+  .kpi.warn b { color: var(--warn); }
+  .kpi.bad b { color: var(--bad); }
+  .kpi.extra b { color: var(--extra); }
+  .kpi.miss b { color: var(--miss); }
+
+  /* 构件列表 */
+  .list-controls { display: flex; gap: 4px; margin-bottom: 5px; flex-wrap: wrap; }
+  .list-controls input[type="text"] { flex: 1; min-width: 90px; cursor: text; padding: 4px 7px; }
+  .list-controls select { padding: 4px 5px; }
+  #part-list {
+    border: 1px solid var(--border); border-radius: 7px; background: var(--panel-strong);
+    max-height: 220px; overflow-y: auto; display: flex; flex-direction: column;
+  }
+  .part-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 5px 7px; border-bottom: 1px solid var(--border); cursor: pointer;
+    font-size: 11px;
+  }
+  .part-row:last-child { border-bottom: none; }
+  .part-row:hover { background: var(--accent-soft); }
+  .part-row.selected { background: var(--accent); color: #fff; }
+  .part-row.selected .part-sub, .part-row.selected .badge { color: rgba(255,255,255,0.92); background: rgba(255,255,255,0.2); border-color: transparent; }
+  .part-main { min-width: 0; flex: 1; }
+  .part-name { font-family: var(--mono); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .part-sub { font-size: 10px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .badge {
+    font-size: 10px; font-weight: 600; padding: 1px 5px; border-radius: 999px;
+    border: 1px solid var(--border); white-space: nowrap; font-family: var(--mono);
+  }
+  .badge.exact { color: var(--ok); border-color: rgba(19,138,82,.35); background: rgba(19,138,82,.08); }
+  .badge.covered { color: var(--covered); border-color: rgba(15,157,138,.35); background: rgba(15,157,138,.10); }
+  .badge.minor { color: var(--warn); border-color: rgba(183,110,0,.35); background: rgba(183,110,0,.08); }
+  .badge.major { color: var(--bad); border-color: rgba(196,48,43,.35); background: rgba(196,48,43,.08); }
+  .badge.extra { color: var(--extra); border-color: rgba(124,58,237,.35); background: rgba(124,58,237,.08); }
+  .badge.missing { color: var(--miss); border-color: rgba(14,116,144,.35); background: rgba(14,116,144,.08); }
+
+  /* 尺寸对比详表 */
+  .dim-table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 11px; }
+  .dim-table th, .dim-table td {
+    padding: 3px 4px; border-bottom: 1px solid var(--border); text-align: right;
+  }
+  .dim-table th:first-child, .dim-table td:first-child { text-align: left; font-family: var(--font); color: var(--muted); }
+  .dim-table td.ok { color: var(--ok); font-weight: 600; }
+  .dim-table td.warn { color: var(--warn); font-weight: 600; }
+  .dim-table td.bad { color: var(--bad); font-weight: 600; }
+  .meta-kv { display: grid; grid-template-columns: 74px 1fr; gap: 3px 6px; font-size: 11px; }
+  .meta-kv span.k { color: var(--muted); }
+  .meta-kv span.v { font-family: var(--mono); word-break: break-all; }
+
+  /* 底部逐件检视条 */
+  #bottom-bar {
+    position: fixed; bottom: 10px; left: 50%; transform: translateX(-50%); z-index: 10;
+    display: flex; align-items: center; gap: 6px; flex-wrap: nowrap;
+    background: var(--panel-strong); backdrop-filter: blur(12px);
+    border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 6px 10px; box-shadow: var(--shadow);
+  }
+  #step-label {
+    font-family: var(--mono); font-size: 11px; min-width: 148px; text-align: center;
+    padding: 0 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 240px;
+  }
+
+  /* 3D 浮动尺寸标签 */
+  #labels-layer { position: fixed; inset: 0; pointer-events: none; z-index: 6; overflow: hidden; }
+  .dim-label {
+    position: absolute; transform: translate(-50%, -50%);
+    background: rgba(17, 24, 39, 0.88); color: #fff;
+    padding: 2px 6px; border-radius: 5px; font-family: var(--mono);
+    font-size: 11px; font-weight: 600; white-space: nowrap;
+    border: 1px solid rgba(255,255,255,0.22);
+    box-shadow: 0 3px 10px rgba(0,0,0,0.25);
+  }
+  .dim-label.l { border-color: #f97316; }
+  .dim-label.w { border-color: #22c55e; }
+  .dim-label.h { border-color: #38bdf8; }
+  .storey-tag {
+    position: absolute; transform: translate(-100%, -50%);
+    background: var(--panel-strong); color: var(--text);
+    border: 1px solid var(--border); border-radius: 4px;
+    padding: 1px 5px; font-family: var(--mono); font-size: 10px; font-weight: 700;
+  }
+  #legend {
+    display: flex; flex-wrap: wrap; gap: 6px; font-size: 10px; color: var(--muted);
+  }
+  .leg-item { display: inline-flex; align-items: center; gap: 3px; }
+  .leg-dot { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
+  #hint {
+    position: fixed; bottom: 52px; left: 50%; transform: translateX(-50%);
+    font-size: 10px; color: var(--muted); pointer-events: none; z-index: 3;
+    background: var(--panel); padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border);
+  }
+</style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+<div id="split-divider"></div>
+<div id="badge-left" class="split-badge">我方转换模型</div>
+<div id="badge-right" class="split-badge">标准答案模型</div>
+<div id="labels-layer"></div>
+
+<div id="topbar">
+  <div class="bar-group title-box">
+    <div>
+      <h1 id="hdr-title">CAD2BIM 精细化三维检视</h1>
+      <div id="hdr-sub" class="sub"></div>
+      <div id="hdr-meta" class="hdr-meta"></div>
+      <div id="nav-cases" class="nav-cases"></div>
+    </div>
+  </div>
+  <div class="bar-group" id="mode-bar">
+    <button data-mode="pred" class="active">我方模型</button>
+    <button data-mode="ref">标准答案</button>
+    <button data-mode="split">并排对比</button>
+    <button data-mode="overlay">同坐标叠合</button>
+    <button id="btn-diff" class="mini" title="在叠合模式下按尺寸误差着色">差异着色</button>
+  </div>
+  <div class="bar-group">
+    <button id="btn-rail-hi" class="mini" title="高对比突出全部栏杆与扶手">栏杆高亮</button>
+    <button id="btn-edges" class="mini active" title="显示建筑棱线与窗框">轮廓线</button>
+    <button id="btn-grid-mode" class="mini" title="把筛选后的所有构件按类别矩阵摊开检视">平铺拆解</button>
+    <button id="btn-theme" class="mini">深色</button>
+    <button id="btn-reset" class="mini">重置视角</button>
+    <button id="btn-toggle-left" class="mini">左栏</button>
+    <button id="btn-toggle-right" class="mini">右栏</button>
+  </div>
+</div>
+
+<div id="left-panel" class="side-panel">
+  <div class="panel-scroll">
+    <div class="sec">
+      <div class="sec-title">
+        <span>分层展示（楼层）</span>
+        <button id="btn-all-storeys" class="mini">全选</button>
+      </div>
+      <div id="storey-chips" class="chips"></div>
+    </div>
+
+    <div class="sec">
+      <div class="sec-title"><span>拆解与剖切</span></div>
+      <div class="slider-row">
+        <label><span>分层炸开（拉高楼层）</span><span class="val" id="val-floor-exp">0%</span></label>
+        <input id="sl-floor-exp" type="range" min="0" max="100" value="0" />
+      </div>
+      <div class="slider-row">
+        <label><span>逐件炸开（散开全部构件）</span><span class="val" id="val-elem-exp">0%</span></label>
+        <input id="sl-elem-exp" type="range" min="0" max="100" value="0" />
+      </div>
+      <div class="slider-row">
+        <label><span>水平剖切高度</span><span class="val" id="val-clip">关闭</span></label>
+        <input id="sl-clip" type="range" min="0" max="100" value="100" />
+      </div>
+      <div class="slider-row" id="row-ref-op" style="display:none">
+        <label><span>答案透明叠加度</span><span class="val" id="val-ref-op">35%</span></label>
+        <input id="sl-ref-op" type="range" min="5" max="100" value="35" />
+      </div>
+    </div>
+
+    <div class="sec">
+      <div class="sec-title">
+        <span>构件类别筛选</span>
+        <button id="btn-all-cats" class="mini">全选</button>
+      </div>
+      <div id="cat-chips" class="chips"></div>
+    </div>
+
+    <div class="sec">
+      <div class="sec-title"><span>材质 / 误差图例</span></div>
+      <div id="legend"></div>
+    </div>
+  </div>
+</div>
+
+<div id="right-panel" class="side-panel">
+  <div class="panel-scroll">
+    <div class="sec" id="sec-provenance" style="display:none">
+      <div class="sec-title"><span>转换与校验溯源</span></div>
+      <div id="prov-body"></div>
+    </div>
+
+    <div class="sec" id="sec-summary">
+      <div class="sec-title"><span>与参考答案尺寸核对总览</span></div>
+      <div class="kpi-grid" id="kpi-grid"></div>
+    </div>
+
+    <div class="sec">
+      <div class="sec-title">
+        <span>逐件构件清单</span>
+        <span id="list-count" style="font-family:var(--mono);font-size:10px">0 项</span>
+      </div>
+      <div class="list-controls">
+        <input id="search-box" type="text" placeholder="搜编号/类别/楼层..." />
+        <select id="filter-status">
+          <option value="all">全部状态</option>
+          <option value="exact">精确 ≤50mm</option>
+          <option value="minor">轻微偏差</option>
+          <option value="covered">拆分/合并覆盖</option>
+          <option value="major">较大偏差</option>
+          <option value="extra">疑似多出</option>
+          <option value="missing">答案缺失</option>
+        </select>
+        <select id="sort-by">
+          <option value="err">误差大优先</option>
+          <option value="id">按编号</option>
+          <option value="vol">按体积大到小</option>
+        </select>
+      </div>
+      <div id="part-list"></div>
+    </div>
+
+    <div class="sec" id="sec-inspector">
+      <div class="sec-title">
+        <span>当前构件具体尺寸与对比</span>
+        <button id="btn-ghost-ref" class="mini">答案对照框</button>
+      </div>
+      <div id="inspector-body" style="color:var(--muted);line-height:1.6">
+        点击任意三维构件，或使用底部「上一个 / 下一个」逐个拆开检视；选中后会在模型周围自动画出长、宽、高毫米尺寸线。
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="hint">左键旋转 · 右键平移 · 滚轮缩放 · ←/→ 切换上下件 · I 独显 · R 重置</div>
+
+<div id="bottom-bar">
+  <button id="btn-prev" title="上一个构件 (←)">⏮ 上一个</button>
+  <span id="step-label">未选中构件</span>
+  <button id="btn-next" title="下一个构件 (→)">下一个 ⏭</button>
+  <button id="btn-isolate" title="仅显示当前选中构件并拉近视角 (I)">独显此件</button>
+  <button id="btn-restore" title="还原全部可见构件">还原整楼</button>
+</div>
+
+<!-- Three.js r180 License:
+/*LICENSE*/
+-->
+<script>window.__INSPECTOR_DATA__ = /*DATA*/;</script>
+<script>/*CODE*/</script>
+</body>
+</html>

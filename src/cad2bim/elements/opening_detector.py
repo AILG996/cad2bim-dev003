@@ -25,7 +25,33 @@ from shapely.strtree import STRtree
 
 from cad2bim.elements.wall_detector import pair_wall_edges
 from cad2bim.geo.grid_aligner import apply_transform_2d
-from cad2bim.views.dxf_utils import get_text_anchor_xy, get_text_content
+from cad2bim.views.dxf_utils import (
+    decode_dxf_escapes,
+    decode_layer_name,
+    get_effective_handle,
+    get_text_anchor_xy,
+    get_text_content,
+    resolve_entity_handle_and_path,
+)
+
+
+def _merge_handles(*handle_lists) -> list[str]:
+    """合并并去重真实 DXF 句柄列表（保序、剔除 None/空串/伪句柄）。"""
+    merged: list[str] = []
+    seen: set[str] = set()
+    for hlist in handle_lists:
+        if not hlist:
+            continue
+        for h in hlist:
+            if h is None:
+                continue
+            s = str(h).strip()
+            if not s or s.lower() in {"none", "null"}:
+                continue
+            if s not in seen:
+                seen.add(s)
+                merged.append(s)
+    return merged
 
 OPENING_CODE_RE = re.compile(
     r"^(?:[甲乙丙丁]?(?:FM|GFM|FDM)|ZDM|DTM|PKM|JLM|FHM|BYM|HM|TLM|LM|TM|YM|MLC|MQ|JYC|BYC|BLC|TLC|PKC|GDC|LC|TC|PC|GC|M|C)([甲乙丙丁0-9][0-9A-Za-z'\-]{0,7}(?:\.\d{2})?)$"
@@ -50,21 +76,37 @@ def _normalize_code(raw: str) -> str:
 
 
 def _is_opening_vector_layer(layer_name: str) -> bool:
-    u = layer_name.upper()
+    dec = decode_layer_name(layer_name)
+    u = dec.upper()
     if any(skip in u for skip in ("TEXT", "IDEN", "SYMB", "DIM", "TAB", "HATCH", "CURT")):
         return False
-    if any(skip_cn in layer_name for skip_cn in ("立面", "文字", "表", "幕墙", "详图", "索引")):
+    if any(skip_cn in dec for skip_cn in ("立面", "文字", "表", "幕墙", "详图", "索引")):
         return False
     return any(k in u for k in ("WIND", "DOOR", "WIN", "DOR", "D&W")) or any(
-        k in layer_name for k in ("窗", "门")
+        k in dec for k in ("窗", "门")
     )
 
 
 def _is_curtain_layer(layer_name: str) -> bool:
-    u = layer_name.upper()
-    if any(skip in u for skip in ("TEXT", "DIM", "IDEN", "TAB")):
+    dec = decode_layer_name(layer_name)
+    u = dec.upper()
+    if any(skip in u for skip in ("TEXT", "DIM", "IDEN", "TAB", "SYMB", "HATCH")):
         return False
-    return ("CURT" in u) or ("幕墙" in layer_name)
+    if any(skip_cn in dec for skip_cn in ("文字", "标注", "表", "详图", "索引", "填充")):
+        return False
+    return ("CURT" in u) or ("幕墙" in dec)
+
+
+def _is_curtain_block_name(block_name: str) -> bool:
+    if not block_name:
+        return False
+    dec = decode_layer_name(block_name)
+    u = dec.upper()
+    if any(skip in u for skip in ("TEXT", "DIM", "IDEN", "TAB", "SYMB", "TITLE")):
+        return False
+    if any(skip_cn in dec for skip_cn in ("文字", "标注", "表", "图签", "会签")):
+        return False
+    return any(k in u for k in ("CURT", "CURTWALL")) or ("幕墙" in dec)
 
 
 def _transform_angle(angle_rad: float, mat: list[list[float]]) -> float:
@@ -373,16 +415,34 @@ def infer_opening_dims(
 
     if kind == "door":
         sill_mm = 0.0
+        sill_source = "door_ground_zero"
+        sill_tier = "T1"
+        sill_status = "verified"
     elif sill_from_suffix is not None:
         sill_mm = sill_from_suffix
+        sill_source = "plan_annotation"
+        sill_tier = "T1"
+        sill_status = "verified"
     elif sched_sill is not None:
         sill_mm = float(sched_sill)
+        sill_source = "opening_schedule"
+        sill_tier = "T1"
+        sill_status = "verified"
     elif clean.startswith("GC"):
         sill_mm = max(1500.0, storey_height_mm - height_mm - 400.0)
+        sill_source = "code_high_window_rule"
+        sill_tier = "T2"
+        sill_status = "inferred"
     elif clean.startswith("MLC") or height_mm >= 2400.0:
         sill_mm = 0.0
+        sill_source = "code_full_height_rule"
+        sill_tier = "T2"
+        sill_status = "inferred"
     else:
         sill_mm = 900.0
+        sill_source = "default_900"
+        sill_tier = "T3"
+        sill_status = "unknown_default"
         fallback_reasons.append("opening_sill_default_900")
 
     # 防穿板钳制：sill + height <= storey_height - 150
@@ -398,7 +458,105 @@ def infer_opening_dims(
         "height_mm": round(float(height_mm), 2),
         "sill_mm": round(float(sill_mm), 2),
         "dim_source": source,
+        "sill_source": sill_source,
+        "sill_tier": sill_tier,
+        "sill_status": sill_status,
         "fallback_reasons": fallback_reasons,
+    }
+
+
+def build_opening_field_evidence(
+    *,
+    center_mm: list[float],
+    width_mm: float,
+    height_mm: float,
+    sill_mm: float,
+    host_id: str | None,
+    handles: list[str],
+    source_type: str,
+    dim_source: str,
+    sill_source: str | None = None,
+    sill_tier: str | None = None,
+    sill_status: str | None = None,
+    fallback_reasons: list[str] | None = None,
+    width_measured_override: bool = False,
+) -> dict[str, dict]:
+    """
+    构造标准化字段级证据（field_evidence），将位置、宽、高、窗台高、宿主墙分别定级，
+    严禁因宽/高查自门窗表而把默认 900 mm 窗台混标为 T1 实测。
+    """
+    clean_h = _merge_handles(handles)
+    reasons = set(fallback_reasons or [])
+
+    # Width evidence
+    if width_measured_override:
+        w_src, w_tier, w_status, w_handles = "geometry_measured", "T1", "verified", list(clean_h)
+    elif dim_source == "schedule":
+        w_src, w_tier, w_status, w_handles = "opening_schedule", "T1", "verified", list(clean_h)
+    elif dim_source == "code_gb4":
+        w_src, w_tier, w_status, w_handles = "plan_annotation", "T1", "verified", list(clean_h)
+    elif clean_h:
+        w_src, w_tier, w_status, w_handles = "geometry_measured", "T1", "verified", list(clean_h)
+    else:
+        w_src, w_tier, w_status, w_handles = "default_fallback", "T3", "unknown_default", []
+
+    # Height evidence
+    if dim_source == "schedule":
+        h_src, h_tier, h_status, h_handles = "opening_schedule", "T1", "verified", list(clean_h)
+    elif dim_source == "code_gb4":
+        h_src, h_tier, h_status, h_handles = "plan_annotation", "T1", "verified", list(clean_h)
+    else:
+        h_src, h_tier, h_status, h_handles = "default_fallback", "T3", "unknown_default", []
+
+    # Sill height evidence (hard invariant: opening_sill_default_900 is ALWAYS T3/unknown_default)
+    eff_sill_src = sill_source or ("default_900" if "opening_sill_default_900" in reasons else "unknown")
+    if "opening_sill_default_900" in reasons or eff_sill_src == "default_900":
+        eff_sill_src = "default_900"
+        eff_sill_tier = "T3"
+        eff_sill_status = "unknown_default"
+        eff_sill_handles: list[str] = []
+    else:
+        eff_sill_tier = sill_tier or (
+            "T1" if eff_sill_src in {"opening_schedule", "plan_annotation", "door_ground_zero"} else "T3"
+        )
+        eff_sill_status = sill_status or ("verified" if eff_sill_tier == "T1" else "inferred")
+        eff_sill_handles = list(clean_h) if eff_sill_tier == "T1" else []
+
+    return {
+        "position": {
+            "value": [round(float(center_mm[0]), 2), round(float(center_mm[1]), 2)],
+            "source": str(source_type or "geometry"),
+            "tier": "T1" if clean_h else "T3",
+            "status": "verified" if clean_h else "unknown_default",
+            "handles": list(clean_h),
+        },
+        "width_mm": {
+            "value": round(float(width_mm), 2),
+            "source": w_src,
+            "tier": w_tier,
+            "status": w_status,
+            "handles": w_handles,
+        },
+        "height_mm": {
+            "value": round(float(height_mm), 2),
+            "source": h_src,
+            "tier": h_tier,
+            "status": h_status,
+            "handles": h_handles,
+        },
+        "sill_height_mm": {
+            "value": round(float(sill_mm), 2),
+            "source": eff_sill_src,
+            "tier": eff_sill_tier,
+            "status": eff_sill_status,
+            "handles": eff_sill_handles,
+        },
+        "host_wall": {
+            "value": host_id,
+            "source": "wall_geometry_overlap" if host_id else "unhosted",
+            "tier": "T1" if host_id else "T3",
+            "status": "verified" if host_id else "unknown_default",
+        },
     }
 
 
@@ -599,18 +757,22 @@ def _detect_channel_a_inserts(
 ) -> list[dict]:
     x0, y0, x1, y1 = bbox_mm
     results: list[dict] = []
+    wall_by_id = {w["element_id"]: w for w in walls if w.get("element_id")}
 
     for ent in msp.query("INSERT"):
         pt = ent.dxf.insert
         if not (x0 <= pt.x <= x1 and y0 <= pt.y <= y1):
             continue
-        nm = ent.dxf.get("name", "")
-        ly = ent.dxf.layer
+        nm = decode_layer_name(ent.dxf.get("name", ""))
+        ly = decode_layer_name(ent.dxf.layer)
         nm_u, ly_u = nm.upper(), ly.upper()
         if not (
             any(k in nm_u for k in ("WIN", "DOR", "DOOR"))
-            or any(k in ly_u for k in ("D&W", "DOOR", "WINDOW"))
+            or any(k in ly_u for k in ("D&W", "DOOR", "WIND"))
+            or any(k in ly for k in ("门", "窗"))
         ):
+            continue
+        if _is_curtain_layer(ly) or _is_curtain_block_name(nm):
             continue
         # 排除纯救援窗标志、洁具/厕位隔断小门等非建筑门窗块
         if "标志" in nm or "救援" in nm or "SYMB" in ly_u:
@@ -622,7 +784,10 @@ def _detect_channel_a_inserts(
         if any(k in nm_u for k in ("APDOOR", "TOILET", "LATRINE")):
             continue
 
-        is_door_blk = any(k in nm_u for k in ("DOR", "DOOR"))
+        is_door_blk = any(k in nm_u for k in ("DOR", "DOOR")) or (
+            not any(k in nm_u for k in ("WIN", "WINDOW"))
+            and (any(k in ly_u for k in ("DOR", "DOOR")) or ("门" in ly and "窗" not in ly))
+        )
         fallback_kind = "door" if is_door_blk else "window"
 
         # 尝试从块属性提取编号
@@ -692,7 +857,8 @@ def _detect_channel_a_inserts(
                 code = near_codes[0][2]
 
         dims = infer_opening_dims(code, schedule, fallback_kind, raw_w, storey_height_mm)
-        width_use = raw_w if (350.0 <= raw_w <= 12000.0 and abs(raw_w - dims["width_mm"]) > 400.0) else dims["width_mm"]
+        width_measured_override = bool(350.0 <= raw_w <= 12000.0 and abs(raw_w - dims["width_mm"]) > 400.0)
+        width_use = raw_w if width_measured_override else dims["width_mm"]
         if width_use < 350.0 or width_use > 15000.0:
             continue
 
@@ -723,7 +889,15 @@ def _detect_channel_a_inserts(
         void_prof = _rect_profile(scx, scy, sang, width_use, sthick)
         z_b = z_bottom_mm + dims["sill_mm"]
         z_t = z_b + dims["height_mm"]
-        results.append({
+        eff_h, eff_path = resolve_entity_handle_and_path(ent)
+        op_handles = _merge_handles([eff_h or get_effective_handle(ent)])
+        handle_fallback = None
+        if not op_handles and host_id and host_id in wall_by_id:
+            host_h = _merge_handles((wall_by_id[host_id].get("provenance") or {}).get("handles"))
+            if host_h:
+                op_handles = host_h
+                handle_fallback = "host_wall_fallback"
+        rec = {
             "kind": dims["kind"],
             "code": code,
             "width_mm": round(width_use, 2),
@@ -738,13 +912,21 @@ def _detect_channel_a_inserts(
             "z_bottom_mm": round(z_b, 2),
             "z_top_mm": round(z_t, 2),
             "host_id": host_id,
-            "handles": [ent.dxf.handle],
+            "handles": op_handles,
+            "insert_path": eff_path,
             "source_type": "insert_block",
             "dim_source": dims.get("dim_source", "fallback"),
+            "sill_source": dims.get("sill_source"),
+            "sill_tier": dims.get("sill_tier"),
+            "sill_status": dims.get("sill_status"),
+            "width_measured_override": width_measured_override,
             "fallback_reasons": list(dims.get("fallback_reasons") or []),
             "storey_id": storey_id,
             "storey_name": storey_name,
-        })
+        }
+        if handle_fallback:
+            rec["handle_fallback"] = handle_fallback
+        results.append(rec)
     return results
 
 
@@ -763,6 +945,7 @@ def _detect_channel_b_vectors(
 ) -> list[dict]:
     x0, y0, x1, y1 = bbox_mm
     items: list[dict] = []
+    wall_by_id = {w["element_id"]: w for w in walls if w.get("element_id")}
 
     for ent in msp:
         et = ent.dxftype()
@@ -770,6 +953,8 @@ def _detect_channel_b_vectors(
             continue
         if not _is_opening_vector_layer(ent.dxf.layer):
             continue
+        eff_h, eff_path = resolve_entity_handle_and_path(ent)
+        eff_h = eff_h or get_effective_handle(ent)
         if et == "LINE":
             s, t = ent.dxf.start, ent.dxf.end
             mx, my = (s.x + t.x) * 0.5, (s.y + t.y) * 0.5
@@ -779,7 +964,13 @@ def _detect_channel_b_vectors(
             gb = apply_transform_2d((float(t.x), float(t.y)), mat)
             if math.hypot(gb[0] - ga[0], gb[1] - ga[1]) < 30.0:
                 continue
-            items.append({"geom": LineString([ga, gb]), "is_arc": False, "radius": 0.0, "handle": ent.dxf.handle})
+            items.append({
+                "geom": LineString([ga, gb]),
+                "is_arc": False,
+                "radius": 0.0,
+                "handle": eff_h,
+                "insert_path": eff_path,
+            })
         elif et == "LWPOLYLINE":
             pts = [(float(p[0]), float(p[1])) for p in ent.get_points()]
             if len(pts) < 2:
@@ -791,7 +982,13 @@ def _detect_channel_b_vectors(
             gpts = [apply_transform_2d(p, mat) for p in pts]
             if ent.closed and len(gpts) >= 3:
                 gpts.append(gpts[0])
-            items.append({"geom": LineString(gpts), "is_arc": False, "radius": 0.0, "handle": ent.dxf.handle})
+            items.append({
+                "geom": LineString(gpts),
+                "is_arc": False,
+                "radius": 0.0,
+                "handle": eff_h,
+                "insert_path": eff_path,
+            })
         elif et == "ARC":
             c = ent.dxf.center
             if not (x0 <= c.x <= x1 and y0 <= c.y <= y1):
@@ -823,7 +1020,8 @@ def _detect_channel_b_vectors(
                 "start_rad": sa_g,
                 "end_rad": ea_g,
                 "arc_mid_xy": apply_transform_2d(_arc_midpoint_xy(ent), mat),
-                "handle": ent.dxf.handle,
+                "handle": eff_h,
+                "insert_path": eff_path,
             })
 
     if not items:
@@ -1056,7 +1254,19 @@ def _detect_channel_b_vectors(
         void_prof = _rect_profile(scx, scy, sang, width_use, sthick)
         z_b = z_bottom_mm + dims["sill_mm"]
         z_t = z_b + dims["height_mm"]
-        results.append({
+        cl_handles = _merge_handles([it.get("handle") for it in cl])[:8]
+        cl_insert_path: list[str] = []
+        for it in cl:
+            if it.get("insert_path"):
+                cl_insert_path = list(it["insert_path"])
+                break
+        handle_fallback = None
+        if not cl_handles and host_id and host_id in wall_by_id:
+            host_h = _merge_handles((wall_by_id[host_id].get("provenance") or {}).get("handles"))
+            if host_h:
+                cl_handles = host_h
+                handle_fallback = "host_wall_fallback"
+        rec = {
             "kind": dims["kind"],
             "code": code,
             "width_mm": round(width_use, 2),
@@ -1071,13 +1281,21 @@ def _detect_channel_b_vectors(
             "z_bottom_mm": round(z_b, 2),
             "z_top_mm": round(z_t, 2),
             "host_id": host_id,
-            "handles": list({it["handle"] for it in cl})[:8],
+            "handles": cl_handles,
+            "insert_path": cl_insert_path,
             "source_type": "vector_cluster",
             "dim_source": dims.get("dim_source", "fallback"),
+            "sill_source": dims.get("sill_source"),
+            "sill_tier": dims.get("sill_tier"),
+            "sill_status": dims.get("sill_status"),
+            "width_measured_override": bool(double_door_exact or (not has_arc and dims["dim_source"] == "fallback")),
             "fallback_reasons": list(dims.get("fallback_reasons") or []),
             "storey_id": storey_id,
             "storey_name": storey_name,
-        })
+        }
+        if handle_fallback:
+            rec["handle_fallback"] = handle_fallback
+        results.append(rec)
     return results
 
 
@@ -1089,37 +1307,122 @@ def _detect_channel_c_curtain_walls(
     storey_name: str,
     z_bottom_mm: float,
     z_top_mm: float,
+    doc=None,
 ) -> list[dict]:
     x0, y0, x1, y1 = bbox_mm
     segs: list[dict] = []
-    for ent in msp:
-        if not _is_curtain_layer(ent.dxf.layer):
-            continue
-        et = ent.dxftype()
-        raw_pairs = []
-        if et == "LINE":
-            s, t = ent.dxf.start, ent.dxf.end
-            raw_pairs.append(((float(s.x), float(s.y)), (float(t.x), float(t.y))))
-        elif et == "LWPOLYLINE":
-            pts = [(float(p[0]), float(p[1])) for p in ent.get_points()]
-            raw_pairs.extend(zip(pts, pts[1:]))
-            if ent.closed and len(pts) >= 3:
-                raw_pairs.append((pts[-1], pts[0]))
-        for pa, pb in raw_pairs:
-            mx, my = (pa[0] + pb[0]) * 0.5, (pa[1] + pb[1]) * 0.5
-            if not (x0 <= mx <= x1 and y0 <= my <= y1):
+    blk_curt_cache: dict[tuple[str, bool], bool] = {}
+
+    def _blk_has_curtain(blk_name: str, inherited_match: bool, depth: int, active: set[str]) -> bool:
+        if doc is None:
+            return inherited_match or _is_curtain_block_name(blk_name)
+        key = (blk_name, inherited_match)
+        if key in blk_curt_cache:
+            return blk_curt_cache[key]
+        if depth > 3 or blk_name in active:
+            return False
+        try:
+            blk = doc.blocks.get(blk_name)
+        except Exception:
+            blk_curt_cache[key] = False
+            return False
+        if blk is None:
+            blk_curt_cache[key] = False
+            return False
+        active.add(blk_name)
+        found = False
+        try:
+            for bent in blk:
+                bt = bent.dxftype()
+                bly = str(bent.dxf.get("layer", "0") or "0")
+                if bt in ("LINE", "LWPOLYLINE"):
+                    if _is_curtain_layer(bly) or (bly == "0" and inherited_match):
+                        found = True
+                        break
+                elif bt == "INSERT" and depth < 3:
+                    sub = str(bent.dxf.get("name", "") or "")
+                    if not sub or sub in active:
+                        continue
+                    sub_inh = bool(_is_curtain_layer(bly) or _is_curtain_block_name(sub) or (bly == "0" and inherited_match))
+                    if _blk_has_curtain(sub, sub_inh, depth + 1, active):
+                        found = True
+                        break
+        finally:
+            active.discard(blk_name)
+        blk_curt_cache[key] = found
+        return found
+
+    def _collect_curt_entities(
+        entities,
+        depth: int,
+        inherited_match: bool,
+        insert_path: tuple[str, ...],
+        active_blocks: frozenset[str],
+    ) -> None:
+        for ent in entities:
+            et = ent.dxftype()
+            raw_ly = str(ent.dxf.get("layer", "0") or "0")
+            if et == "INSERT":
+                if depth >= 3:
+                    continue
+                blk_name = str(ent.dxf.get("name", "") or "")
+                if not blk_name or blk_name in active_blocks:
+                    continue
+                ins_match = bool(
+                    _is_curtain_layer(raw_ly)
+                    or _is_curtain_block_name(blk_name)
+                    or (raw_ly == "0" and inherited_match)
+                )
+                if not _blk_has_curtain(blk_name, ins_match, depth + 1, set(active_blocks)):
+                    continue
+                ins_h, cur_path = resolve_entity_handle_and_path(ent, insert_path)
+                ins_h = ins_h or get_effective_handle(ent, fallback_handles=cur_path or insert_path)
+                base_path = tuple(cur_path) if cur_path else insert_path
+                next_path = (
+                    (*base_path, ins_h)
+                    if (ins_h and (not base_path or base_path[-1] != ins_h))
+                    else base_path
+                )
+                try:
+                    children = list(ent.virtual_entities())
+                except Exception:
+                    continue
+                _collect_curt_entities(children, depth + 1, ins_match, next_path, active_blocks | {blk_name})
                 continue
-            ga, gb = apply_transform_2d(pa, mat), apply_transform_2d(pb, mat)
-            ln = math.hypot(gb[0] - ga[0], gb[1] - ga[1])
-            if ln < 250.0:
+
+            if et not in ("LINE", "LWPOLYLINE"):
                 continue
-            segs.append({
-                "seg": (ga, gb),
-                "geom": LineString([ga, gb]),
-                "len": ln,
-                "handle": ent.dxf.handle,
-                "used": False,
-            })
+            if not (_is_curtain_layer(raw_ly) or (raw_ly == "0" and inherited_match)):
+                continue
+            raw_pairs = []
+            if et == "LINE":
+                s, t = ent.dxf.start, ent.dxf.end
+                raw_pairs.append(((float(s.x), float(s.y)), (float(t.x), float(t.y))))
+            elif et == "LWPOLYLINE":
+                pts = [(float(p[0]), float(p[1])) for p in ent.get_points()]
+                raw_pairs.extend(zip(pts, pts[1:]))
+                if ent.closed and len(pts) >= 3:
+                    raw_pairs.append((pts[-1], pts[0]))
+            eff_h, eff_path = resolve_entity_handle_and_path(ent, insert_path)
+            eff_h = eff_h or get_effective_handle(ent, fallback_handles=insert_path)
+            for pa, pb in raw_pairs:
+                mx, my = (pa[0] + pb[0]) * 0.5, (pa[1] + pb[1]) * 0.5
+                if not (x0 <= mx <= x1 and y0 <= my <= y1):
+                    continue
+                ga, gb = apply_transform_2d(pa, mat), apply_transform_2d(pb, mat)
+                ln = math.hypot(gb[0] - ga[0], gb[1] - ga[1])
+                if ln < 250.0:
+                    continue
+                segs.append({
+                    "seg": (ga, gb),
+                    "geom": LineString([ga, gb]),
+                    "len": ln,
+                    "handle": eff_h,
+                    "insert_path": list(eff_path),
+                    "used": False,
+                })
+
+    _collect_curt_entities(msp, 0, False, (), frozenset())
 
     if not segs:
         return []
@@ -1139,6 +1442,14 @@ def _detect_channel_c_curtain_walls(
                 continue
             sa["used"] = True
             segs[j]["used"] = True
+            cw_handles = _merge_handles([sa.get("handle"), segs[j].get("handle")])
+            cw_prof = res["profile_mm"]
+            cw_xs = [p[0] for p in cw_prof]
+            cw_ys = [p[1] for p in cw_prof]
+            cw_cx = 0.5 * (min(cw_xs) + max(cw_xs))
+            cw_cy = 0.5 * (min(cw_ys) + max(cw_ys))
+            cw_len = float(res.get("length_mm") or max(sa["len"], segs[j]["len"]))
+            cw_h = round(float(z_top_mm) - float(z_bottom_mm), 2)
             curtains.append({
                 "element_id": f"CW-{storey_id}-{len(curtains) + 1:03d}",
                 "category": "window",
@@ -1147,7 +1458,7 @@ def _detect_channel_c_curtain_walls(
                 "storey_id": storey_id,
                 "storey_name": storey_name,
                 "geometry_type": "vertical_extrusion",
-                "profile_mm": res["profile_mm"],
+                "profile_mm": cw_prof,
                 "z_bottom_mm": round(float(z_bottom_mm), 2),
                 "z_top_mm": round(float(z_top_mm), 2),
                 "host_id": None,
@@ -1155,8 +1466,16 @@ def _detect_channel_c_curtain_walls(
                 "provenance": {
                     "file": "architecture.dxf",
                     "view_id": storey_id,
-                    "handles": [sa["handle"], segs[j]["handle"]],
+                    "handles": cw_handles,
+                    "insert_path": list(sa.get("insert_path") or segs[j].get("insert_path") or []),
                     "source_type": "curtain_double_line",
+                    "field_evidence": {
+                        "position": {"value": [round(cw_cx, 2), round(cw_cy, 2)], "source": "curtain_double_line", "tier": "T1" if cw_handles else "T3", "status": "verified" if cw_handles else "unknown_default", "handles": list(cw_handles)},
+                        "width_mm": {"value": round(cw_len, 2), "source": "geometry_measured", "tier": "T1" if cw_handles else "T3", "status": "verified" if cw_handles else "unknown_default", "handles": list(cw_handles)},
+                        "height_mm": {"value": cw_h, "source": "storey_elevation_span", "tier": "T2", "status": "inferred", "handles": []},
+                        "sill_height_mm": {"value": 0.0, "source": "curtain_full_storey", "tier": "T2", "status": "inferred", "handles": []},
+                        "host_wall": {"value": None, "source": "curtain_self_standing", "tier": "T1", "status": "verified"},
+                    },
                 },
                 "confidence": 0.65,
                 "warnings": [],
@@ -1171,6 +1490,8 @@ def _detect_channel_c_curtain_walls(
         cx, cy = (ax + bx) * 0.5, (ay + by) * 0.5
         ang = math.atan2(by - ay, bx - ax)
         prof = _rect_profile(cx, cy, ang, s["len"], 150.0)
+        cw_handles = _merge_handles([s.get("handle")])
+        cw_h = round(float(z_top_mm) - float(z_bottom_mm), 2)
         curtains.append({
             "element_id": f"CW-{storey_id}-{len(curtains) + 1:03d}",
             "category": "window",
@@ -1187,13 +1508,393 @@ def _detect_channel_c_curtain_walls(
             "provenance": {
                 "file": "architecture.dxf",
                 "view_id": storey_id,
-                "handles": [s["handle"]],
+                "handles": cw_handles,
+                "insert_path": list(s.get("insert_path") or []),
                 "source_type": "curtain_single_line",
+                "field_evidence": {
+                    "position": {"value": [round(cx, 2), round(cy, 2)], "source": "curtain_single_line", "tier": "T1" if cw_handles else "T3", "status": "verified" if cw_handles else "unknown_default", "handles": list(cw_handles)},
+                    "width_mm": {"value": round(float(s["len"]), 2), "source": "geometry_measured", "tier": "T1" if cw_handles else "T3", "status": "verified" if cw_handles else "unknown_default", "handles": list(cw_handles)},
+                    "height_mm": {"value": cw_h, "source": "storey_elevation_span", "tier": "T2", "status": "inferred", "handles": []},
+                    "sill_height_mm": {"value": 0.0, "source": "curtain_full_storey", "tier": "T2", "status": "inferred", "handles": []},
+                    "host_wall": {"value": None, "source": "curtain_self_standing", "tier": "T1", "status": "verified"},
+                },
             },
             "confidence": 0.55,
             "warnings": [],
         })
     return curtains
+
+
+def _is_sheet_wrapper_block(doc, blk_name: str, cache: dict[str, bool]) -> bool:
+    """判定是否为整幅楼层图块（如 AR_SHEET_01），避免误炸开单个门窗图块。"""
+    if blk_name in cache:
+        return cache[blk_name]
+    nu = blk_name.upper()
+    if any(k in nu for k in ("WIN", "DOR", "DOOR", "CURT", "AXIS", "GRID", "FURN", "SAN", "LVTRY")):
+        cache[blk_name] = False
+        return False
+    try:
+        blk = doc.blocks.get(blk_name)
+    except Exception:
+        cache[blk_name] = False
+        return False
+    if blk is None or len(blk) < 2:
+        cache[blk_name] = False
+        return False
+    has_wall = False
+    has_op = False
+    for ent in blk:
+        ly = decode_layer_name(str(ent.dxf.get("layer", "") or ""))
+        lu = ly.upper()
+        if "WALL" in lu or "墙" in ly:
+            has_wall = True
+        if any(k in lu for k in ("DOOR", "WINDOW", "WIND", "CURT")) or any(
+            k in ly for k in ("门", "窗", "幕墙")
+        ):
+            has_op = True
+        elif ent.dxftype() == "INSERT":
+            sub_nm = decode_layer_name(str(ent.dxf.get("name", "") or "")).upper()
+            if any(k in sub_nm for k in ("WIN", "DOR", "DOOR", "CURT")) or "幕墙" in sub_nm:
+                has_op = True
+        if has_wall and has_op:
+            break
+    is_wrapper = (len(blk) >= 80 and (has_wall or has_op)) or (has_wall and has_op)
+    cache[blk_name] = is_wrapper
+    return is_wrapper
+
+
+class _FlattenedSheetMsp:
+    """仅当模型空间存在整幅图纸封装 INSERT 块时按需展开，接口兼容 msp.query() 与遍历。"""
+
+    def __init__(self, entities: list):
+        self._entities = entities
+        self._by_type: dict[str, list] = defaultdict(list)
+        for e in entities:
+            self._by_type[e.dxftype()].append(e)
+
+    def __iter__(self):
+        return iter(self._entities)
+
+    def query(self, spec: str):
+        types = spec.split()
+        out = []
+        for t in types:
+            out.extend(self._by_type.get(t, ()))
+        return out
+
+
+def _maybe_flatten_sheet_msp(doc, msp, force: bool = False, wrapper_block: str | None = None):
+    wb_name = wrapper_block.strip() if isinstance(wrapper_block, str) and wrapper_block.strip() else ""
+    cache_key = (bool(force), wb_name)
+    cache_map = getattr(doc, "_cad2bim_opening_sheet_msp_cache_map", None)
+    if isinstance(cache_map, dict) and cache_key in cache_map:
+        cached = cache_map[cache_key]
+        return cached if cached is not False else msp
+
+    def _store_cache(val):
+        try:
+            cmap = getattr(doc, "_cad2bim_opening_sheet_msp_cache_map", None)
+            if not isinstance(cmap, dict):
+                cmap = {}
+                setattr(doc, "_cad2bim_opening_sheet_msp_cache_map", cmap)
+            cmap[cache_key] = val
+        except Exception:
+            pass
+
+    # 仅当 force=True（视图明确源自整幅封装图块）或模型空间几乎没有直属墙/门/窗几何时才展开，
+    # 绝不误炸开平铺图纸中的详图/立面参考块（如 sample 002 中的 A$C... 块）。
+    if not force:
+        direct_arch_cnt = 0
+        for ent in msp.query("LINE LWPOLYLINE"):
+            ly = decode_layer_name(str(ent.dxf.get("layer", "") or ""))
+            lu = ly.upper()
+            if any(k in lu for k in ("WALL", "DOOR", "WIND")) or any(k in ly for k in ("墙", "门", "窗")):
+                direct_arch_cnt += 1
+                if direct_arch_cnt >= 10:
+                    _store_cache(False)
+                    return msp
+
+    blk_cache: dict[str, bool] = {}
+    has_wrapper = False
+    for ent in msp.query("INSERT"):
+        ly = str(ent.dxf.get("layer", "") or "")
+        if _is_opening_vector_layer(ly) or _is_curtain_layer(ly):
+            continue
+        bname = str(ent.dxf.get("name", "") or "")
+        if bname and (bname == wb_name or _is_sheet_wrapper_block(doc, bname, blk_cache)):
+            has_wrapper = True
+            break
+
+    if not has_wrapper:
+        _store_cache(False)
+        return msp
+
+    flat: list = []
+
+    def _walk(entities, depth: int, insert_path: tuple[str, ...] = ()) -> None:
+        for ent in entities:
+            if ent.dxftype() == "INSERT":
+                ly = str(ent.dxf.get("layer", "") or "")
+                bname = str(ent.dxf.get("name", "") or "")
+                if (
+                    depth < 3
+                    and not _is_opening_vector_layer(ly)
+                    and not _is_curtain_layer(ly)
+                    and bname
+                    and (bname == wb_name or _is_sheet_wrapper_block(doc, bname, blk_cache))
+                ):
+                    ins_h, _ = resolve_entity_handle_and_path(ent, insert_path)
+                    next_path = (
+                        (*insert_path, ins_h)
+                        if (ins_h and (not insert_path or insert_path[-1] != ins_h))
+                        else insert_path
+                    )
+                    try:
+                        _walk(list(ent.virtual_entities()), depth + 1, next_path)
+                        continue
+                    except Exception:
+                        pass
+            if depth > 0:
+                resolved_h, eff_path = resolve_entity_handle_and_path(ent, insert_path)
+                if resolved_h is not None:
+                    try:
+                        setattr(ent, "_cad2bim_resolved_handle", resolved_h)
+                    except Exception:
+                        pass
+                    if ent.dxf.get("handle", None) is None:
+                        try:
+                            ent.dxf.handle = resolved_h
+                        except Exception:
+                            pass
+                if eff_path:
+                    try:
+                        setattr(ent, "_cad2bim_insert_path", list(eff_path))
+                    except Exception:
+                        pass
+            flat.append(ent)
+
+    _walk(msp, 0, ())
+    wrapped = _FlattenedSheetMsp(flat)
+    _store_cache(wrapped)
+    return wrapped
+
+
+def _opening_footprint_polygon(elem: dict) -> Polygon | None:
+    prof = elem.get("profile_mm")
+    if prof and len(prof) >= 3:
+        p = Polygon(prof)
+        if p.is_valid and p.area > 0:
+            return p
+    vprof = elem.get("void_profile_mm")
+    if vprof and len(vprof) >= 3:
+        p = Polygon(vprof)
+        if p.is_valid and p.area > 0:
+            return p
+    return None
+
+
+def deduplicate_windows_in_curtain_walls(
+    openings: list[dict],
+    *,
+    overlap_ratio_thresh: float = 0.50,
+    z_overlap_min_mm: float = 100.0,
+) -> list[dict]:
+    """
+    同楼层幕墙内嵌普通窗去重（STRtree 加速）：
+    - 当普通窗（`category == "window"` 且 `ifc_class != "IfcCurtainWall"`）的 120 mm 缓冲轮廓
+      与同楼层 `IfcCurtainWall` 的重叠面积占比 ≥ `overlap_ratio_thresh`（以窗自身轮廓面积为基准），
+      且 Z 向重叠 ≥ `z_overlap_min_mm` 时，抑制该重复窗；
+    - 同时将该窗的真实 DXF 句柄合并至覆盖幕墙的 `provenance["handles"]`，确保零证据丢失。
+    """
+    if not openings:
+        return []
+
+    items = [dict(op) for op in openings]
+    cw_indices_by_storey: dict[str, list[int]] = defaultdict(list)
+    cw_polys_by_storey: dict[str, list[Polygon]] = defaultdict(list)
+
+    for idx, op in enumerate(items):
+        if op.get("ifc_class") == "IfcCurtainWall":
+            p = _opening_footprint_polygon(op)
+            if p is not None and p.is_valid and p.area > 0:
+                sid = str(op.get("storey_id") or "")
+                cw_indices_by_storey[sid].append(idx)
+                cw_polys_by_storey[sid].append(p)
+
+    if not cw_indices_by_storey:
+        return items
+
+    cw_trees: dict[str, STRtree] = {
+        sid: STRtree(polys) for sid, polys in cw_polys_by_storey.items() if polys
+    }
+    cw_buf_cache: dict[tuple[str, int], Polygon] = {}
+
+    suppressed: set[int] = set()
+    merged_handles_into: dict[int, list[str]] = defaultdict(list)
+    merged_win_ids_into: dict[int, list[str]] = defaultdict(list)
+
+    for idx, op in enumerate(items):
+        if op.get("category") != "window" or op.get("ifc_class") == "IfcCurtainWall":
+            continue
+        sid = str(op.get("storey_id") or "")
+        tree = cw_trees.get(sid)
+        if tree is None:
+            continue
+        win_poly = _opening_footprint_polygon(op)
+        if win_poly is None or not win_poly.is_valid or win_poly.area <= 0:
+            continue
+
+        win_zb = op.get("z_bottom_mm")
+        win_zt = op.get("z_top_mm")
+        if win_zb is None or win_zt is None:
+            continue
+        win_zb_f, win_zt_f = float(win_zb), float(win_zt)
+        win_buf = win_poly.buffer(120.0)
+
+        best_cw_global_idx: int | None = None
+        best_ratio = 0.0
+        cw_idx_list = cw_indices_by_storey[sid]
+        cw_poly_list = cw_polys_by_storey[sid]
+
+        for local_j in tree.query(win_buf):
+            local_j = int(local_j)
+            cw_idx = cw_idx_list[local_j]
+            cw_el = items[cw_idx]
+            cw_zb = cw_el.get("z_bottom_mm")
+            cw_zt = cw_el.get("z_top_mm")
+            if cw_zb is None or cw_zt is None:
+                continue
+            z_ov = min(win_zt_f, float(cw_zt)) - max(win_zb_f, float(cw_zb))
+            if z_ov < z_overlap_min_mm:
+                continue
+
+            cw_poly = cw_poly_list[local_j]
+            if not win_buf.intersects(cw_poly):
+                continue
+            ov_a = win_buf.intersection(cw_poly).area
+            buf_key = (sid, local_j)
+            cw_buf = cw_buf_cache.get(buf_key)
+            if cw_buf is None:
+                cw_buf = cw_poly.buffer(120.0)
+                cw_buf_cache[buf_key] = cw_buf
+            ov_b = win_poly.intersection(cw_buf).area
+            ratio = min(ov_a, ov_b) / win_poly.area
+            if ratio >= overlap_ratio_thresh and ratio > best_ratio:
+                best_ratio = ratio
+                best_cw_global_idx = cw_idx
+
+        if best_cw_global_idx is not None:
+            suppressed.add(idx)
+            w_prov = op.get("provenance") or {}
+            w_handles = _merge_handles(w_prov.get("handles"), [w_prov.get("handle")])
+            if w_handles:
+                merged_handles_into[best_cw_global_idx].extend(w_handles)
+            wid = op.get("element_id")
+            if wid:
+                merged_win_ids_into[best_cw_global_idx].append(str(wid))
+
+    for cw_idx, extra_handles in merged_handles_into.items():
+        cw_el = items[cw_idx]
+        prov = dict(cw_el.get("provenance") or {})
+        prov["handles"] = _merge_handles(prov.get("handles"), extra_handles)
+        if merged_win_ids_into.get(cw_idx):
+            prev_ids = list(prov.get("deduped_window_ids") or [])
+            for wid in merged_win_ids_into[cw_idx]:
+                if wid not in prev_ids:
+                    prev_ids.append(wid)
+            prov["deduped_window_ids"] = prev_ids
+        cw_el["provenance"] = prov
+
+    return [op for idx, op in enumerate(items) if idx not in suppressed]
+
+
+def build_curtain_wall_aggregate_from_parts(
+    curtain_elem: dict,
+    explicit_members: list[dict],
+    explicit_plates: list[dict],
+) -> list[dict]:
+    """
+    可选显式幕墙聚合封装辅助函数（严格遵循官方 `instruction.md`：“幕墙不用分出单根龙骨”）：
+    - 默认幕墙保持简洁连续水密 `IfcCurtainWall` 实体，绝不合成估测龙骨；
+    - 仅当外部确实提供了真实检测出的显式立柱/横梁（`explicit_members`）或玻璃面板（`explicit_plates`）时，
+      将其打包为 IFC4 `aggregate_container` `IfcCurtainWall` + 子件 `IfcMember` / `IfcPlate`（兼容 `builder.py` 与 `verifier.py`）。
+    """
+    members_in = [m for m in (explicit_members or []) if isinstance(m, dict)]
+    plates_in = [p for p in (explicit_plates or []) if isinstance(p, dict)]
+    if not members_in and not plates_in:
+        return [dict(curtain_elem)]
+
+    cw_id = str(curtain_elem.get("element_id") or "CW-AGG-001")
+    storey_id = str(curtain_elem.get("storey_id") or "F1")
+    storey_name = str(curtain_elem.get("storey_name") or storey_id)
+    zb = curtain_elem.get("z_bottom_mm")
+    zt = curtain_elem.get("z_top_mm")
+    base_prov = dict(curtain_elem.get("provenance") or {})
+    base_handles = _merge_handles(base_prov.get("handles"), [base_prov.get("handle")])
+    base_ipath = list(base_prov.get("insert_path") or [])
+    base_file = base_prov.get("file") or "architecture.dxf"
+    base_view = base_prov.get("view_id") or storey_id
+    base_src = base_prov.get("source_type") or "curtain_double_line"
+    base_conf = curtain_elem.get("confidence", 0.75)
+
+    all_handles = list(base_handles)
+    children: list[dict] = []
+
+    def _normalize_child(raw: dict, ifc_cls: str, default_ptype: str, suffix: str) -> dict:
+        c = dict(raw)
+        c["element_id"] = str(c.get("element_id") or f"{cw_id}-{suffix}")
+        c["category"] = c.get("category") or curtain_elem.get("category") or "curtain_wall"
+        c["ifc_class"] = ifc_cls
+        c["predefined_type"] = c.get("predefined_type") or default_ptype
+        c["storey_id"] = str(c.get("storey_id") or storey_id)
+        c["storey_name"] = str(c.get("storey_name") or storey_name)
+        c["geometry_type"] = c.get("geometry_type") or "vertical_extrusion"
+        if c.get("z_bottom_mm") is None and zb is not None:
+            c["z_bottom_mm"] = round(float(zb), 2)
+        if c.get("z_top_mm") is None and zt is not None:
+            c["z_top_mm"] = round(float(zt), 2)
+        c["host_id"] = None
+        c["parent_id"] = cw_id
+        c["confidence"] = c.get("confidence", base_conf)
+        c["warnings"] = list(c.get("warnings") or [])
+        c_prov = dict(c.get("provenance") or {})
+        c_handles = _merge_handles(c_prov.get("handles"), [c_prov.get("handle")])
+        if not c_handles:
+            c_handles = list(base_handles)
+        all_handles.extend(c_handles)
+        c_prov["file"] = c_prov.get("file") or base_file
+        c_prov["view_id"] = c_prov.get("view_id") or base_view
+        c_prov["handles"] = list(c_handles)
+        c_prov["insert_path"] = list(c_prov.get("insert_path") or base_ipath)
+        c_prov["source_type"] = c_prov.get("source_type") or base_src
+        c["provenance"] = c_prov
+        return c
+
+    for idx, m in enumerate(members_in, start=1):
+        children.append(_normalize_child(m, "IfcMember", "MULLION", f"M{idx}"))
+    for idx, p in enumerate(plates_in, start=1):
+        children.append(_normalize_child(p, "IfcPlate", "CURTAIN_PANEL", f"P{idx}"))
+
+    container = dict(curtain_elem)
+    container["element_id"] = cw_id
+    container["ifc_class"] = "IfcCurtainWall"
+    container["predefined_type"] = container.get("predefined_type")
+    container["storey_id"] = storey_id
+    container["storey_name"] = storey_name
+    container["geometry_type"] = "aggregate_container"
+    container["host_id"] = None
+    container["parent_id"] = None
+    container["confidence"] = base_conf
+    container["warnings"] = list(container.get("warnings") or [])
+    cont_prov = dict(base_prov)
+    cont_prov["file"] = base_file
+    cont_prov["view_id"] = base_view
+    cont_prov["handles"] = _merge_handles(all_handles)
+    cont_prov["insert_path"] = list(base_ipath)
+    cont_prov["source_type"] = base_src
+    container["provenance"] = cont_prov
+
+    return [container, *children]
 
 
 def detect_openings_in_view(
@@ -1208,7 +1909,13 @@ def detect_openings_in_view(
     """
     在单个楼层视图中识别门、窗与幕墙，返回 `(doors_and_windows, curtain_walls)`。
     """
-    msp = doc.modelspace()
+    wb_raw = view.get("wrapper_block")
+    msp = _maybe_flatten_sheet_msp(
+        doc,
+        doc.modelspace(),
+        force=bool(wb_raw),
+        wrapper_block=wb_raw if isinstance(wb_raw, str) else None,
+    )
     bbox_mm = view["bbox_mm"]
     mat = frame["transform_2d"]
     storey_id = view["view_id"]
@@ -1237,6 +1944,23 @@ def detect_openings_in_view(
     for idx, op in enumerate(deduped, start=1):
         is_door = op["kind"] == "door"
         prefix = "D" if is_door else "WN"
+        op_handles_merged = _merge_handles(op.get("handles"))
+        op_fb_reasons = list(op.get("fallback_reasons") or [])
+        field_evidence = build_opening_field_evidence(
+            center_mm=op["center_mm"],
+            width_mm=op["width_mm"],
+            height_mm=op["height_mm"],
+            sill_mm=op["sill_mm"],
+            host_id=op["host_id"],
+            handles=op_handles_merged,
+            source_type=op["source_type"],
+            dim_source=str(op.get("dim_source") or "fallback"),
+            sill_source=op.get("sill_source"),
+            sill_tier=op.get("sill_tier"),
+            sill_status=op.get("sill_status"),
+            fallback_reasons=op_fb_reasons,
+            width_measured_override=bool(op.get("width_measured_override", False)),
+        )
         elements_dw.append({
             "element_id": f"{prefix}-{storey_id}-{idx:03d}",
             "category": "door" if is_door else "window",
@@ -1261,20 +1985,31 @@ def detect_openings_in_view(
             "provenance": {
                 "file": "architecture.dxf",
                 "view_id": storey_id,
-                "handles": op["handles"],
+                "handles": op_handles_merged,
+                "insert_path": list(op.get("insert_path") or []),
                 "code": op["code"],
                 "source_type": op["source_type"],
                 "dim_source": op.get("dim_source"),
-                "fallback_reasons": list(op.get("fallback_reasons") or []),
+                "fallback_reasons": list(op_fb_reasons),
+                "field_evidence": field_evidence,
+                **(
+                    {"handle_fallback": op["handle_fallback"]}
+                    if op.get("handle_fallback")
+                    else {}
+                ),
             },
-            "fallback_reasons": list(op.get("fallback_reasons") or []),
+            "fallback_reasons": list(op_fb_reasons),
             "confidence": 0.7 if op["code"] else 0.55,
             "warnings": [],
         })
 
     curtains = _detect_channel_c_curtain_walls(
-        msp, bbox_mm, mat, storey_id, storey_name, z_bottom_mm, z_top_mm
+        msp, bbox_mm, mat, storey_id, storey_name, z_bottom_mm, z_top_mm, doc=doc
     )
+    if elements_dw and curtains:
+        combined = deduplicate_windows_in_curtain_walls(elements_dw + curtains)
+        elements_dw = [e for e in combined if e.get("ifc_class") != "IfcCurtainWall"]
+        curtains = [e for e in combined if e.get("ifc_class") == "IfcCurtainWall"]
     return elements_dw, curtains
 
 
@@ -1295,6 +2030,7 @@ def apply_openings_to_walls(
     op_polys = [Polygon(op.get("void_profile_mm", op["profile_mm"])) for op in openings]
     op_tree = STRtree(op_polys)
     matched_op_indices: set[int] = set()
+    wall_by_id = {w["element_id"]: w for w in walls if w.get("element_id")}
     new_walls: list[dict] = []
 
     for w in walls:
@@ -1353,6 +2089,8 @@ def apply_openings_to_walls(
 
         cursor = 0.0
         part_idx = 0
+        w_prov = w.get("provenance") or {}
+        w_handles = _merge_handles(w_prov.get("handles"))
         for s0, s1, op in merged:
             if (s0 - cursor) >= 120.0:
                 part_idx += 1
@@ -1360,6 +2098,7 @@ def apply_openings_to_walls(
                 seg_len = s0 - cursor
                 mx, my = wx1 + ux * mid_t, wy1 + uy * mid_t
                 pw = dict(w)
+                pw["provenance"] = dict(w_prov, handles=list(w_handles))
                 pw["element_id"] = f"{w['element_id']}-P{part_idx}"
                 pw["profile_mm"] = _rect_profile(mx, my, math.atan2(uy, ux), seg_len, w_thick)
                 pw["centerline_mm"] = [
@@ -1369,15 +2108,23 @@ def apply_openings_to_walls(
                 pw["length_mm"] = round(seg_len, 2)
                 new_walls.append(pw)
 
-            # 洞口处补窗台墙 / 过梁墙
+            # 洞口处补窗台墙 / 过梁墙（合并宿主墙 + 洞口句柄，避免独立副本丢失溯源）
             mid_t = 0.5 * (s0 + s1)
             seg_len = s1 - s0
             mx, my = wx1 + ux * mid_t, wy1 + uy * mid_t
             op_zb = float(op["z_bottom_mm"])
             op_zt = float(op["z_top_mm"])
+            op_prov = op.get("provenance") or {}
+            merged_sl_handles = _merge_handles(w_handles, op_prov.get("handles"))
+            merged_sl_path = list(w_prov.get("insert_path") or op_prov.get("insert_path") or [])
             if (op_zb - z_bottom_mm) >= 100.0:
                 part_idx += 1
                 sw = dict(w)
+                sw["provenance"] = dict(
+                    w_prov,
+                    handles=list(merged_sl_handles),
+                    insert_path=list(merged_sl_path),
+                )
                 sw["element_id"] = f"{w['element_id']}-SL{part_idx}"
                 sw["profile_mm"] = _rect_profile(mx, my, math.atan2(uy, ux), seg_len, w_thick)
                 sw["length_mm"] = round(seg_len, 2)
@@ -1387,6 +2134,11 @@ def apply_openings_to_walls(
             if (z_top_mm - op_zt) >= 100.0:
                 part_idx += 1
                 lw = dict(w)
+                lw["provenance"] = dict(
+                    w_prov,
+                    handles=list(merged_sl_handles),
+                    insert_path=list(merged_sl_path),
+                )
                 lw["element_id"] = f"{w['element_id']}-LN{part_idx}"
                 lw["profile_mm"] = _rect_profile(mx, my, math.atan2(uy, ux), seg_len, w_thick)
                 lw["length_mm"] = round(seg_len, 2)
@@ -1402,6 +2154,7 @@ def apply_openings_to_walls(
             seg_len = wl - cursor
             mx, my = wx1 + ux * mid_t, wy1 + uy * mid_t
             pw = dict(w)
+            pw["provenance"] = dict(w_prov, handles=list(w_handles))
             pw["element_id"] = f"{w['element_id']}-P{part_idx}"
             pw["profile_mm"] = _rect_profile(mx, my, math.atan2(uy, ux), seg_len, w_thick)
             pw["centerline_mm"] = [
@@ -1444,12 +2197,11 @@ def apply_openings_to_walls(
 
         op_zb = float(op["z_bottom_mm"])
         op_zt = float(op["z_top_mm"])
-        base_prov = {
-            "file": "architecture.dxf",
-            "view_id": op["storey_id"],
-            "handles": op["provenance"]["handles"],
-            "source_type": "opening_infill_wall",
-        }
+        op_prov = op.get("provenance") or {}
+        host_wall = wall_by_id.get(op.get("host_id"))
+        host_prov = (host_wall.get("provenance") or {}) if host_wall else {}
+        infill_handles = _merge_handles(host_prov.get("handles"), op_prov.get("handles"))
+        infill_insert_path = list(host_prov.get("insert_path") or op_prov.get("insert_path") or [])
         if (op_zb - z_bottom_mm) >= 100.0:
             new_walls.append({
                 "element_id": f"W-{op['storey_id']}-SL-{idx + 1:03d}",
@@ -1466,7 +2218,13 @@ def apply_openings_to_walls(
                 "z_top_mm": round(op_zb, 2),
                 "host_id": None,
                 "parent_id": None,
-                "provenance": base_prov,
+                "provenance": {
+                    "file": "architecture.dxf",
+                    "view_id": op["storey_id"],
+                    "handles": list(infill_handles),
+                    "insert_path": list(infill_insert_path),
+                    "source_type": "opening_infill_wall",
+                },
                 "confidence": 0.6,
                 "warnings": [],
             })
@@ -1486,7 +2244,13 @@ def apply_openings_to_walls(
                 "z_top_mm": round(float(z_top_mm), 2),
                 "host_id": None,
                 "parent_id": None,
-                "provenance": base_prov,
+                "provenance": {
+                    "file": "architecture.dxf",
+                    "view_id": op["storey_id"],
+                    "handles": list(infill_handles),
+                    "insert_path": list(infill_insert_path),
+                    "source_type": "opening_infill_wall",
+                },
                 "confidence": 0.6,
                 "warnings": [],
             })

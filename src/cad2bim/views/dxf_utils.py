@@ -11,6 +11,7 @@ DXF 通用实体读取与轴网块安全展开工具。
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 from typing import Iterator
 
 try:
@@ -57,6 +58,14 @@ def decode_dxf_escapes(text: str) -> str:
     return text
 
 
+@lru_cache(maxsize=4096)
+def decode_layer_name(layer_name: str) -> str:
+    """带 LRU 缓存解码 DXF 图层名/块名中的 AutoCAD MIF（`\\M+5xxxx`）与 Unicode 转义。"""
+    if not layer_name:
+        return ""
+    return decode_dxf_escapes(str(layer_name))
+
+
 def get_text_content(ent) -> str:
     """统一读取 TEXT 或 MTEXT 的纯文本内容（自动解码 MIF/Unicode 转义，换行转空格并去首尾空白）。"""
     et = ent.dxftype()
@@ -98,28 +107,39 @@ def get_text_anchor_xy(ent) -> tuple[float, float]:
 
 
 def is_grid_line_layer(layer_name: str) -> bool:
-    """判定是否为轴线几何图层（排除文字/标注/轴标/尺寸图层）。"""
-    u = layer_name.upper()
-    has_grid = any(k in u for k in ("GRID", "AXIS", "DOTE")) or ("轴网" in layer_name) or ("轴线" in layer_name)
+    """判定是否为轴线几何图层（自动解码 MIF 转义，排除文字/标注/轴标/尺寸图层）。"""
+    dec = decode_layer_name(layer_name)
+    u = dec.upper()
+    has_grid = any(k in u for k in ("GRID", "AXIS", "DOTE")) or ("轴网" in dec) or ("轴线" in dec)
     if not has_grid:
         return False
-    return not any(
-        skip in u for skip in ("NOTE", "TEXT", "DIM", "IDEN")
-    ) and ("轴标" not in layer_name) and ("尺寸" not in layer_name)
+    return (
+        not any(skip in u for skip in ("NOTE", "TEXT", "DIM", "IDEN"))
+        and ("轴标" not in dec)
+        and ("尺寸" not in dec)
+        and ("标注" not in dec)
+    )
 
 
 def is_grid_bubble_layer(layer_name: str) -> bool:
-    """判定是否为轴号气泡（圆圈/文字/属性块）相关图层。"""
-    u = layer_name.upper()
-    return any(k in u for k in ("GRID", "AXIS", "DOTE", "IDEN")) or ("轴" in layer_name)
+    """判定是否为轴号气泡（圆圈/文字/属性块）相关图层（自动解码 MIF 转义）。"""
+    dec = decode_layer_name(layer_name)
+    u = dec.upper()
+    return (
+        any(k in u for k in ("GRID", "AXIS", "DOTE", "IDEN"))
+        or u == "DIMEN"
+        or u.endswith(("_DIMEN", "-DIMEN"))
+        or ("轴" in dec)
+    )
 
 
-def block_contains_grid(doc, block_name: str, cache: dict[str, bool]) -> bool:
-    """带缓存检查指定块定义是否包含轴网图元（块名含关键词或含 ≥3 个轴网图层图元）。"""
+def block_contains_grid(doc, block_name: str, cache: dict[str, bool], _depth: int = 0, _max_depth: int = 3) -> bool:
+    """带缓存递归检查指定块定义是否包含轴网图元（块名含关键词、含 ≥3 个轴网图层图元，或子块含轴网）。"""
     if block_name in cache:
         return cache[block_name]
-    upper_name = block_name.upper()
-    if any(k in upper_name for k in ("AXIS", "GRID")) or ("轴" in block_name):
+    dec_name = decode_layer_name(block_name)
+    upper_name = dec_name.upper()
+    if any(k in upper_name for k in ("AXIS", "GRID")) or ("轴" in dec_name):
         cache[block_name] = True
         return True
     try:
@@ -132,21 +152,34 @@ def block_contains_grid(doc, block_name: str, cache: dict[str, bool]) -> bool:
         return False
     grid_lines = 0
     grid_count = 0
+    child_blocks: list[str] = []
     for ent in blk:
+        et = ent.dxftype()
         ly = ent.dxf.layer
         if is_grid_line_layer(ly):
             grid_lines += 1
             grid_count += 1
         elif is_grid_bubble_layer(ly):
             grid_count += 1
+        elif et == "INSERT" and _depth < _max_depth:
+            sub_name = str(ent.dxf.get("name", "") or "")
+            if sub_name and sub_name != block_name:
+                child_blocks.append(sub_name)
         if grid_lines >= 1 and grid_count >= 3:
             cache[block_name] = True
             return True
+    if _depth < _max_depth:
+        # 防止互递归环：先占位 False
+        cache[block_name] = False
+        for sub_name in child_blocks:
+            if block_contains_grid(doc, sub_name, cache, _depth + 1, _max_depth):
+                cache[block_name] = True
+                return True
     cache[block_name] = False
     return False
 
 
-def iter_grid_entities(doc, max_depth: int = 2) -> Iterator:
+def iter_grid_entities(doc, max_depth: int = 3) -> Iterator:
     """
     安全遍历模型空间及轴网块内部的虚拟实体。
 
@@ -200,6 +233,130 @@ def iter_grid_entities(doc, max_depth: int = 2) -> Iterator:
     return iter(flattened)
 
 
+def _clean_handle_token(val) -> str | None:
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s or s.lower() in {"none", "null"}:
+        return None
+    return s
+
+
+def _resolve_virtual_handle(ent, insert_path: tuple[str, ...] = ()) -> str | None:
+    """从虚拟图元自身、源块图元（source_of_copy）、父级块引用或 insert_path 解析真实 DXF 句柄。"""
+    cached_h = _clean_handle_token(getattr(ent, "_cad2bim_resolved_handle", None))
+    if cached_h is not None:
+        return cached_h
+    dxf_obj = getattr(ent, "dxf", None)
+    if dxf_obj is not None:
+        raw_h = _clean_handle_token(dxf_obj.get("handle", None))
+        if raw_h is not None:
+            return raw_h
+    cur = getattr(ent, "source_of_copy", None)
+    for _ in range(8):
+        if cur is None:
+            break
+        ch = _clean_handle_token(getattr(cur, "_cad2bim_resolved_handle", None))
+        if ch is not None:
+            return ch
+        cdxf = getattr(cur, "dxf", None)
+        if cdxf is not None:
+            sh = _clean_handle_token(cdxf.get("handle", None))
+            if sh is not None:
+                return sh
+        cur = getattr(cur, "source_of_copy", None)
+    blk_ref = getattr(ent, "source_block_reference", None)
+    if blk_ref is not None:
+        bh = _clean_handle_token(getattr(blk_ref, "_cad2bim_resolved_handle", None))
+        if bh is not None:
+            return bh
+        bdxf = getattr(blk_ref, "dxf", None)
+        if bdxf is not None:
+            bh = _clean_handle_token(bdxf.get("handle", None))
+            if bh is not None:
+                return bh
+        bsrc = getattr(blk_ref, "source_of_copy", None)
+        if bsrc is not None:
+            bsdxf = getattr(bsrc, "dxf", None)
+            if bsdxf is not None:
+                bh = _clean_handle_token(bsdxf.get("handle", None))
+                if bh is not None:
+                    return bh
+    for ph in reversed(getattr(ent, "_cad2bim_insert_path", None) or ()):
+        tok = _clean_handle_token(ph)
+        if tok is not None:
+            return tok
+    for ph in reversed(insert_path or ()):
+        tok = _clean_handle_token(ph)
+        if tok is not None:
+            return tok
+    return None
+
+
+def resolve_entity_handle_and_path(
+    ent,
+    insert_path: tuple[str, ...] = (),
+) -> tuple[str | None, list[str]]:
+    """
+    统一解析普通图元或嵌套块虚拟图元的有效 DXF 句柄与父级 INSERT 路径。
+
+    查找优先级：
+    `_cad2bim_resolved_handle` -> `ent.dxf.get("handle")` -> `_resolve_virtual_handle(ent, eff_path)`。
+    """
+    stored = [
+        tok
+        for tok in (_clean_handle_token(p) for p in (getattr(ent, "_cad2bim_insert_path", None) or ()))
+        if tok is not None
+    ]
+    passed = [tok for tok in (_clean_handle_token(p) for p in (insert_path or ())) if tok is not None]
+    if passed and stored:
+        if stored[: len(passed)] == passed:
+            eff_path = list(stored)
+        elif passed[: len(stored)] == stored:
+            eff_path = list(passed)
+        else:
+            eff_path = list(passed) + [p for p in stored if p not in passed]
+    else:
+        eff_path = list(passed or stored)
+
+    if not eff_path:
+        blk_ref = getattr(ent, "source_block_reference", None)
+        if blk_ref is not None:
+            bh = _clean_handle_token(getattr(blk_ref, "_cad2bim_resolved_handle", None))
+            if bh is None:
+                bdxf = getattr(blk_ref, "dxf", None)
+                if bdxf is not None:
+                    bh = _clean_handle_token(bdxf.get("handle", None))
+            if bh is not None:
+                eff_path = [bh]
+
+    resolved_h = _clean_handle_token(getattr(ent, "_cad2bim_resolved_handle", None))
+    if resolved_h is None:
+        dxf_obj = getattr(ent, "dxf", None)
+        if dxf_obj is not None:
+            resolved_h = _clean_handle_token(dxf_obj.get("handle", None))
+    if resolved_h is None:
+        resolved_h = _resolve_virtual_handle(ent, tuple(eff_path))
+    return resolved_h, eff_path
+
+
+def get_effective_handle(
+    ent,
+    fallback_handles: tuple[str, ...] | list[str] = (),
+) -> str | None:
+    """
+    获取图元有效句柄；若图元本身与虚拟块溯源链均无有效句柄，则回退取 `fallback_handles` 中首个非空句柄。
+    """
+    resolved_h, _ = resolve_entity_handle_and_path(ent)
+    if resolved_h is not None:
+        return resolved_h
+    for fh in fallback_handles or ():
+        tok = _clean_handle_token(fh)
+        if tok is not None:
+            return tok
+    return None
+
+
 def iter_filtered_entities(
     doc,
     layer_pred,
@@ -245,24 +402,24 @@ def iter_filtered_entities(
         cache[key] = False
         return False
 
-    def _resolve_virtual_handle(ent, insert_path: tuple[str, ...]) -> str | None:
-        raw_h = ent.dxf.get("handle", None)
-        if raw_h is not None and str(raw_h).strip():
-            return str(raw_h).strip()
-        src = getattr(ent, "source_of_copy", None)
-        if src is not None:
-            sh = src.dxf.get("handle", None)
-            if sh is not None and str(sh).strip():
-                return str(sh).strip()
-        blk_ref = getattr(ent, "source_block_reference", None)
-        if blk_ref is not None:
-            bh = blk_ref.dxf.get("handle", None)
-            if bh is not None and str(bh).strip():
-                return str(bh).strip()
-        for ph in reversed(insert_path):
-            if ph:
-                return ph
-        return None
+    def _attach_virtual_provenance(ent, insert_path: tuple[str, ...]) -> str | None:
+        resolved_h, eff_path = resolve_entity_handle_and_path(ent, insert_path)
+        if resolved_h is not None:
+            try:
+                setattr(ent, "_cad2bim_resolved_handle", resolved_h)
+            except Exception:
+                pass
+            if ent.dxf.get("handle", None) is None:
+                try:
+                    ent.dxf.handle = resolved_h
+                except Exception:
+                    pass
+        if eff_path:
+            try:
+                setattr(ent, "_cad2bim_insert_path", eff_path)
+            except Exception:
+                pass
+        return resolved_h
 
     def _walk(entities, depth: int, inherited_layer: str | None = None, insert_path: tuple[str, ...] = ()) -> Iterator:
         for ent in entities:
@@ -270,6 +427,10 @@ def iter_filtered_entities(
             ent_ly = ent.dxf.layer
             eff_ly = inherited_layer if (inherited_layer and ent_ly == "0") else ent_ly
             if et == "INSERT":
+                if depth > 0:
+                    ins_tok = _attach_virtual_provenance(ent, insert_path)
+                else:
+                    ins_tok = _clean_handle_token(ent.dxf.get("handle", None))
                 if layer_pred(eff_ly):
                     yield ent
                 if depth < max_depth:
@@ -279,9 +440,11 @@ def iter_filtered_entities(
                             children = list(ent.virtual_entities())
                         except Exception:
                             continue
-                        ins_h = ent.dxf.get("handle", None)
-                        ins_tok = str(ins_h).strip() if ins_h is not None and str(ins_h).strip() else ""
-                        next_path = (*insert_path, ins_tok) if ins_tok else insert_path
+                        next_path = (
+                            (*insert_path, ins_tok)
+                            if (ins_tok and (not insert_path or insert_path[-1] != ins_tok))
+                            else insert_path
+                        )
                         yield from _walk(children, depth + 1, eff_ly, next_path)
             else:
                 if layer_pred(eff_ly):
@@ -291,17 +454,7 @@ def iter_filtered_entities(
                                 ent.dxf.layer = eff_ly
                             except Exception:
                                 pass
-                        resolved_h = _resolve_virtual_handle(ent, insert_path)
-                        if resolved_h is not None and ent.dxf.get("handle", None) is None:
-                            try:
-                                ent.dxf.handle = resolved_h
-                            except Exception:
-                                pass
-                        if insert_path:
-                            try:
-                                setattr(ent, "_cad2bim_insert_path", [h for h in insert_path if h])
-                            except Exception:
-                                pass
+                        _attach_virtual_provenance(ent, insert_path)
                     yield ent
 
     yield from _walk(doc.modelspace(), 0, None, ())

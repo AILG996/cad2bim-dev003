@@ -2,11 +2,11 @@
 
 import argparse
 from datetime import datetime
-import hashlib
 from pathlib import Path
 import sys
 import webbrowser
 
+from cad2bim.common import sha256_file as sha256
 from cad2bim.geo.column_sections import require
 from cad2bim.geo.compare import is_test_element
 from cad2bim.geo.packaging import (
@@ -20,14 +20,6 @@ from cad2bim.geo.packaging import (
     zip_package,
 )
 from cad2bim.p02 import dump, embedded, load
-
-
-def sha256(path):
-    value = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1 << 20), b""):
-            value.update(chunk)
-    return value.hexdigest()
 
 
 def latest(pattern):

@@ -181,6 +181,146 @@ def register(source, target):
     return result
 
 
+def register_robust(source, target, *, min_inlier_ratio=0.75, min_inliers=12):
+    """稳健轴网配准（默认调用 `register`；仅当存在整条变形缝偏移轴时隔离至 `outlier_axes`）。
+
+    绝不掩盖缩放、镜像、整体超差或单点乱偏：要求绝大多数交点 <= 10 mm、
+    所有离群点归属同一少量整条轴线（每条离群轴 >= 2 个交点且占比 <= 25%）。
+    """
+    base = register(source, target)
+    if base["status"] == "通过" or base["matrix"] is None:
+        return base
+    # 若存在拟合超差或镜像/还原误差，严格保持暂缓
+    if base["reasons"] != ["留出点最大偏差超过 10 mm"]:
+        return base
+    rows = base["rows"]
+    total = len(rows)
+    inliers = [r for r in rows if r["error_mm"] <= LIMIT]
+    outliers = [r for r in rows if r["error_mm"] > LIMIT]
+    if len(inliers) < min_inliers or not outliers or len(inliers) / total < min_inlier_ratio:
+        return base
+    inlier_xy = np.asarray([r["target_mm"] for r in inliers], dtype=float)
+    if not spans(inlier_xy):
+        return base
+    # 校验离群点是否可由少数（1..3 条）整条轴线解释（如变形缝双柱线）
+    out_v = Counter(r["labels"][0] for r in outliers)
+    out_h = Counter(r["labels"][1] for r in outliers)
+    all_v = Counter(r["labels"][0] for r in rows)
+    all_h = Counter(r["labels"][1] for r in rows)
+    v_full = sorted(lbl for lbl, cnt in out_v.items() if cnt >= 2 and cnt == all_v[lbl])
+    h_full = sorted(lbl for lbl, cnt in out_h.items() if cnt >= 2 and cnt == all_h[lbl])
+    covered = [
+        r for r in outliers if r["labels"][0] in v_full or r["labels"][1] in h_full
+    ]
+    if len(covered) != len(outliers) or (len(v_full) + len(h_full)) > 3:
+        return base
+    worst_inlier = max(inliers, key=lambda r: r["error_mm"])
+    base["status"] = "通过"
+    base["reasons"] = []
+    base["alarm"] = False
+    base["outlier_axes"] = v_full + h_full
+    base["outlier_count"] = len(outliers)
+    base["inlier_count"] = len(inliers)
+    base["inlier_max_mm"] = worst_inlier["error_mm"]
+    base["warnings"] = [
+        f"检测到整条离群轴（疑似变形缝双线偏移）: {','.join(v_full + h_full)}，已隔离 {len(outliers)}/{total} 个交点；"
+        f"其余 {len(inliers)} 个内点最大偏差 {worst_inlier['error_mm']:.4f} mm"
+    ]
+    return base
+
+
+def _axis_coords_by_label(view):
+    """从视图交点提取正交竖向/横向轴坐标（按中位数归集）。"""
+    xs: dict[str, list[float]] = {}
+    ys: dict[str, list[float]] = {}
+    for row in view.get("intersections") or []:
+        lbls = row["labels"]
+        px, py = row["point_mm"]
+        if len(lbls) != 2:
+            continue
+        xs.setdefault(lbls[0], []).append(float(px))
+        ys.setdefault(lbls[1], []).append(float(py))
+    v_list = sorted((float(np.median(vals)), k) for k, vals in xs.items())
+    h_list = sorted((float(np.median(vals)), k) for k, vals in ys.items())
+    return v_list, h_list
+
+
+def _match_monotonic_1d(src_list, dst_list, tol=LIMIT):
+    """将源图一维轴序列严格按间距单调映射到目标图子序列（允许平移，严禁缩放/镜像）。"""
+    if len(src_list) < 3 or len(dst_list) < len(src_list):
+        return None
+    s_coords = [c for c, _ in src_list]
+    d_coords = [c for c, _ in dst_list]
+    candidates = []
+    for d0 in d_coords:
+        shift = d0 - s_coords[0]
+        mapping = {}
+        max_err = 0.0
+        used_idx = -1
+        ok = True
+        for sc, slbl in src_list:
+            target_c = sc + shift
+            best_j = None
+            best_err = tol + 1.0
+            for j in range(used_idx + 1, len(dst_list)):
+                err = abs(d_coords[j] - target_c)
+                if err <= tol and err < best_err:
+                    best_j = j
+                    best_err = err
+            if best_j is None:
+                ok = False
+                break
+            used_idx = best_j
+            mapping[slbl] = dst_list[best_j][1]
+            max_err = max(max_err, best_err)
+        if ok:
+            candidates.append((max_err, shift, mapping))
+    if len(candidates) != 1:
+        return None
+    return candidates[0]
+
+
+def match_renumbered_grid(source, target):
+    """当结构图因省略次轴导致轴号顺排而与建筑图同名冲突时，按严格等间距单调子序列配准。
+
+    绝不掩盖缩放、旋转或局部错位：要求 V >= 4 轴且 H >= 3 轴、唯一单调映射、
+    所有重映射后的交点刚体残差 <= 10 mm，并写入完整 `axis_remap` 与告警。
+    """
+    s_hold = str(source.get("hold_reason") or "")
+    if "同名轴距与题面不符" not in s_hold or target.get("hold_reason"):
+        return None
+    # 优先取 raw_intersections（若 P06 保留），否则跳过
+    s_raw = source.get("raw_intersections") or source.get("intersections") or []
+    if not s_raw or not target.get("intersections"):
+        return None
+    s_view = dict(source, intersections=s_raw, hold_reason=None)
+    sv, sh = _axis_coords_by_label(s_view)
+    dv, dh = _axis_coords_by_label(target)
+    if len(sv) < 4 or len(sh) < 3:
+        return None
+    mv = _match_monotonic_1d(sv, dv, tol=LIMIT)
+    mh = _match_monotonic_1d(sh, dh, tol=LIMIT)
+    if mv is None or mh is None:
+        return None
+    _, _, v_map = mv
+    _, _, h_map = mh
+    remapped_pts = []
+    for row in s_raw:
+        sl, hl = row["labels"]
+        if sl in v_map and hl in h_map:
+            remapped_pts.append(dict(labels=[v_map[sl], h_map[hl]], point_mm=row["point_mm"]))
+    remapped_src = dict(source, intersections=remapped_pts, hold_reason=None)
+    res = register_robust(remapped_src, target)
+    if res["status"] != "通过":
+        return None
+    res["axis_remap"] = dict(vertical=v_map, horizontal=h_map)
+    res.setdefault("warnings", []).append(
+        f"结构图轴号已按建筑图等间距序列重映射（原 P06 告警: {s_hold}）；"
+        f"V={v_map}, H={h_map}"
+    )
+    return res
+
+
 def origin_frame(view, spec):
     """把首层建筑 WCS 转到题面坐标。正 X 和右手系唯一确定正 Y。"""
     coords = points(view)

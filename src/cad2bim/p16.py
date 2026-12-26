@@ -2,25 +2,17 @@
 
 import argparse
 from datetime import datetime
-import hashlib
 import json
 from pathlib import Path
 import sys
 import webbrowser
 
+from cad2bim.common import sha256_file as sha256
 from cad2bim.geo.column_sections import one, require
 from cad2bim.geo.framing_sources import DrawingSet
 from cad2bim.geo.openings import build, block_record, demos, parse_schedule
 from cad2bim.p02 import dump, embedded, load
 from cad2bim.p15 import delivery, read_pairs
-
-
-def sha256(path):
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def read_handoff(p15):
@@ -40,7 +32,7 @@ def read_handoff(p15):
     return report, wall, gaps["gaps"], {row["id"]: row for row in walls["segments"]}
 
 
-def process(p15, root=Path("artifacts"), *, allow_xy_only=False):
+def process(p15, root=Path("artifacts"), *, allow_xy_only=False, allow_adapted_enclosure=False):
     p15 = p15.resolve()
     p15_report, p14_wall, gaps, walls = read_handoff(p15)
     p14 = Path(p15_report["p14"]).resolve()
@@ -66,8 +58,9 @@ def process(p15, root=Path("artifacts"), *, allow_xy_only=False):
     p04 = ds.roots["p04"] / "architecture"
     flat = load(p04 / "flat_geometry.json")
     instances = load(p04 / "expanded_inserts.json")["instances"]
-    schedule = parse_schedule(flat)
-    require(schedule["note"] is not None, "缺少门窗编号说明")
+    schedule = parse_schedule(flat, allow_short_codes=allow_adapted_enclosure)
+    if not allow_adapted_enclosure:
+        require(schedule["note"] is not None, "缺少门窗编号说明")
     view = ds.fr["views"][pair["architecture"]]["bbox_mm"]
     matrix = pair["arch_to_global"]
     blocks = [
@@ -78,9 +71,11 @@ def process(p15, root=Path("artifacts"), *, allow_xy_only=False):
     raw_blocks = [
         item
         for item in instances
-        if item["name"].startswith(("$DorLib2D", "$WINLIB2D"))
+        if item["name"].startswith(("$DorLib2D", "$WINLIB2D", "$TCHSYS$WIN2D", "$TCHSYS$DOOR2D", "$TCHSYS$APDOOR2D"))
+        or (allow_adapted_enclosure and any(k in item["name"] for k in ("门", "窗")))
     ]
-    require(blocks, "没有可用的门窗块")
+    if not allow_adapted_enclosure:
+        require(blocks, "没有可用的门窗块")
     storey_z = ds.floor["arch_finish_z_mm"]
     require(storey_z is not None, "建筑完成面标高未就绪")
     openings, summary = build(gaps, blocks, schedule, storey_z, walls)

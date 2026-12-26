@@ -127,7 +127,14 @@ def p07_check(path, cid, *, allow_base_columns=False):
                     and n.get("source", {}).get("title", "").startswith("基顶")
                     and n.get("mm") == e["z_bottom_mm"]
                 ]
-                if not base_notes:
+                base_src = prov.get("base_level_source")
+                has_verified_note = (
+                    isinstance(base_src, dict)
+                    and bool(base_src.get("id"))
+                    and "基顶" in str(base_src.get("text") or "")
+                    and base_src.get("mm") == e["z_bottom_mm"]
+                )
+                if not base_notes and not has_verified_note:
                     return [problem("z_bottom_mm", "p07_z", "F1 柱底标高未获基顶附注支持")]
                 return []
             return [problem("storey_id", "p07_z", "P07 本层两套标高尚未核齐")]

@@ -24,7 +24,7 @@ RULES = dict(
     parallel_sine=1e-8,
     spacing_mm=10,
 )
-LABEL = re.compile(r"(?:[1-9]\d?|[A-Z]{1,2})(?:[']|[-/](?:[1-9]\d?|[A-Z]{1,2}))?")
+LABEL = re.compile(r"(?:[1-9]\d?|[A-Z]{1,2})(?:[']|[-/](?:0[1-9A-Z]\d?|[1-9]\d?|[A-Z]{1,2}))?")
 NOTE = re.compile("TEXT|NOTE|IDEN|DIM|LEAD|ANNO|标注|引线|轴号|轴标|文字|尺寸|轴圈|起止", re.I)
 NON_GRID = re.compile(r"WALL|柱|墙|DOOR|窗|家具|FURN|BEAM|梁|COLUMN|PIPE|HATCH", re.I)
 SYMBOL = re.compile("GRID|AXIS|DOTE|轴", re.I)
@@ -385,10 +385,58 @@ def bind(axes, bubbles, links, bounds):
         label = found[0]["label"]
         axis.update(label=label, status="已绑定", reason="两端同号" if len(ends) == 2 else "单端有据")
         named[label].append(axis)
-    for items in named.values():
-        if len(items) > 1:
-            for axis in items:
-                axis.update(label=None, status="待核", reason="同名对应多条不同轴")
+    merged_drop: set[int] = set()
+    for label, items in list(named.items()):
+        if len(items) <= 1:
+            continue
+        # 若同名多段彼此严格共线（垂直偏移 <= collinear_mm，如建筑中段留白超过 gap_mm 的同轴两端短线），合并为同一轴
+        dirs = {a["direction"] for a in items}
+        if len(dirs) == 1 and next(iter(dirs)) in ("横", "竖"):
+            axis_idx = 0 if next(iter(dirs)) == "竖" else 1
+            coords = [0.5 * (a["a_mm"][axis_idx] + a["b_mm"][axis_idx]) for a in items]
+            if max(coords) - min(coords) <= RULES["collinear_mm"]:
+                keep = items[0]
+                along_idx = 1 - axis_idx
+                all_pts = [p for a in items for p in (a["a_mm"], a["b_mm"])]
+                p_lo = min(all_pts, key=lambda p: p[along_idx])
+                p_hi = max(all_pts, key=lambda p: p[along_idx])
+                keep["a_mm"] = list(p_lo)
+                keep["b_mm"] = list(p_hi)
+                seen_keys = {p["key"] for p in keep["pieces"]}
+                for other in items[1:]:
+                    for pc in other["pieces"]:
+                        if pc["key"] not in seen_keys:
+                            keep["pieces"].append(pc)
+                            seen_keys.add(pc["key"])
+                    for bid in other["bubble_ids"]:
+                        if bid not in keep["bubble_ids"]:
+                            keep["bubble_ids"].append(bid)
+                        byid[bid]["axis_id"] = keep["id"]
+                    merged_drop.add(id(other))
+                keep["reason"] = "共线分段同号"
+                named[label] = [keep]
+                continue
+        # 若非共线同名多轴中，恰有 1 条为跨图主轴（两端有号、且长度 >= 2x 其余单端缩略图短线），仅保留主轴并将短线标为缩略图重复
+        def _axis_len(ax):
+            return math.dist(ax["a_mm"], ax["b_mm"])
+
+        def _is_two_ended(ax):
+            bs = [byid[k] for k in ax["bubble_ids"] if byid[k]["label"] == label]
+            return len({min(("a_mm", "b_mm"), key=lambda k: math.dist(ax[k], b["center_mm"])) for b in bs}) >= 2
+
+        primary = [a for a in items if _is_two_ended(a)]
+        if len(primary) == 1:
+            p_len = _axis_len(primary[0])
+            others = [a for a in items if a is not primary[0]]
+            if others and all(p_len >= 2.0 * _axis_len(o) for o in others):
+                for o in others:
+                    o.update(label=None, status="待核", reason="缩略图重复轴号")
+                named[label] = [primary[0]]
+                continue
+        for axis in items:
+            axis.update(label=None, status="待核", reason="同名对应多条不同轴")
+    if merged_drop:
+        axes[:] = [a for a in axes if id(a) not in merged_drop]
 
 
 def crossing(g, h):
@@ -484,13 +532,19 @@ def solve(view, segments, leaders, circles, texts):
     for lead in leaders:
         if math.dist(lead["points_mm"][0], lead["points_mm"][-1]) < RULES["min_segment_mm"]:
             tick_counts[lead["layer"]] += 1
+    long_by_layer: dict[str, int] = defaultdict(int)
+    for s in segments:
+        if math.dist(s["a_mm"], s["b_mm"]) >= RULES["min_axis_mm"]:
+            long_by_layer[s["layer"]] += 1
     clipped = []
     for s in segments:
-        # 有些 AXIS 层画的是尺寸串和引线，轴实体另在 DOTE 或 GRID 层。
-        if not s["dotted"] and (
-            tick_counts[s["layer"]] >= 6
-            or (s["layer"] in symbol_layers and any(a["layer"] != s["layer"] for a in segments))
-        ):
+        lay = s["layer"]
+        other_long = sum(n for k, n in long_by_layer.items() if k != lay)
+        own_long = long_by_layer[lay]
+        # 有些 AXIS 层画的是尺寸串和引线，轴实体另在 DOTE 或 GRID 层；但若他层仅 1–2 条杂线，不得误删整套 AXIS 轴网。
+        drop_as_ticks = tick_counts[lay] >= 6 and other_long >= 1 and own_long < 6
+        drop_as_symbol_layer = lay in symbol_layers and other_long >= 1 and other_long >= own_long
+        if not s["dotted"] and (drop_as_ticks or drop_as_symbol_layer):
             continue
         part = clip(s["a_mm"], s["b_mm"], view["bbox_mm"])
         if part and math.dist(*part) >= RULES["min_segment_mm"]:

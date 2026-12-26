@@ -123,10 +123,17 @@ def check_roof(item, ref, obj):
         "屋面回读投影不符",
     )
     (x, y), (u, v) = item["provenance"]["eave_mm"]
-    require(x == u or y == v, "仅支持正交檐边")
+    ex, ey = u - x, v - y
+    elen = (ex * ex + ey * ey) ** 0.5
+    require(elen > 1e-6, "檐边长度为零")
     residual = []
     for a, b, z in vertices:
-        run = abs(a - x) if x == u else abs(b - y)
+        if x == u:
+            run = abs(a - x)
+        elif y == v:
+            run = abs(b - y)
+        else:
+            run = abs(ey * (a - x) - ex * (b - y)) / elen
         bottom = ref["min_mm"][2] + run * item["provenance"]["slope"]
         residual.append(min(abs(z - bottom), abs(z - bottom - item["thickness_mm"])))
     require(max(residual) < 0.01, "实测坡向或板厚错误")
@@ -228,18 +235,27 @@ def render(run, summary):
     )
 
 
-def process(p11, root=Path("artifacts")):
+def process(p11, root=Path("artifacts"), *, include_demos=False, allow_missing=False):
     p11 = p11.resolve()
     ds, cols = inputs(p11)
     doc = ezdxf.readfile(ds.dxf)
-    batches = dict(
-        raft=raft(ds, cols, doc),
-        roof=pitched(ds, doc),
-        steps=steps_demo(),
-        gable=gable_demo(),
-    )
+    batches = {}
+    skipped = {}
+    for key, fn in (("raft", lambda: raft(ds, cols, doc)), ("roof", lambda: pitched(ds, doc))):
+        try:
+            batches[key] = fn()
+        except ValueError as exc:
+            if not allow_missing:
+                raise
+            skipped[key] = str(exc)
+    if include_demos:
+        batches["steps"] = steps_demo()
+        batches["gable"] = gable_demo()
     run = (
-        root.resolve() / "p13" / "sample" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        root.resolve()
+        / "p13"
+        / ds.key.split(":")[0]
+        / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     )
     require(
         run.resolve() == run
@@ -250,8 +266,10 @@ def process(p11, root=Path("artifacts")):
         "输出与来源冲突",
     )
     run.mkdir(parents=True)
-    with ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) as worker:
-        groups = {k: deliver(run / k, v, run, worker) for k, v in batches.items()}
+    groups = {}
+    if batches:
+        with ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) as worker:
+            groups = {k: deliver(run / k, v, run, worker) for k, v in batches.items()}
     summary = dict(
         version="P13.1",
         run_id=run.name,
@@ -261,6 +279,8 @@ def process(p11, root=Path("artifacts")):
         unit="mm",
         hashes=ds.hashes,
         groups=groups,
+        skipped_groups=skipped,
+        demos_included=bool(include_demos),
         ok=True,
     )
     render(run, summary)

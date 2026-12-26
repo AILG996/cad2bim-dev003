@@ -670,13 +670,21 @@ def build(walls, openings, bands, dedupe_rows, stairs, rails, levels, *, structu
                 provenance=dict(source="P18"),
             )
         )
+    stair_storey_by_id = {s["stair_id"]: s["upper_storey"] for s in stairs}
     for rail in rails:
+        rid = rail["rail_id"]
+        parent_sid = rid.split("-")[0] if rid.startswith("ST") else None
+        r_storey = (
+            rail.get("storey_id")
+            or (stair_storey_by_id.get(parent_sid) if parent_sid else None)
+            or ("F3" if rid.startswith("ST02") else "F2")
+        )
         components.append(
             dict(
-                component_id=rail["rail_id"],
+                component_id=rid,
                 category="railing",
-                storey_id="F3" if rail["rail_id"].startswith("ST02") else "F2",
-                parent_id=rail["rail_id"].split("-")[0] if rail["rail_id"].startswith("ST") else None,
+                storey_id=r_storey,
+                parent_id=parent_sid,
                 kind=rail["kind"],
                 path=rail["path"],
                 height_mm=rail["height_mm"],

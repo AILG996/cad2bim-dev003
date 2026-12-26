@@ -27,6 +27,7 @@ from cad2bim.geo.grid_aligner import (
 )
 from cad2bim.views.dxf_utils import (
     decode_dxf_escapes,
+    decode_layer_name,
     get_text_anchor_xy,
     get_text_content,
     is_grid_bubble_layer,
@@ -50,7 +51,7 @@ SLAB_THICK_RE = re.compile(r"(?:板厚|[hH]\s*=)\s*(\d{2,3})\b")
 RAFT_THICK_RE = re.compile(r"筏板(?:厚|厚度)[^\d\n]{0,6}(\d{3,4})\s*(?:mm|MM)?")
 ELEV_NUM_RE = re.compile(r"标高\s*(-?\d+\.\d{2,3})")
 ELEV_LIST_RE = re.compile(r"标高\s*(-?\d+\.\d{2,3}(?:\s*[、,，/及和]\s*-?\d+\.\d{2,3})*)")
-STANDALONE_TITLE_ELEV_RE = re.compile(r"(?<![~～\d])(-?\d+\.\d{2,3})\s*[mM米]?(?=\s*(?:处|梁|系梁|结构|屋面|楼板|板|$))")
+STANDALONE_TITLE_ELEV_RE = re.compile(r"(?<![~～\d])(-?\d+\.\d{2,3})\s*[mM米]?(?=\s*(?:处|梁|系梁|结构|屋面|楼板|板|[XYxy]向|$))")
 GROUND_BEAM_ELEV_RE = re.compile(r"(?:地梁|基础梁)[^\n]{0,12}?(-?\d+\.\d{2,3})\s*[mM米]?")
 SCALE_ONLY_RE = re.compile(r"^1:\d+$")
 FOUND_Z_INLINE_RE = re.compile(
@@ -67,38 +68,43 @@ F_CODE_RANGE_RE = re.compile(r"(?<![A-Za-z0-9])F?\s*([1-9]\d?)\s*[~～至\-—�
 F_CODE_SINGLE_RE = re.compile(r"(?<![A-Za-z0-9])(?:F\s*([1-9]\d?)|([1-9]\d?)\s*F)(?![A-Za-z0-9])", re.IGNORECASE)
 LOOSE_TITLE_RE = re.compile(
     r"(?:结构梁配筋图|梁配筋图|梁结构平面图|墙柱结构平面图|柱平面图|柱配筋平面图|基础平面布置图|基础平面图"
-    r"|结构平面布置及板配筋图|结构平面布置及板配筋|结构平面布置图|板配筋图|梁平法施工图|柱平面布置图)"
+    r"|结构平面布置及板配筋图|结构平面布置及板配筋|结构平面布置图|板配筋图|梁平法施工图|柱平面布置图"
+    r"|板平法施工图|梁平面图|板平面图|墙[、与和]?柱平法施工图|柱平法施工图|柱定位图|突出屋面平法施工图"
+    r"|空心板结构施工图|空心板平面(?:布置)?图|楼板结构平面图|屋面板结构平面图)"
 )
 
 
 def _is_beam_layer(layer_name: str) -> bool:
-    u = layer_name.upper()
+    dec = decode_layer_name(layer_name)
+    u = dec.upper()
     if any(s in u for s in ("TEXT", "DIM", "REIN", "HOOP", "HANGER", "DDET", "LOCAL", "MASS", "LABEL")):
         return False
-    if any(s in layer_name for s in ("标注", "箍筋", "文字", "编号", "引线", "说明")):
+    if any(s in dec for s in ("标注", "箍筋", "文字", "编号", "引线", "说明")):
         return False
-    return ("BEAM" in u) or ("梁" in layer_name)
+    return ("BEAM" in u) or ("梁" in dec)
 
 
 def _is_col_layer(layer_name: str) -> bool:
-    u = layer_name.upper()
+    dec = decode_layer_name(layer_name)
+    u = dec.upper()
     if any(s in u for s in ("TEXT", "DIM", "REIN", "HOOP", "MAINBAR", "FOCUS", "LOCAL", "PATT")):
         return False
-    if any(s in layer_name for s in ("标注", "箍筋", "纵筋", "文字", "表", "说明")):
+    if any(s in dec for s in ("标注", "箍筋", "纵筋", "文字", "表", "说明")):
         return False
     if u in ("S_CL", "S-CL", "CL") or u.endswith(("_CL", "-CL")):
         return True
-    return ("COL" in u) or ("柱" in layer_name)
+    return ("COL" in u) or ("柱" in dec)
 
 
 def _is_found_layer(layer_name: str) -> bool:
-    u = layer_name.upper()
+    dec = decode_layer_name(layer_name)
+    u = dec.upper()
     if any(s in u for s in ("TEXT", "DIM", "REIN", "LABEL", "HATCH")):
         return False
-    if any(s in layer_name for s in ("文字", "标注", "说明", "填充")):
+    if any(s in dec for s in ("文字", "标注", "说明", "填充")):
         return False
-    return any(k in u for k in ("FOUN", "FOOT", "PILE", "CTSLAB")) or any(
-        k in layer_name for k in ("基础", "承台", "独基")
+    return any(k in u for k in ("FOUN", "FOOT", "PILE", "CTSLAB", "BASE-JZ", "BASE-DJ", "BASE-CT")) or any(
+        k in dec for k in ("基础", "承台", "独基")
     )
 
 
@@ -126,7 +132,7 @@ def _token_to_elev_mm(tok: str, arch_storeys: list[dict]) -> float | None:
         return by_id.get("B1", by_id.get("F1", 0.0))
     if "闷顶" in t and "ATTIC" in by_id:
         return by_id["ATTIC"]
-    if any(k in t for k in ("屋面", "屋顶", "顶层")):
+    if any(k in t for k in ("屋面", "屋顶", "顶层", "柱顶")):
         return by_id.get("RF", by_id.get("ATTIC", max(by_id.values()) if by_id else None))
     m_s = SINGLE_STOREY_RE.search(t)
     if m_s:
@@ -144,12 +150,13 @@ def _infer_column_storey_range_and_z(title_texts: list[str], arch_storeys: list[
     if not sorted_s:
         return [], None
     for txt in title_texts:
-        if ("~" not in txt and "～" not in txt and "至" not in txt) or (
-            not any(k in txt for k in ("柱", "基顶", "板面", "竖向构件", "标高范围"))
+        if (
+            ("~" not in txt and "～" not in txt and "至" not in txt and not re.search(r"\d\.\d{2,3}\s*-\s*(?:\d|柱顶|屋面|屋顶)", txt))
+            or (not any(k in txt for k in ("柱", "基顶", "板面", "竖向构件", "标高范围")))
         ):
             continue
-        # 若整行是 "... 5.05~13.55m 柱结构平面图"，先抽出包含区间符号的片段
-        parts = re.split(r"[~～至]", txt, maxsplit=1)
+        # 若整行是 "... 5.05~13.55m 柱结构平面图" 或 "7.150-17.950柱图"，先抽出包含区间符号的片段
+        parts = re.split(r"[~～至]|(?<=\d)\s*-\s*(?=\d|柱顶|屋面|屋顶)", txt, maxsplit=1)
         if len(parts) != 2:
             continue
         left_part = parts[0]
@@ -302,6 +309,14 @@ def _infer_target_storeys_and_elevs(
             if cands:
                 return cands, None, {}
 
+    m_xy_rng = re.search(r"(?<![.\d])([1-9]\d?)\s*[~～至\-—到]\s*([1-9]\d?)\s*[XYxy]向", joined)
+    if m_xy_rng:
+        n1, n2 = int(m_xy_rng.group(1)), int(m_xy_rng.group(2))
+        if 1 <= n1 < n2 <= 99:
+            cands = [f"F{k}" for k in range(n1, n2 + 1) if f"F{k}" in arch_ids]
+            if cands:
+                return cands, None, {}
+
     m_frng = F_CODE_RANGE_RE.search(joined)
     if m_frng:
         n1, n2 = int(m_frng.group(1)), int(m_frng.group(2))
@@ -369,15 +384,29 @@ def _cluster_1d_tol(values: list[float], tol_mm: float = 10.0) -> list[float]:
     return [sum(c) / len(c) for c in out]
 
 
-_STAMP_LAYER_KEYS = ("FR-LINE", "TK", "TITLE", "TLBK")
-_LEFT_JOIN_SUFFIX_RE = re.compile(r"^(?:柱|系梁|梁|楼板|屋面板)结构平面图$")
-_LEFT_JOIN_PREFIX_RE = re.compile(
-    r"^(?:[+-]?\d{1,2}\.\d{1,3}\s*[mM米]|基础顶|(?:\d+\.\d+)?\s*[~～]\s*\d+\.\d+\s*[mM米]?)$"
+_STAMP_LAYER_KEYS = ("FR-LINE", "TK", "TITLE", "TLBK", "BZTK")
+_DIR_OR_STAMP_CN_KEYS = ("图签", "图纸目录", "目录")
+_LEFT_JOIN_SUFFIX_RE = re.compile(
+    r"^(?:柱|系梁|梁|楼板|屋面板)结构平面图$|^(?:层?(?:梁[、,，和与]?板[、,，和与]?柱|梁|板|墙[、,，和与]?柱|柱)(?:平法施工图|定位图|配筋图))$"
 )
-_MAIN_PLAN_TITLE_RE = re.compile(r"(?:平面图|配筋图|竖向构件|结构施工图|平面布置图)")
+_LEFT_JOIN_PREFIX_RE = re.compile(
+    r"^(?:[+-]?\d{1,2}\.\d{1,3}\s*[mM米]|基础顶|(?:\d+\.\d+)?\s*[~～]\s*\d+\.\d+\s*[mM米]?|[首一二三四五六七八九十\d]+(?:[~～至\-—到、,，][一二三四五六七八九十\d]+)*层?)$"
+)
+_MAIN_PLAN_TITLE_RE = re.compile(r"(?:平面图|配筋图|平法施工图|柱定位图|竖向构件|结构施工图|平面布置图)")
 _SPLIT_SKIP_TITLE_KW = ("目录", "说明", "详见", "参见", "楼梯", "大样", "节点", "图集", "索引")
 _NOTE_PREFIX_RE = re.compile(r"^\s*(?:\d+\s*(?:[.．](?!\d)|[、)）:：])|\(\d+\)|（\d+）|详)")
 _NOTE_PROSE_TOKENS = ("。", "，", "；", "：", "见", "本图", "按", "均", "施工", "制图规则", "《")
+
+
+def _is_stamp_or_directory_layer(layer: str) -> bool:
+    """判定是否为图签/图框标题栏/目录图层（自动解码 MIF 转义）。"""
+    dec = decode_layer_name(layer)
+    ly_u = dec.upper()
+    if any(k in dec for k in _DIR_OR_STAMP_CN_KEYS):
+        return True
+    if any(k in ly_u for k in ("BZTK", "TLBK", "PUB_TITLE")):
+        return True
+    return False
 
 
 def _in_title_stamp(tx: float, ty: float, layer: str, bbox: tuple[float, float, float, float]) -> bool:
@@ -386,8 +415,11 @@ def _in_title_stamp(tx: float, ty: float, layer: str, bbox: tuple[float, float, 
     w = max(x1 - x0, 1.0)
     h = max(y1 - y0, 1.0)
     rx, ry = (tx - x0) / w, (ty - y0) / h
-    ly_u = layer.upper()
-    is_stamp_ly = any(k in ly_u for k in _STAMP_LAYER_KEYS) or ("图框" in layer)
+    dec = decode_layer_name(layer)
+    ly_u = dec.upper()
+    if _is_stamp_or_directory_layer(layer):
+        return True
+    is_stamp_ly = any(k in ly_u for k in _STAMP_LAYER_KEYS) or ("图框" in dec)
     if rx > 0.845 and ry < 0.235:
         return True
     if rx < 0.09 and ry < 0.12 and is_stamp_ly:
@@ -485,7 +517,7 @@ def _split_multi_plan_sheet(
             continue
         deduped.append((tx, ty, title))
 
-    if not (2 <= len(deduped) <= 3):
+    if not (2 <= len(deduped) <= 4):
         return None
 
     xs = _cluster_1d_tol(v_grid_xs, tol_mm=10.0)
@@ -497,11 +529,35 @@ def _split_multi_plan_sheet(
             if mx == ox and my == oy:
                 continue
             if abs(oy - my) > 0.18 * h:
-                split = max(my, oy) - 2000.0
-                for low, high in zip(ys, ys[1:]):
-                    if min(my, oy) < low < split < high:
-                        split = min(max(my, oy) - 500.0, 0.5 * (low + high))
-                        break
+                lo_y, hi_y = min(my, oy), max(my, oy)
+                # 常规底标标题（图名位于各自轴网下方，ys[-1] > hi_y）：沿用 P05 优先定位包裹 hi_y - 2000 的轴网空隙；
+                # 仅当图名位于各自轴网上方（顶标，ys[-1] <= hi_y）时，定位包裹 lo_y + 2000 的轴网空隙。
+                if not ys or ys[-1] > hi_y:
+                    split = hi_y - 2000.0
+                    matched_gap = False
+                    for low, high in zip(ys, ys[1:]):
+                        if lo_y < low < split < high:
+                            split = min(hi_y - 500.0, 0.5 * (low + high))
+                            matched_gap = True
+                            break
+                    if not matched_gap:
+                        for low, high in zip(ys, ys[1:]):
+                            if lo_y < low < hi_y < high:
+                                split = min(hi_y - 500.0, max(low + 200.0, 0.5 * (low + high)))
+                                break
+                else:
+                    split = lo_y + 2000.0
+                    matched_gap = False
+                    for low, high in zip(ys, ys[1:]):
+                        if low < split < high < hi_y:
+                            split = max(lo_y + 500.0, 0.5 * (low + high))
+                            matched_gap = True
+                            break
+                    if not matched_gap:
+                        for low, high in zip(ys, ys[1:]):
+                            if low < lo_y < high < hi_y:
+                                split = max(lo_y + 500.0, min(high - 200.0, 0.5 * (low + high)))
+                                break
                 if my > oy:
                     sy0 = max(split, sy0)
                 else:
@@ -512,7 +568,7 @@ def _split_multi_plan_sheet(
                     (right - left, 0.5 * (left + right))
                     for left, right in zip(xs, xs[1:])
                     if min(mx, ox) < left < right < max(mx, ox)
-                    and abs(0.5 * (left + right) - mid) < 0.30 * abs(ox - mx)
+                    and abs(0.5 * (left + right) - mid) < 0.42 * abs(ox - mx)
                 ]
                 if gaps:
                     mid = max(gaps, key=lambda p: p[0])[1]
@@ -538,6 +594,67 @@ def _split_multi_plan_sheet(
             ):
                 return None
         sub_frames.append((sx0, sy0, sx1, sy1, f"{layer}#grid_split"))
+    return sub_frames if len(sub_frames) >= 2 else None
+
+
+def _split_frame_by_grid_clusters(
+    bbox: tuple[float, float, float, float],
+    layer: str,
+    v_grid_pts: list[tuple[float, float]],
+    h_grid_pts: list[tuple[float, float]],
+    grid_midpoints: list[tuple[float, float]],
+    grid_circles: list[tuple[float, float]],
+    cluster_radius_mm: float = 9000.0,
+) -> list[tuple[float, float, float, float, str]] | None:
+    """当共框图幅 P07 对齐失败且内部存在 ≥2 组空间分离轴网时，按轴网聚簇切分子框。"""
+    from collections import defaultdict, deque
+
+    x0, y0, x1, y1 = bbox
+    pts = [p for p in grid_midpoints if x0 <= p[0] <= x1 and y0 <= p[1] <= y1]
+    pts.extend(p for p in grid_circles if x0 <= p[0] <= x1 and y0 <= p[1] <= y1)
+    if len(pts) < 8:
+        return None
+    r2 = cluster_radius_mm * cluster_radius_mm
+    buckets: dict[tuple[int, int], list[int]] = defaultdict(list)
+    for i, (px, py) in enumerate(pts):
+        buckets[(int(px // cluster_radius_mm), int(py // cluster_radius_mm))].append(i)
+    vis = [False] * len(pts)
+    clusters: list[list[tuple[float, float]]] = []
+    for s in range(len(pts)):
+        if vis[s]:
+            continue
+        vis[s] = True
+        q = deque([s])
+        cl: list[tuple[float, float]] = []
+        while q:
+            cur = q.popleft()
+            cx, cy = pts[cur]
+            cl.append((cx, cy))
+            bx, by = int(cx // cluster_radius_mm), int(cy // cluster_radius_mm)
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for nb in buckets.get((bx + dx, by + dy), ()):
+                        if not vis[nb]:
+                            nx, ny = pts[nb]
+                            if (nx - cx) ** 2 + (ny - cy) ** 2 <= r2:
+                                vis[nb] = True
+                                q.append(nb)
+        if len(cl) >= 4:
+            clusters.append(cl)
+    if not (2 <= len(clusters) <= 4):
+        return None
+    sub_frames: list[tuple[float, float, float, float, str]] = []
+    for cl in clusters:
+        cxs = [p[0] for p in cl]
+        cys = [p[1] for p in cl]
+        sx0 = max(x0, min(cxs) - 5000.0)
+        sy0 = max(y0, min(cys) - 8000.0)
+        sx1 = min(x1, max(cxs) + 5000.0)
+        sy1 = min(y1, max(cys) + 5000.0)
+        sub_vxs = _cluster_1d_tol([vx for vx, vy in v_grid_pts if sx0 <= vx <= sx1 and sy0 <= vy <= sy1], tol_mm=10.0)
+        sub_hys = _cluster_1d_tol([hy for hx, hy in h_grid_pts if sx0 <= hx <= sx1 and sy0 <= hy <= sy1], tol_mm=10.0)
+        if len(sub_vxs) >= 2 and len(sub_hys) >= 2 and (sub_vxs[-1] - sub_vxs[0]) >= 4000.0 and (sub_hys[-1] - sub_hys[0]) >= 4000.0:
+            sub_frames.append((sx0, sy0, sx1, sy1, f"{layer}#post_split"))
     return sub_frames if len(sub_frames) >= 2 else None
 
 
@@ -993,11 +1110,333 @@ def extract_beam_struct_drop_mm(
     return 100.0 if hit_storeys >= 2 else 0.0
 
 
+_SLAB_SCOPE_EXCL_KWS = (
+    "管道井",
+    "管井",
+    "风井",
+    "垫层",
+    "平台板",
+    "PTB",
+    "PT1",
+    "楼梯",
+    "踏步",
+    "空调板",
+    "雨篷",
+    "雨棚",
+    "挑板",
+    "女儿墙",
+    "压顶",
+    "空心板",
+    "肋梁",
+    "筏板",
+)
+_SLAB_SUBCLAUSE_EXCL_KWS = (
+    "找平层",
+    "保护层",
+    "面层",
+)
+_SLAB_EXCL_CLAUSE_KWS = _SLAB_SCOPE_EXCL_KWS + _SLAB_SUBCLAUSE_EXCL_KWS
+_SUBLAYER_THK_STRIP_RE = re.compile(
+    r"(?:叠合层|现浇层|预制层|预制厚度|预制板厚|上翼缘(?:现浇层)?|下翼缘(?:现浇层)?|翼缘(?:现浇层)?)"
+    r"[^\d,，。；;\n]{0,8}(?:[hH]\s*=\s*|厚(?:度)?(?:均为|为|[:：=])?\s*)\d+(?:\.\d+)?\s*(?:mm|MM)?"
+)
+_EXPLICIT_DEFAULT_SLAB_RES = (
+    re.compile(
+        r"未注明(?:的)?(?:楼板|现浇(?:楼)?板|叠合板|板)(?:厚|厚度)?(?:均为(?:叠合板|现浇板)[，,]?)?"
+        r"(?:其)?(?:板厚|厚度)?(?:均为|为|[:：=])?\s*(?:[hH]\s*=\s*)?(\d{2,3})\s*(?:mm|MM)?"
+    ),
+    re.compile(
+        r"(?:楼板|现浇(?:楼)?板|叠合板)(?:的)?(?:板厚|厚度)(?:均为|为|[:：=])\s*(?:[hH]\s*=\s*)?(\d{2,3})\s*(?:mm|MM)?"
+    ),
+    re.compile(
+        r"其板厚(?:均为|为|[:：=])\s*(?:[hH]\s*=\s*)?(\d{2,3})\s*(?:mm|MM)?"
+    ),
+    re.compile(
+        r"叠合板(?:板厚|厚度)(?:均为|为|[:：=])?\s*(?:[hH]\s*=\s*)?(\d{2,3})\s*(?:mm|MM)?"
+    ),
+)
+_ROOF_DEFAULT_SLAB_RE = re.compile(
+    r"(?:未注明(?:的)?)?屋面板(?:板厚|厚度)(?:均为|为|[:：=])\s*(?:[hH]\s*=\s*)?(\d{2,3})\s*(?:mm|MM)?"
+)
+_FALLBACK_SLAB_THK_RE = re.compile(
+    r"(?<![梁柱墙基台层缘面垫护])(?:板厚(?:均为|为|[:：=])?|[hH]\s*=)\s*(\d{2,3})\s*(?:mm|MM)?\b"
+)
+_HOLLOW_SHADED_RE = re.compile(
+    r"阴影(?:区域|部分)?[^\n。；;]{0,24}?空心板(?:厚|厚度)(?:均为|为|[:：=])?\s*(\d{3,4})\s*(?:mm|MM)?"
+)
+_HOLLOW_DEFAULT_RE = re.compile(
+    r"(?:其余部分|非阴影(?:区域|部分)|除注明外|未注明)[^\n。；;]{0,24}?空心板(?:厚|厚度)(?:均为|为|[:：=])?\s*(\d{3,4})\s*(?:mm|MM)?"
+)
+_HOLLOW_GENERIC_RE = re.compile(
+    r"空心板(?:厚|厚度)(?:均为|为|[:：=])?\s*(\d{3,4})\s*(?:mm|MM)?"
+)
+_FINISH_DIFF_LOW_RE = re.compile(
+    r"(?:结构(?:板顶|楼面|板面|顶)?标高)[^\n。；;]{0,18}?(?:较|比)[^\n。；;]{0,12}?(?:建筑(?:完成面|面层|楼面|标高))[^\n。；;]{0,8}?低\s*(\d+(?:\.\d+)?)\s*(mm|MM|m|M|米|毫米)?"
+)
+_FINISH_DIFF_EQ_RE = re.compile(
+    r"(?:结构(?:板顶|楼面|板面|顶)?标高)\s*[=＝为]\s*(?:建筑(?:完成面|面层|楼面)?标高?)\s*[-－减]\s*(\d+(?:\.\d+)?)\s*(mm|MM|m|M|米|毫米)?"
+)
+_FINISH_DIFF_DIRECT_RE = re.compile(
+    r"建筑(?:装修)?面层(?:厚|厚度)(?:均为|为|按|取)?\s*(\d+(?:\.\d+)?)\s*(mm|MM|m|M|米|毫米)"
+)
+_NEW_CLAUSE_START_RE = re.compile(r"^\d+\s*[.．、)）]")
+
+
+def _stitch_same_line_texts(
+    texts_with_xy: list[tuple[str, float, float]],
+    y_tol_mm: float = 80.0,
+    max_dx_mm: float = 6500.0,
+) -> list[tuple[str, float, float]]:
+    """将同一水平基线（|dy| <= y_tol_mm）上从左到右相邻拆分的文字片段拼接为完整句。"""
+    items: list[tuple[float, float, str]] = []
+    for raw_txt, x, y in texts_with_xy:
+        s = decode_dxf_escapes(str(raw_txt or "")).replace("\r", " ").replace("\n", " ").strip()
+        if not s:
+            continue
+        items.append((float(x), float(y), s))
+    if not items:
+        return []
+
+    items.sort(key=lambda it: (it[1], it[0]))
+    rows: list[list[tuple[float, float, str]]] = []
+    for it in items:
+        if rows and abs(it[1] - rows[-1][0][1]) <= y_tol_mm:
+            rows[-1].append(it)
+        else:
+            rows.append([it])
+
+    stitched: list[tuple[str, float, float]] = []
+    for row in rows:
+        row.sort(key=lambda it: it[0])
+        cur_x, cur_y, cur_txt = row[0]
+        prev_x = cur_x
+        for nx, ny, ntxt in row[1:]:
+            dx = nx - prev_x
+            prev_ends_sent = cur_txt.endswith(("。", ";", "；"))
+            if (
+                0.0 <= dx <= max_dx_mm
+                and len(cur_txt) + len(ntxt) <= 240
+                and not (prev_ends_sent and _NEW_CLAUSE_START_RE.match(ntxt))
+            ):
+                cur_txt = cur_txt + ntxt
+                prev_x = nx
+            else:
+                stitched.append((cur_txt, cur_x, cur_y))
+                cur_x, cur_y, cur_txt = nx, ny, ntxt
+                prev_x = nx
+        stitched.append((cur_txt, cur_x, cur_y))
+    return stitched
+
+
+def _to_finish_diff_mm(val_str: str, unit_str: str | None) -> float | None:
+    try:
+        v = float(val_str)
+    except Exception:
+        return None
+    u = (unit_str or "").strip()
+    if u in ("m", "M", "米"):
+        mm = v * 1000.0
+    elif u in ("mm", "MM", "毫米"):
+        mm = v
+    else:
+        mm = v * 1000.0 if (0.005 <= v < 1.0) else v
+    if 10.0 <= mm <= 300.0:
+        return round(mm, 2)
+    return None
+
+
+def parse_slab_thickness_specs(texts_with_xy: list[tuple[str, float, float]]) -> dict:
+    """
+    通用解析结构图楼板厚度规范：
+    1. 水平同行碎片拼接（兼容如 `注：楼板厚度均为` + `120mm` 拆成两个 TEXT）；
+    2. 叠合板总厚优先（排除叠合层/现浇层/翼缘分层厚度，排除管道井/垫层等非楼板条款）；
+    3. 空心板阴影区厚度（如 290 mm）与其余区默认厚度（如 340/700 mm）双通道解析；
+    4. 建筑完成面与结构板顶面层高差 `arch_struct_finish_diff_mm`（仅显式声明时返回）。
+    """
+    stitched_lines = _stitch_same_line_texts(texts_with_xy)
+    primary_default_cnt: Counter = Counter()
+    roof_default_cnt: Counter = Counter()
+    fallback_default_cnt: Counter = Counter()
+    hollow_default_cnt: Counter = Counter()
+    hollow_shaded_cnt: Counter = Counter()
+    finish_diff_cnt: Counter = Counter()
+    evidence: list[dict] = []
+
+    for line_txt, lx, ly in stitched_lines:
+        clauses = [c.strip() for c in re.split(r"[。；;]", line_txt) if c.strip()]
+        if not clauses:
+            continue
+        for clause in clauses:
+            # 1. 空心板厚度（阴影区 vs 其余/默认区）
+            if "空心板" in clause:
+                m_hs = _HOLLOW_SHADED_RE.search(clause)
+                if m_hs:
+                    v = float(m_hs.group(1))
+                    if 150.0 <= v <= 1200.0:
+                        hollow_shaded_cnt[v] += 1
+                        evidence.append({"kind": "hollow_shaded", "value_mm": v, "text": clause[:120], "x": round(lx, 1), "y": round(ly, 1)})
+                m_hd = _HOLLOW_DEFAULT_RE.search(clause)
+                if m_hd:
+                    v = float(m_hd.group(1))
+                    if 150.0 <= v <= 1200.0:
+                        hollow_default_cnt[v] += 1
+                        evidence.append({"kind": "hollow_default", "value_mm": v, "text": clause[:120], "x": round(lx, 1), "y": round(ly, 1)})
+                elif not m_hs and "阴影" not in clause:
+                    m_hg = _HOLLOW_GENERIC_RE.search(clause)
+                    if m_hg:
+                        v = float(m_hg.group(1))
+                        if 150.0 <= v <= 1200.0:
+                            hollow_default_cnt[v] += 1
+                            evidence.append({"kind": "hollow_default", "value_mm": v, "text": clause[:120], "x": round(lx, 1), "y": round(ly, 1)})
+
+            # 2. 建筑完成面与结构板顶高差（arch_struct_finish_diff_mm）
+            diff_val: float | None = None
+            m_d1 = _FINISH_DIFF_LOW_RE.search(clause)
+            if m_d1:
+                diff_val = _to_finish_diff_mm(m_d1.group(1), m_d1.group(2))
+            if diff_val is None:
+                m_d2 = _FINISH_DIFF_EQ_RE.search(clause)
+                if m_d2:
+                    diff_val = _to_finish_diff_mm(m_d2.group(1), m_d2.group(2))
+            if diff_val is None and not any(sk in clause for sk in ("以上", "以下", "以内", "回填", "钢丝网", "砂浆", "保护层", "垫层")):
+                m_d3 = _FINISH_DIFF_DIRECT_RE.search(clause)
+                if m_d3:
+                    diff_val = _to_finish_diff_mm(m_d3.group(1), m_d3.group(2))
+            if diff_val is not None:
+                finish_diff_cnt[diff_val] += 1
+                evidence.append({"kind": "arch_struct_finish_diff", "value_mm": diff_val, "text": clause[:120], "x": round(lx, 1), "y": round(ly, 1)})
+
+            # 3. 常规/叠合楼板默认总板厚（整句排除管道井/垫层/楼梯/空心板等作用域条款；
+            #    按逗号分句剔除面层/保护层/找平层，避免“未注明楼板厚度均为120mm，建筑面层厚50mm”被误整句丢弃）
+            if any(ek in clause for ek in _SLAB_SCOPE_EXCL_KWS):
+                continue
+            kept_subs = [
+                sc.strip()
+                for sc in re.split(r"[，,]", clause)
+                if sc.strip() and not any(sk in sc for sk in _SLAB_SUBCLAUSE_EXCL_KWS)
+            ]
+            if not kept_subs:
+                continue
+            cleaned = _SUBLAYER_THK_STRIP_RE.sub("", "，".join(kept_subs))
+            if not cleaned:
+                continue
+
+            m_roof = _ROOF_DEFAULT_SLAB_RE.search(cleaned)
+            if m_roof:
+                rv = float(m_roof.group(1))
+                if 80.0 <= rv <= 250.0:
+                    roof_default_cnt[rv] += 1
+                    evidence.append({"kind": "roof_default", "value_mm": rv, "text": clause[:120], "x": round(lx, 1), "y": round(ly, 1)})
+                    continue
+
+            matched_primary = False
+            for pat in _EXPLICIT_DEFAULT_SLAB_RES:
+                for m_p in pat.finditer(cleaned):
+                    pv = float(m_p.group(1))
+                    if 80.0 <= pv <= 250.0:
+                        primary_default_cnt[pv] += 1
+                        matched_primary = True
+                        evidence.append({"kind": "default", "value_mm": pv, "text": clause[:120], "x": round(lx, 1), "y": round(ly, 1)})
+                if matched_primary:
+                    break
+            if not matched_primary:
+                for m_fb in _FALLBACK_SLAB_THK_RE.finditer(cleaned):
+                    fv = float(m_fb.group(1))
+                    if 80.0 <= fv <= 250.0:
+                        fallback_default_cnt[fv] += 1
+                        evidence.append({"kind": "default_fallback", "value_mm": fv, "text": clause[:120], "x": round(lx, 1), "y": round(ly, 1)})
+
+    default_thk: float | None = None
+    if primary_default_cnt:
+        default_thk = float(primary_default_cnt.most_common(1)[0][0])
+    elif roof_default_cnt:
+        default_thk = float(roof_default_cnt.most_common(1)[0][0])
+    elif fallback_default_cnt:
+        default_thk = float(fallback_default_cnt.most_common(1)[0][0])
+
+    return {
+        "default_thickness_mm": default_thk,
+        "roof_default_thickness_mm": float(roof_default_cnt.most_common(1)[0][0]) if roof_default_cnt else None,
+        "hollow_default_mm": float(hollow_default_cnt.most_common(1)[0][0]) if hollow_default_cnt else None,
+        "hollow_shaded_mm": float(hollow_shaded_cnt.most_common(1)[0][0]) if hollow_shaded_cnt else None,
+        "arch_struct_finish_diff_mm": float(finish_diff_cnt.most_common(1)[0][0]) if finish_diff_cnt else None,
+        "evidence": evidence,
+    }
+
+
+def _collect_doc_slab_spec_texts(
+    doc_struct,
+    all_texts: list[tuple[float, float, str, str]] | None = None,
+) -> list[tuple[str, float, float]]:
+    """
+    收集模型空间与被引用说明块中的文字 `(text, x, y)` 供板厚规范解析。
+
+    每个块定义先在其独立块局部坐标系内执行水平同行拼接（不预先丢弃 `120mm` 等纯数值碎片），
+    再将拼接后的有效条款放入隔离坐标槽，严禁与模型空间 `(0, 0)` 坐标混拼。
+    """
+    out: list[tuple[str, float, float]] = []
+    if all_texts is not None:
+        out.extend((txt, tx, ty) for tx, ty, txt, _ in all_texts if txt)
+    elif doc_struct is not None:
+        for ent in doc_struct.modelspace().query("TEXT MTEXT"):
+            txt = get_text_content(ent)
+            if txt:
+                tx, ty = get_text_anchor_xy(ent)
+                out.append((txt, tx, ty))
+    if doc_struct is None:
+        return out
+
+    # 计算隔离 Y 槽起点（远低于全部模型空间文字，避免与模型空间或其它块误拼）
+    min_y = min((y for _, _, y in out), default=0.0)
+    iso_y = min(min_y - 1_000_000.0, -1_000_000.0)
+    slot_idx = 0
+
+    ref_blk_names: set[str] = set()
+    for ins in doc_struct.modelspace().query("INSERT"):
+        bn = str(ins.dxf.get("name", "") or "")
+        if bn and not bn.startswith("*"):
+            ref_blk_names.add(bn)
+    spec_kws = ("板厚", "楼板", "屋面板", "叠合板", "空心板", "面层", "结构标高", "建筑标高", "未注明")
+    for bn in sorted(ref_blk_names):
+        try:
+            blk = doc_struct.blocks.get(bn)
+        except Exception:
+            continue
+        if blk is None:
+            continue
+        blk_raw: list[tuple[str, float, float]] = []
+        has_kw = False
+        for ent in blk:
+            if ent.dxftype() not in ("TEXT", "MTEXT"):
+                continue
+            txt = get_text_content(ent)
+            if not txt:
+                continue
+            tx, ty = get_text_anchor_xy(ent)
+            blk_raw.append((txt, tx, ty))
+            if not has_kw and any(k in txt for k in spec_kws):
+                has_kw = True
+        if not has_kw or not blk_raw:
+            continue
+        for line_txt, _, _ in _stitch_same_line_texts(blk_raw):
+            if any(k in line_txt for k in spec_kws):
+                slot_idx += 1
+                out.append((line_txt, 0.0, iso_y - slot_idx * 1000.0))
+    return out
+
+
 def extract_default_slab_thickness_mm(doc_struct) -> float:
-    """从结构图中统计现浇楼板常用厚度（80..250 mm 众数），兜底 120 mm。"""
+    """从结构图中解析现浇/叠合楼板常用总厚度（80..250 mm），兜底 120 mm。"""
+    if doc_struct is None:
+        return 120.0
+    specs = parse_slab_thickness_specs(_collect_doc_slab_spec_texts(doc_struct))
+    if specs["default_thickness_mm"] is not None:
+        return float(specs["default_thickness_mm"])
     cnt: Counter = Counter()
     for ent in doc_struct.modelspace().query("TEXT MTEXT"):
         txt = get_text_content(ent)
+        if any(ek in txt for ek in _SLAB_EXCL_CLAUSE_KWS):
+            continue
         for m in SLAB_THICK_RE.finditer(txt):
             v = int(m.group(1))
             if 80 <= v <= 250:
@@ -1044,6 +1483,12 @@ def detect_and_align_struct_views(
             if 120.0 <= float(ent.dxf.radius) <= 1500.0:
                 c = ent.dxf.center
                 grid_circles.append((float(c.x), float(c.y)))
+        elif et == "INSERT" and getattr(ent, "attribs", None):
+            dec_bname = decode_layer_name(str(ent.dxf.get("name", "") or ""))
+            bname = dec_bname.upper()
+            if is_grid_bubble_layer(ly) or "AXIS" in bname or "GRID" in bname or "轴" in dec_bname:
+                p = ent.dxf.insert
+                grid_circles.append((float(p.x), float(p.y)))
 
     # 预收集文字（含字高与散框标题补抓）
     all_texts: list[tuple[float, float, str, str]] = []
@@ -1058,6 +1503,7 @@ def detect_and_align_struct_views(
         if (
             len(txt) <= 24
             and LOOSE_TITLE_RE.search(txt)
+            and not _is_stamp_or_directory_layer(ly)
             and not any(sk in txt for sk in ("目录", "说明", "楼梯", "详图", "见", "大样", "节点"))
         ):
             loose_title_pts.append((tx, ty, txt, th))
@@ -1121,12 +1567,66 @@ def detect_and_align_struct_views(
                 _ys = [_pts[i][1] for i in _cl]
                 unique_frames.append((min(_xs) - 6000.0, min(_ys) - 10000.0, max(_xs) + 6000.0, max(_ys) + 6000.0, "GRID_CLUSTER_FALLBACK"))
 
-    # 散框补抓：按字高降序、靠左优先，避免图签小字主标题抢占窗口裁掉真实主图左侧轴网
+    # 散框补抓：按字高降序、靠左优先，避免图签小字主标题抢占窗口裁掉真实主图左侧轴网；
+    # 若仅依赖轴网聚类（无封闭图框），将最近外围左上角图号标题一并记录给对应聚簇窗口。
+    grid_cluster_titles: dict[int, list[tuple[float, float, str, str, float]]] = {}
+    if unique_frames and unique_frames[0][4] == "GRID_CLUSTER_FALLBACK":
+        def _dist_to_fbox(px: float, py: float, b: tuple[float, float, float, float, str]) -> float:
+            return math.hypot(max(b[0] - px, 0.0, px - b[2]), max(b[1] - py, 0.0, py - b[3]))
+        for ci, uf in enumerate(unique_frames):
+            if uf[4] != "GRID_CLUSTER_FALLBACK":
+                continue
+            has_in = any(uf[0] <= tx <= uf[2] and uf[1] <= ty <= uf[3] for tx, ty, _, _ in loose_title_pts)
+            if has_in:
+                continue
+            cands = []
+            for tx, ty, ttxt, th in loose_title_pts:
+                if not (uf[0] - 18000.0 <= tx <= uf[2] + 10000.0 and uf[1] - 12000.0 <= ty <= uf[3] + 24000.0):
+                    continue
+                ds = _dist_to_fbox(tx, ty, uf)
+                if any(oi != ci and _dist_to_fbox(tx, ty, of) + 1000.0 < ds for oi, of in enumerate(unique_frames)):
+                    continue
+                cands.append((ds, (tx, ty, ttxt, "GRID_HEADER", th)))
+            if cands:
+                cands.sort(key=lambda pair: pair[0])
+                hdr = cands[0][1]
+                # 稍微扩充窗口覆盖该外围标题，以便后续统一文本归属与角色分类
+                unique_frames[ci] = (
+                    min(uf[0], hdr[0] - 1000.0),
+                    min(uf[1], hdr[1] - 1000.0),
+                    max(uf[2], hdr[0] + 1000.0),
+                    max(uf[3], hdr[1] + 1000.0),
+                    uf[4],
+                )
+    # 过滤右下角图签中与主图标题重名的小字号重复标题（如 h=250 对应 40m 左侧 h=700 主标题）
+    filtered_loose_titles: list[tuple[float, float, str, float]] = []
+    for tx, ty, ttxt, th in loose_title_pts:
+        if th > 0.0 and any(
+            otxt == ttxt
+            and oth >= 1.5 * th
+            and math.hypot(tx - ox, ty - oy) <= 65000.0
+            for ox, oy, otxt, oth in loose_title_pts
+        ):
+            continue
+        filtered_loose_titles.append((tx, ty, ttxt, th))
+    loose_title_pts = filtered_loose_titles
+
     loose_title_pts.sort(key=lambda it: (-it[3], it[0]))
     for tx, ty, ttxt, _th in loose_title_pts:
         covered = any(x0 <= tx <= x1 and y0 <= ty <= y1 and (x1 - x0) <= 160000.0 for x0, y0, x1, y1, _ in unique_frames)
         if not covered:
-            cand = (tx - 32000.0, ty - 5000.0, tx + 32000.0, ty + 42000.0, "LOOSE_TITLE_WIN")
+            win_above = (tx - 32000.0, ty - 5000.0, tx + 32000.0, ty + 42000.0, "LOOSE_TITLE_WIN")
+            win_below = (tx - 5000.0, ty - 68000.0, tx + 86000.0, ty + 3000.0, "LOOSE_TITLE_WIN")
+            g_above = (
+                sum(1 for gx, gy in grid_midpoints if win_above[0] <= gx <= win_above[2] and win_above[1] <= gy <= win_above[3])
+                + sum(1 for cx, cy in grid_circles if win_above[0] <= cx <= win_above[2] and win_above[1] <= cy <= win_above[3])
+            )
+            g_below = (
+                sum(1 for gx, gy in grid_midpoints if win_below[0] <= gx <= win_below[2] and win_below[1] <= gy <= win_below[3])
+                + sum(1 for cx, cy in grid_circles if win_below[0] <= cx <= win_below[2] and win_below[1] <= cy <= win_below[3])
+            )
+            # 仅当上方窗口轴网不足（<20 点）时才比较面积更大的下方窗口，避免 win_below（91×71m）吞噬邻图并掩盖后续标题
+            cand = win_below if (g_above < 20 and g_below > g_above and g_below >= 4) else win_above
             if not any(
                 abs(cand[0] - u[0]) < 8000.0 and abs(cand[1] - u[1]) < 8000.0
                 for u in unique_frames
@@ -1155,14 +1655,19 @@ def detect_and_align_struct_views(
                 col_pts.append((float(pts[0][0]), float(pts[0][1])))
 
     found_pts: list[tuple[float, float]] = []
-    for ent in iter_filtered_entities(doc_struct, _is_found_layer):
+    for ent in iter_filtered_entities(doc_struct, _is_found_layer, min_hits=1):
         et = ent.dxftype()
         if et == "LWPOLYLINE":
             pts = list(ent.get_points())
             if pts:
                 found_pts.append((float(pts[0][0]), float(pts[0][1])))
+        elif et == "LINE":
+            found_pts.append(((ent.dxf.start.x + ent.dxf.end.x) * 0.5, (ent.dxf.start.y + ent.dxf.end.y) * 0.5))
+        elif et == "INSERT":
+            p = ent.dxf.insert
+            found_pts.append((float(p.x), float(p.y)))
 
-    # 提前计算基础顶标高与是否筏板，供地梁图回退与后续基础生成使用
+    # 提前计算基础顶标高、筏板信息及全局楼板厚度规范
     lowest_z_mm = min((float(s["elevation_mm"]) for s in arch_storeys), default=0.0)
     foundation_top_z_mm, is_raft_foundation = extract_foundation_top_info(
         doc_struct,
@@ -1171,12 +1676,13 @@ def detect_and_align_struct_views(
         raw_frames=unique_frames,
     )
     raft_thickness_mm = extract_raft_thickness_mm(doc_struct, all_texts=all_texts)
+    global_slab_specs = parse_slab_thickness_specs(_collect_doc_slab_spec_texts(doc_struct, all_texts=all_texts))
 
-    # 优先用 P05 式轴网空隙 sub_box 对双拼/三拼图拆分（兼容非对称横竖排版），失败再走中点二分兜底
+    # 优先用 P05 式轴网空隙 sub_box 对双拼/三拼/四拼共框图拆分（含含多标题的 LOOSE_TITLE_WIN），失败再走中点二分兜底
     expanded_frames: list[tuple[float, float, float, float, str]] = []
     for x0, y0, x1, y1, layer in unique_frames:
         w, h = x1 - x0, y1 - y0
-        if layer != "LOOSE_TITLE_WIN" and w <= 180000.0 and h <= 180000.0 and h > 0:
+        if w <= 180000.0 and h <= 180000.0 and h > 0:
             frame_items = [
                 it for it in text_items if x0 <= it[0] <= x1 and y0 <= it[1] <= y1
             ]
@@ -1210,36 +1716,46 @@ def detect_and_align_struct_views(
                 continue
         expanded_frames.append((x0, y0, x1, y1, layer))
 
-    # 筛选与角色纯化
+    # 筛选与角色纯化（抽为内部函数以便对齐失败后的共框二次拆分复用）
     valid_raw: list[dict] = []
     held_views: list[dict] = []
     excl_kws = [str(k).strip() for k in (exclusion_keywords or []) if str(k).strip()]
-    for idx, (x0, y0, x1, y1, layer) in enumerate(expanded_frames):
+
+    def _build_struct_view_record(
+        vid: str,
+        x0: float,
+        y0: float,
+        x1: float,
+        y1: float,
+        layer: str,
+        *,
+        record_excluded: bool = True,
+        excluded_sink: list[dict] | None = None,
+    ) -> dict | None:
         w, h = x1 - x0, y1 - y0
-        if w > 180000.0 or h > 180000.0:
-            continue
+        if w > 180000.0 or h > 180000.0 or w <= 0 or h <= 0:
+            return None
         g_cnt = sum(1 for gx, gy in grid_midpoints if x0 <= gx <= x1 and y0 <= gy <= y1)
         g_cnt += sum(1 for cx, cy in grid_circles if x0 <= cx <= x1 and y0 <= cy <= y1)
         if g_cnt < 4:
-            continue
+            return None
 
         b_lbls = sum(1 for px, py in beam_lbl_pts if x0 <= px <= x1 and y0 <= py <= y1)
         b_lines = sum(1 for px, py in beam_line_pts if x0 <= px <= x1 and y0 <= py <= y1)
         c_cnt = sum(1 for px, py in col_pts if x0 <= px <= x1 and y0 <= py <= y1)
         f_cnt = sum(1 for px, py in found_pts if x0 <= px <= x1 and y0 <= py <= y1)
-        if (b_lbls + b_lines + c_cnt + f_cnt) < 4:
-            continue
 
         in_frame_items = [
             it for it in text_items if x0 <= it[0] <= x1 and y0 <= it[1] <= y1 and it[2]
         ]
         # 过滤右下角图签文字（仅子框本身为原始整框时启用，防止切分后的右下角误伤真实标题）
-        is_split_sub = "#grid_split" in layer
+        is_split_sub = ("#grid_split" in layer) or ("#post_split" in layer)
         # 过滤包含“图名/图 名”的图签残留行（防止图签中的另一层图名误导主标题标高）
         in_frame_texts = [
             (tx, ty, txt)
             for tx, ty, txt, ly, _ in in_frame_items
             if (is_split_sub or not _in_title_stamp(tx, ty, ly, (x0, y0, x1, y1)))
+            and not _is_stamp_or_directory_layer(ly)
             and not re.match(r"^(?:图\s*名|名\s*称|工\s*程)", txt.strip())
         ]
         baseline_titles = [t for _, _, t in _join_baseline_titles(in_frame_items, (x0, y0, x1, y1))]
@@ -1248,7 +1764,7 @@ def detect_and_align_struct_views(
             txt
             for _, _, txt in in_frame_texts
             if 2 <= len(txt) <= 32
-            and any(k in txt for k in ("平面", "梁", "柱", "板", "基础", "配筋", "空心板"))
+            and any(k in txt for k in ("平面", "平法", "柱定位", "梁", "柱", "板", "基础", "配筋", "空心板"))
             and not any(sk in txt for sk in ("说明", "详见", "参见", "按", "楼梯", "示意", "大样", "节点"))
         ]
         titles: list[str] = []
@@ -1257,47 +1773,66 @@ def detect_and_align_struct_views(
             if cand_t not in seen_t:
                 seen_t.add(cand_t)
                 titles.append(cand_t)
-        # 把主图标题优先排在前面（含“平面图/配筋图/墙柱/柱结构/梁结构/系梁/基础/空心板”）
+        # 把主图标题优先排在前面（含“平面图/平法施工图/柱定位图/配筋图/墙柱/柱结构/梁结构/系梁/基础/空心板”）
         titles.sort(
             key=lambda s: (
-                0 if any(k in s for k in ("平面图", "配筋图", "墙柱", "柱结构", "梁结构", "系梁", "基础", "空心板结构施工图", "结构平面及板配筋图")) else 1,
+                0 if any(k in s for k in ("平面图", "平法施工图", "柱定位图", "配筋图", "墙柱", "柱结构", "梁结构", "系梁", "基础", "空心板结构施工图", "结构平面及板配筋图")) else 1,
                 0 if any(k in s for k in ("~", "～")) or re.search(r"-?\d+\.\d{2,3}", s) else 1,
                 len(s),
             )
         )
         t_joined = " | ".join(titles[:10])
+        has_explicit_slab_title = any(
+            k in t_joined
+            for k in ("空心板结构施工图", "空心板", "板配筋图", "板平法施工图", "楼板结构平面图", "屋面板结构平面图")
+        )
+        if (b_lbls + b_lines + c_cnt + f_cnt) < 4 and not has_explicit_slab_title:
+            return None
         if excl_kws:
             matched_kw = next((kw for kw in excl_kws if kw in t_joined), None)
             if matched_kw is not None:
-                held_views.append({
+                excl_rec = {
                     "element_id": None,
                     "category": "struct_view",
-                    "storey_id": f"ST-{idx + 1:02d}",
+                    "storey_id": vid,
                     "reason_code": "excluded_by_spec",
                     "evidence_summary": {
-                        "view_id": f"ST-{idx + 1:02d}",
+                        "view_id": vid,
                         "titles": titles[:3],
                         "matched_keyword": matched_kw,
                     },
-                })
-                continue
+                }
+                if record_excluded:
+                    held_views.append(excl_rec)
+                elif excluded_sink is not None:
+                    excluded_sink.append(excl_rec)
+                return None
         if "图纸目录" in t_joined or "设计总说明" in t_joined:
-            continue
+            return None
         if "楼梯" in t_joined and not any(
             k in t_joined
             for k in ("结构平面", "梁配筋", "梁结构", "柱平面", "柱配筋", "墙柱", "柱结构", "竖向构件")
         ):
-            continue
+            return None
 
         primary_title = titles[0] if titles else ""
         is_pure_slab_primary = (
-            any(k in primary_title for k in ("楼板结构平面图", "屋面板结构平面图", "板配筋图", "空心板结构施工图"))
+            any(k in primary_title for k in ("楼板结构平面图", "屋面板结构平面图", "板配筋图", "板平法施工图", "空心板结构施工图"))
             and "梁" not in primary_title
             and "结构平面布置图" not in primary_title
             and "结构平面布置及板配筋" not in primary_title
         )
-        has_beam_title = any(k in t_joined for k in ("梁配筋", "梁结构", "地梁", "系梁", "结构平面布置图", "结构平面布置及板配筋"))
-        has_col_title = any(k in t_joined for k in ("柱平面", "柱配筋", "墙柱", "柱结构"))
+        has_beam_title = any(
+            k in t_joined
+            for k in (
+                "梁配筋", "梁结构", "梁平法", "梁平面", "梁、板、柱平法",
+                "地梁", "系梁", "结构平面布置图", "结构平面布置及板配筋",
+            )
+        )
+        has_col_title = any(
+            k in t_joined
+            for k in ("柱平面", "柱配筋", "柱平法", "柱定位", "墙柱", "墙、柱平法", "柱结构")
+        )
         has_found_title = any(k in t_joined for k in ("基础平面", "基础布置", "桩基础", "承台", "独立基础", "筏板"))
 
         is_beam = (
@@ -1320,8 +1855,8 @@ def detect_and_align_struct_views(
             has_col_title
             or (
                 c_cnt >= 10
-                and any(k in t_joined for k in ("结构平面", "梁配筋", "梁结构"))
-                and not any(sk in t_joined for sk in ("板配筋", "空心板", "基础"))
+                and any(k in t_joined for k in ("结构平面", "梁配筋", "梁结构", "梁平法"))
+                and not any(sk in t_joined for sk in ("板配筋", "板平法", "空心板", "基础"))
             )
         )
 
@@ -1334,13 +1869,15 @@ def detect_and_align_struct_views(
         )
         is_slab = (
             ("板配筋" in t_joined)
+            or ("板平法" in t_joined)
             or ("空心板结构施工图" in t_joined)
+            or ("空心板" in t_joined)
             or ("结构平面及板配筋图" in t_joined)
             or ("结构平面" in t_joined and not has_col_title)
         )
 
         if not (is_beam or is_col or is_found or is_slab):
-            continue
+            return None
 
         frame_raw_txts = [txt for _, _, txt in in_frame_texts]
         target_sids, explicit_z, explicit_z_by_storey = _infer_target_storeys_and_elevs(
@@ -1350,10 +1887,11 @@ def detect_and_align_struct_views(
             frame_texts=frame_raw_txts,
             foundation_top_z_mm=foundation_top_z_mm,
         )
+        view_slab_specs = parse_slab_thickness_specs([(txt, tx, ty) for tx, ty, txt in in_frame_texts])
 
-        valid_raw.append({
-            "view_id": f"ST-{idx + 1:02d}",
-            "storey_name": t_joined[:28] or f"结构图{idx + 1}",
+        return {
+            "view_id": vid,
+            "storey_name": t_joined[:28] or f"结构图{vid}",
             "discipline": "struct",
             "frame_layer": layer,
             "bbox_mm": [round(x0, 3), round(y0, 3), round(x1, 3), round(y1, 3)],
@@ -1368,23 +1906,29 @@ def detect_and_align_struct_views(
             "target_storey_ids": target_sids,
             "explicit_z_top_mm": explicit_z,
             "explicit_z_by_storey": explicit_z_by_storey,
+            "slab_thickness_specs": view_slab_specs,
             "is_beam": is_beam,
             "is_col": is_col,
             "is_dedicated_col_plan": is_dedicated_col_plan,
             "is_found": is_found,
             "is_slab": is_slab,
-        })
+        }
 
-    # 对齐各结构视图（失败时尝试省略次轴的外跨兜底对齐）
+    for idx, (x0, y0, x1, y1, layer) in enumerate(expanded_frames):
+        rec = _build_struct_view_record(f"ST-{idx + 1:02d}", x0, y0, x1, y1, layer)
+        if rec is not None:
+            valid_raw.append(rec)
+
+    # 对齐各结构视图（失败时尝试省略次轴外跨兜底、无轴号平移兜底，以及共框混合轴网二次拆分）
     beam_plans: list[dict] = []
     column_plans: list[dict] = []
     foundation_plans: list[dict] = []
     slab_plans: list[dict] = []
     warnings: list[str] = []
 
-    for sv in valid_raw:
+    def _try_align_struct_view(sv: dict) -> tuple[dict | None, list[str]]:
         fr = None
-        last_reasons: list[str] = []
+        reasons: list[str] = []
         try:
             cand_fr = align_floor_view(doc_struct, sv, spec, reference_frame=arch_f1_frame)
             qc = cand_fr.get("p07_qc") or verify_frame_alignment_p07(
@@ -1394,9 +1938,9 @@ def detect_and_align_struct_views(
             if qc["passed"]:
                 fr = cand_fr
             else:
-                last_reasons.extend(qc["reasons"])
+                reasons.extend(qc["reasons"])
         except Exception as exc:
-            last_reasons.append(f"align_floor_view:{exc}")
+            reasons.append(f"align_floor_view:{exc}")
 
         if fr is None:
             cand_span = _try_span_matched_alignment(doc_struct, sv, arch_f1_frame)
@@ -1408,7 +1952,7 @@ def detect_and_align_struct_views(
                 if qc["passed"]:
                     fr = cand_span
                 else:
-                    last_reasons.extend(qc["reasons"])
+                    reasons.extend(qc["reasons"])
 
         if fr is None:
             bx0, by0, bx1, by1 = sv["bbox_mm"]
@@ -1423,23 +1967,10 @@ def detect_and_align_struct_views(
                 if qc["passed"]:
                     fr = cand_shift
                 else:
-                    last_reasons.extend(qc["reasons"])
+                    reasons.extend(qc["reasons"])
+        return fr, reasons
 
-        if fr is None:
-            warnings.append(f"{sv['view_id']}({sv['storey_name']}) 对齐未通过 P07 门禁，已暂缓")
-            held_views.append({
-                "element_id": None,
-                "category": "struct_view",
-                "storey_id": ",".join(sv["target_storey_ids"]) or sv["view_id"],
-                "reason_code": "alignment_gate_failed",
-                "evidence_summary": {
-                    "view_id": sv["view_id"],
-                    "titles": sv["titles"][:3],
-                    "qc_reasons": last_reasons,
-                },
-            })
-            continue
-
+    def _append_aligned_view(sv: dict, fr: dict) -> None:
         item = {**sv, "frame": fr}
         if sv["is_beam"]:
             beam_plans.append(item)
@@ -1449,6 +1980,100 @@ def detect_and_align_struct_views(
             foundation_plans.append(item)
         if sv["is_slab"]:
             slab_plans.append(item)
+
+    for sv in valid_raw:
+        fr, last_reasons = _try_align_struct_view(sv)
+        if fr is not None:
+            _append_aligned_view(sv, fr)
+            continue
+
+        # 整框 P07 失败时检查是否因多平面共框混入两套轴网：尝试按标题/空间轴网聚簇二次拆幅重对齐
+        recovered_subs: list[tuple[dict, dict]] = []
+        sub_failed: list[tuple[dict, list[str]]] = []
+        sub_excluded: list[dict] = []
+        flayer = str(sv.get("frame_layer") or "")
+        if "#grid_split" not in flayer and "#post_split" not in flayer:
+            bx0, by0, bx1, by1 = sv["bbox_mm"]
+            f_items = [it for it in text_items if bx0 <= it[0] <= bx1 and by0 <= it[1] <= by1]
+            f_vpts = [(vx, vy) for vx, vy in v_grid_lines if bx0 <= vx <= bx1 and by0 <= vy <= by1]
+            f_hpts = [(hx, hy) for hx, hy in h_grid_lines if bx0 <= hx <= bx1 and by0 <= hy <= by1]
+            cand_titles = _join_baseline_titles(f_items, (bx0, by0, bx1, by1))
+            if len(cand_titles) < 2:
+                cand_titles = [
+                    (tx, ty, txt.strip())
+                    for tx, ty, txt, ly, _ in f_items
+                    if 4 <= len(txt.strip()) <= 36
+                    and LOOSE_TITLE_RE.search(txt.strip())
+                    and not _is_stamp_or_directory_layer(ly)
+                    and not any(sk in txt for sk in _SPLIT_SKIP_TITLE_KW)
+                ]
+            sub_boxes = _split_multi_plan_sheet(
+                (bx0, by0, bx1, by1),
+                flayer,
+                cand_titles,
+                [vx for vx, _ in f_vpts],
+                [hy for _, hy in f_hpts],
+                grid_midpoints,
+                grid_circles,
+                v_grid_pts=f_vpts,
+                h_grid_pts=f_hpts,
+            )
+            if not sub_boxes:
+                sub_boxes = _split_frame_by_grid_clusters(
+                    (bx0, by0, bx1, by1), flayer, f_vpts, f_hpts, grid_midpoints, grid_circles
+                )
+            if sub_boxes:
+                for sub_i, (sx0, sy0, sx1, sy1, slay) in enumerate(sub_boxes, start=1):
+                    sub_sv = _build_struct_view_record(
+                        f"{sv['view_id']}-{sub_i}",
+                        sx0,
+                        sy0,
+                        sx1,
+                        sy1,
+                        slay,
+                        record_excluded=False,
+                        excluded_sink=sub_excluded,
+                    )
+                    if sub_sv is None:
+                        continue
+                    sub_fr, sub_reasons = _try_align_struct_view(sub_sv)
+                    if sub_fr is not None:
+                        recovered_subs.append((sub_sv, sub_fr))
+                    else:
+                        sub_failed.append((sub_sv, sub_reasons))
+
+        if recovered_subs:
+            for sub_sv, sub_fr in recovered_subs:
+                _append_aligned_view(sub_sv, sub_fr)
+            held_views.extend(sub_excluded)
+            for fail_sv, fail_reasons in sub_failed:
+                warnings.append(f"{fail_sv['view_id']}({fail_sv['storey_name']}) 对齐未通过 P07 门禁，已暂缓")
+                held_views.append({
+                    "element_id": None,
+                    "category": "struct_view",
+                    "storey_id": ",".join(fail_sv["target_storey_ids"]) or fail_sv["view_id"],
+                    "reason_code": "alignment_gate_failed",
+                    "evidence_summary": {
+                        "view_id": fail_sv["view_id"],
+                        "parent_view_id": sv["view_id"],
+                        "titles": fail_sv["titles"][:3],
+                        "qc_reasons": fail_reasons,
+                    },
+                })
+            continue
+
+        warnings.append(f"{sv['view_id']}({sv['storey_name']}) 对齐未通过 P07 门禁，已暂缓")
+        held_views.append({
+            "element_id": None,
+            "category": "struct_view",
+            "storey_id": ",".join(sv["target_storey_ids"]) or sv["view_id"],
+            "reason_code": "alignment_gate_failed",
+            "evidence_summary": {
+                "view_id": sv["view_id"],
+                "titles": sv["titles"][:3],
+                "qc_reasons": last_reasons,
+            },
+        })
 
     # 仅对“既无楼层映射、也无显式标高”的无标题梁图（如 004），按 Y 顺序挂接未覆盖楼层
     above_sids = [
@@ -1488,6 +2113,12 @@ def detect_and_align_struct_views(
             vals = sorted({round(z, 1) for z in zs})
             warnings.append(f"楼层 {sid} 结构图标题显式标高冲突 {vals} mm（视图 {vids}），已暂缓不覆盖")
 
+    default_slab_thk = (
+        float(global_slab_specs["default_thickness_mm"])
+        if global_slab_specs["default_thickness_mm"] is not None
+        else extract_default_slab_thickness_mm(doc_struct)
+    )
+
     return {
         "beam_plans": beam_plans,
         "column_plans": column_plans,
@@ -1498,7 +2129,11 @@ def detect_and_align_struct_views(
         "is_raft_foundation": is_raft_foundation,
         "raft_thickness_mm": raft_thickness_mm,
         "beam_struct_drop_mm": extract_beam_struct_drop_mm(all_texts, arch_storeys),
-        "default_slab_thickness_mm": extract_default_slab_thickness_mm(doc_struct),
+        "default_slab_thickness_mm": default_slab_thk,
+        "hollow_default_thickness_mm": global_slab_specs["hollow_default_mm"],
+        "hollow_shaded_thickness_mm": global_slab_specs["hollow_shaded_mm"],
+        "arch_struct_finish_diff_mm": global_slab_specs["arch_struct_finish_diff_mm"],
+        "slab_thickness_specs": global_slab_specs,
         "held_views": held_views,
         "warnings": warnings,
     }

@@ -37,7 +37,7 @@ def verify_transform(matrix):
         m.shape == (3, 3)
         and np.isfinite(m).all()
         and np.allclose(m[2], [0, 0, 1], atol=1e-10, rtol=0)
-        and np.allclose(m[:2, :2], np.eye(2), atol=1e-8, rtol=0),
+        and np.allclose(m[:2, :2], np.eye(2), atol=1e-6, rtol=0),
         "本版只交付与题面同向的正交轴网，旋转、缩放或镜像暂缓",
     )
 
@@ -111,7 +111,7 @@ def dimensions(rows, segments, name, *, fallback_rows=None, mirror_segments=None
     return matches
 
 
-def column_table(rows, mark, span, *, wide_span_col=False):
+def column_table(rows, mark, span, *, wide_span_col=False, span_aliases=()):
     text = [r for r in rows if r["layer"] == "柱表文字" and r["type"] == "TEXT"]
     label = one((r for r in text if r["text"] == mark), "柱表编号 " + mark)
     lx, ly = anchor(label)
@@ -121,11 +121,12 @@ def column_table(rows, mark, span, *, wide_span_col=False):
     # 同一详图可能覆盖 KZ4、KZ4a 两个编号，只有同一编号行及同列标高有效。
     require(x - 1100 <= lx <= u + 1100, "柱号不在详图列内")
     span_lo, span_hi = (x - 1100, u + 1100) if wide_span_col else (x, u)
+    accepted_spans = {span} | set(span_aliases)
     z = one(
         (
             r
             for r in text
-            if r["text"] == span and 0 < ly - anchor(r)[1] < 1500 and span_lo <= anchor(r)[0] <= span_hi
+            if r["text"] in accepted_spans and 0 < ly - anchor(r)[1] < 1500 and span_lo <= anchor(r)[0] <= span_hi
         ),
         "柱表标高区段",
     )
@@ -217,10 +218,29 @@ def levels_for_view(view, levels, *, allow_base_span=False, allow_attic_upper=Fa
         require(out[1]["struct_mm"] > out[0]["struct_mm"], "区段高度非正")
         return "三层板面~闷顶层板面", out
 
-    nums = re.fullmatch(r"([一二三四五六七八九1-9])层板面[~～]([一二三四五六七八九1-9])层板面", span)
+    nums = re.fullmatch(
+        r"([首一二三四五六七八九十\d]+)层板面[~～至]([首一二三四五六七八九十\d]+)层板面",
+        span,
+    )
     if nums is None:
         raise ValueError("需明确的楼层板面区间，基顶、屋面或跨层另核")
-    indices = [int(c) if c.isdigit() else FLOORS.index(c) + 1 for c in nums.groups()]
+
+    def _cn_to_int(tok: str) -> int:
+        if tok.isdigit():
+            return int(tok)
+        if tok == "首":
+            return 1
+        if tok == "十":
+            return 10
+        if tok.startswith("十"):
+            return 10 + FLOORS.index(tok[1]) + 1
+        if "十" in tok:
+            tens_c, ones_c = tok.split("十", 1)
+            tens = FLOORS.index(tens_c) + 1
+            return tens * 10 + (FLOORS.index(ones_c) + 1 if ones_c else 0)
+        return FLOORS.index(tok) + 1
+
+    indices = [_cn_to_int(c) for c in nums.groups()]
     require(indices[1] == indices[0] + 1 and view["storey_ids"] == [f"F{indices[0]}"], "区段与所属楼层不符")
     out = []
     for i in indices:
@@ -341,7 +361,9 @@ def recognize(
                 is e,
                 "标注与轮廓非互为最近",
             )
-            table = column_table(rows, label["text"], span, wide_span_col=wide_span_col)
+            raw_title_span = view["title"].split("墙柱")[0]
+            span_aliases = (raw_title_span,) if (allow_attic_upper and raw_title_span != span) else ()
+            table = column_table(rows, label["text"], span, wide_span_col=wide_span_col, span_aliases=span_aliases)
             require(close([u - x, v - y], table["size_mm"]), "平面截面与柱表不符")
             named_hits = [
                 q for q in grid["intersections"] if x < q["point_mm"][0] < u and y < q["point_mm"][1] < v

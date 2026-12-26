@@ -654,7 +654,7 @@ def test_stair_n_plus_1_risers_and_slender_railing_no_window_fp():
     for r in outer_rails:
         assert r["geometry_type"] == "triangulated_mesh"
         assert len(r["vertices_mm"]) == 8 and len(r["faces"]) == 12
-        assert abs(r["provenance"]["rail_height_mm"] - 200.0) < 1.0
+        assert abs(r["provenance"]["rail_height_mm"] - 950.0) < 1.0
     # 内侧护栏应向梯井间隙方向偏移（两跑内侧 X 坐标位于 2200..2400 间隙内）
     in_xs = sorted(sum(v[0] for v in r["vertices_mm"]) / 8.0 for r in handrails)
     assert 2200.0 < in_xs[0] < in_xs[1] < 2400.0
@@ -1369,10 +1369,10 @@ def test_railing_sloped_prism_hdrl_and_text_guardrail_watertight(tmp_path):
         st = r["provenance"]["source_type"]
         by_src.setdefault(st, []).append(r)
 
-    # 1. 内(950mm)/外(200mm顶部扶手条)水密斜棱柱 + 平台内侧与外圈 U 形（2 侧 + 1 后）
+    # 1. 内(950mm)/外(950mm完整护栏)水密斜棱柱 + 平台内侧与外圈 U 形（2 侧 + 1 后）
     assert len(by_src.get("stair_inner_sloped_balustrade", [])) == 2
     assert len(by_src.get("stair_outer_sloped_handrail", [])) == 2
-    assert all(abs(r["provenance"]["rail_height_mm"] - 200.0) < 1.0 for r in by_src["stair_outer_sloped_handrail"])
+    assert all(abs(r["provenance"]["rail_height_mm"] - 950.0) < 1.0 for r in by_src["stair_outer_sloped_handrail"])
     assert len(by_src.get("stair_landing_balustrade", [])) == 1
     assert len(by_src.get("stair_outer_landing_side", [])) == 2
     assert len(by_src.get("stair_outer_landing_back", [])) == 1

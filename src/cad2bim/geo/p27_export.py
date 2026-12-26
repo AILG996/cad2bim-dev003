@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from hashlib import sha256
 from math import hypot
 from pathlib import Path
 import shutil
@@ -23,6 +22,7 @@ from shapely import Polygon, constrained_delaunay_triangles
 from shapely.geometry import LineString
 import trimesh
 
+from cad2bim.common import sha256_file as digest
 from cad2bim.geo.column_sections import require
 from cad2bim.geo.compare import is_test_element, test_leak_components
 from cad2bim.ifc_engine.records import finite
@@ -64,14 +64,6 @@ CATEGORY_TO_IFC = {
     "stair_landing": ("IfcSlab", "LANDING"),
     "railing": ("IfcRailing", None),
 }
-
-
-def digest(path: Path) -> str:
-    h = sha256()
-    with Path(path).open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def _close_ring(pts):
@@ -377,7 +369,9 @@ def export_full_model_to_ifc(
     )
 
     site = ifcopenshell.api.run("root.create_entity", f, ifc_class="IfcSite", name="DefaultSite")
-    bldg = ifcopenshell.api.run("root.create_entity", f, ifc_class="IfcBuilding", name=str(model_doc.get("case_key", "sample:001")))
+    case_key = model_doc.get("case_key")
+    require(isinstance(case_key, str) and case_key.strip(), "模型缺少显式 case_key，禁止回退默认值")
+    bldg = ifcopenshell.api.run("root.create_entity", f, ifc_class="IfcBuilding", name=case_key.strip())
     ifcopenshell.api.run("aggregate.assign_object", f, relating_object=proj, products=[site])
     ifcopenshell.api.run("aggregate.assign_object", f, relating_object=site, products=[bldg])
 
@@ -536,7 +530,7 @@ def export_full_model_to_ifc(
 
     expected_table = dict(
         version="P27.1",
-        case_key=model_doc.get("case_key", "sample:001"),
+        case_key=case_key.strip(),
         unit="mm",
         storeys=[
             dict(storey_id=s["storey_id"], elevation_mm=float(s["z_mm"]))
@@ -919,13 +913,14 @@ def readback_full_ifc(ifc_path: Path, expected_table: dict, mapping: list[dict] 
     )
 
 
-def _pick_target_id(expected_table, ifc_class, preferred_prefix=None):
-    rows = [e for e in expected_table["elements"] if not e["is_aggregate"] and e["ifc_class"] == ifc_class]
+def _pick_target_id(expected_table, ifc_classes, preferred_prefix=None):
+    classes = (ifc_classes,) if isinstance(ifc_classes, str) else tuple(ifc_classes)
+    rows = [e for e in expected_table["elements"] if not e["is_aggregate"] and e["ifc_class"] in classes]
     if preferred_prefix:
         for r in rows:
             if r["element_id"].startswith(preferred_prefix):
                 return r["element_id"]
-    require(rows, f"找不到用于错例验证的 {ifc_class} 构件")
+    require(rows, f"找不到用于错例验证的 {'/'.join(classes)} 构件")
     return rows[0]["element_id"]
 
 
@@ -945,7 +940,7 @@ def run_adversarial_checks(
     results = {}
 
     # 1. +100 mm 临时偏移
-    shift_id = _pick_target_id(expected_table, "IfcColumn", "S-column-F2-KZ6")
+    shift_id = _pick_target_id(expected_table, ("IfcColumn", "IfcBeam", "IfcWall", "IfcSlab"), "S-column-F2-KZ6")
     copy_shift = work_dir / "adv_shift_100mm.ifc"
     shutil.copy2(ifc_path, copy_shift)
     f1 = ifcopenshell.open(str(copy_shift))
@@ -967,7 +962,7 @@ def run_adversarial_checks(
     )
 
     # 2. 删 1 件
-    drop_id = _pick_target_id(expected_table, "IfcSlab", "S-slab-F2-S-02")
+    drop_id = _pick_target_id(expected_table, ("IfcSlab", "IfcWall", "IfcBeam", "IfcColumn"), "S-slab-F2-S-02")
     copy_drop = work_dir / "adv_drop_one.ifc"
     shutil.copy2(ifc_path, copy_drop)
     f2 = ifcopenshell.open(str(copy_drop))
@@ -983,7 +978,7 @@ def run_adversarial_checks(
     )
 
     # 3. 同数量编号替换
-    swap_id = _pick_target_id(expected_table, "IfcFooting", "S-foundation-BASE-1")
+    swap_id = _pick_target_id(expected_table, ("IfcFooting", "IfcBeam", "IfcWall", "IfcColumn", "IfcSlab"), "S-foundation-BASE-1")
     fake_id = swap_id + "-FAKE"
     copy_swap = work_dir / "adv_swap_id.ifc"
     shutil.copy2(ifc_path, copy_swap)
@@ -1027,7 +1022,11 @@ def run_adversarial_checks(
     copy_test = work_dir / "adv_inject_test.ifc"
     shutil.copy2(ifc_path, copy_test)
     f4 = ifcopenshell.open(str(copy_test))
-    base_floor = next(s for s in f4.by_type("IfcBuildingStorey") if s.Name == "BASE")
+    storeys_f4 = list(f4.by_type("IfcBuildingStorey"))
+    base_floor = next(
+        (s for s in storeys_f4 if s.Name == "BASE"),
+        min(storeys_f4, key=lambda s: float(s.Elevation or 0.0)),
+    )
     fake_test = ifcopenshell.api.run("root.create_entity", f4, ifc_class="IfcSlab", name="TEST-STEP-01")
     fake_test.ObjectPlacement = _local_placement(f4, base_floor.ObjectPlacement, 0.0)
     f4.createIfcRelContainedInSpatialStructure(

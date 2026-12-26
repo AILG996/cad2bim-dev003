@@ -28,6 +28,11 @@ import numpy as np
 
 from cad2bim.defaults import CJK_FONT_CANDIDATES
 from cad2bim.eval.compare_v01 import ALL_CATS, IFC_CLASS_TO_CAT
+from cad2bim.pipeline.run_registry import (
+    read_conversion_metadata,
+    resolve_latest_case_ifc,
+    resolve_latest_run_dir,
+)
 
 STRUCT_CATS = [
     ("wall", "墙 (Wall)"),
@@ -141,14 +146,20 @@ def main() -> None:
     parser.add_argument("--pred-ifc", default=None)
     parser.add_argument("--ref-ifc", default=None)
     parser.add_argument("--work-dir", default=None)
+    parser.add_argument("--case-id", default=None, help="可选：当 --pred-ifc 为批次目录时指定题号")
     parser.add_argument("--out-root", type=Path, default=None)
     parser.add_argument("--pack-dir", type=Path, default=None)
     parser.add_argument("--cases", nargs="*", default=None)
     args = parser.parse_args()
 
     if args.out_root and args.pack_dir:
-        root = args.out_root.resolve()
+        root = resolve_latest_run_dir(args.out_root)
         pack = args.pack_dir.resolve()
+        run_meta = read_conversion_metadata(root)
+        print(
+            f"[cat_views] 自动锁定最新转换批次：{root} | "
+            f"run_id={run_meta['run_id']} | conversion_generated_at={run_meta['generated_at'] or '-'}"
+        )
         if args.cases:
             cids = list(args.cases)
         else:
@@ -162,7 +173,10 @@ def main() -> None:
             for o in outs:
                 print(o)
     elif args.pred_ifc and args.ref_ifc and args.work_dir:
-        for o in render_cat_overlay_grid(args.pred_ifc, args.ref_ifc, args.work_dir):
+        pred_p = Path(args.pred_ifc).resolve()
+        if pred_p.is_dir():
+            pred_p = resolve_latest_case_ifc(pred_p, case_id=args.case_id or Path(args.work_dir).resolve().name)
+        for o in render_cat_overlay_grid(pred_p, args.ref_ifc, args.work_dir):
             print(o)
     else:
         parser.error("请提供 (--pred-ifc --ref-ifc --work-dir) 或 (--out-root --pack-dir)")

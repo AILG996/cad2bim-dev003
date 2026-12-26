@@ -97,7 +97,7 @@ def parse_instruction(instruction_path: str | Path) -> dict:
                     "raw_text": s,
                 }
 
-        # 3. 原点轴交点定义（如“以首层建筑平面 1 轴与 A 轴的交点为平面原点”）
+        # 3. 原点轴交点定义（如“以首层建筑平面 1 轴与 A 轴的交点为平面原点”，兼容 1/01、D-1、2-1）
         if origin_info is None:
             m_orig = re.search(
                 r"以([^，。；]*?)([0-9A-Za-z][0-9A-Za-z/\-]*)\s*轴与\s*([0-9A-Za-z][0-9A-Za-z/\-]*)\s*轴的交点为平面原点",
@@ -111,6 +111,51 @@ def parse_instruction(instruction_path: str | Path) -> dict:
                     "source_line": idx,
                     "raw_text": s,
                 }
+        # 3b. 可选的跨基准层原点偏移（如初赛 005：“即首层建筑平面 1 轴与 A 轴交点坐标为 (0, 10.000) 米”）
+        m_ref_off = re.search(
+            r"即\s*([^，。；]*?)([0-9A-Za-z][0-9A-Za-z/\-]*)\s*轴与\s*([0-9A-Za-z][0-9A-Za-z/\-]*)\s*轴交点坐标为\s*"
+            r"[(（]\s*(-?\d+(?:\.\d+)?)\s*[,，]\s*(-?\d+(?:\.\d+)?)\s*[)）]\s*(毫米|米|mm|m)",
+            s,
+        )
+        if m_ref_off and origin_info is not None:
+            origin_info["ref_storey_offset"] = {
+                "storey_hint": m_ref_off.group(1).strip(),
+                "axis_a": m_ref_off.group(2).strip(),
+                "axis_b": m_ref_off.group(3).strip(),
+                "offset_xy_mm": [
+                    round(_to_mm(m_ref_off.group(4), m_ref_off.group(6)), 3),
+                    round(_to_mm(m_ref_off.group(5), m_ref_off.group(6)), 3),
+                ],
+                "source_line": idx,
+            }
+        # 3c. 可选的跨基准层正 X/Y 轴方向及间距（如“（首层由 1 轴指向 2 轴），两轴间距 3.600 米”“（...；首层由 A 轴指向 B 轴，两轴间距 8.100 米）”）
+        if origin_info is not None and "ref_storey_offset" in origin_info:
+            ro = origin_info["ref_storey_offset"]
+            _m_py_cur = re.search(
+                r"正\s*Y\s*由\s*([0-9A-Za-z][0-9A-Za-z/\-]*)\s*轴指向\s*([0-9A-Za-z][0-9A-Za-z/\-]*)\s*轴",
+                s,
+            )
+            for m_sec in re.finditer(
+                r"首层由\s*([0-9A-Za-z][0-9A-Za-z/\-]*)\s*轴指向\s*([0-9A-Za-z][0-9A-Za-z/\-]*)\s*轴"
+                r"(?:[）)]?\s*[,，；;]?\s*两轴间距\s*([0-9]+(?:\.[0-9]+)?)\s*(毫米|米|mm|m))?",
+                s,
+            ):
+                fa, ta = m_sec.group(1).strip(), m_sec.group(2).strip()
+                if fa == ro["axis_a"]:
+                    ro.setdefault("pos_x_axes", [fa, ta])
+                elif fa == ro["axis_b"]:
+                    ro.setdefault("pos_y_axes", [fa, ta])
+                elif _m_py_cur is not None and m_sec.start() > _m_py_cur.start():
+                    ro.setdefault("pos_y_axes", [fa, ta])
+                else:
+                    ro.setdefault("pos_x_axes", [fa, ta])
+                if m_sec.group(3) and m_sec.group(4):
+                    ro.setdefault("spacings_mm", []).append({
+                        "from_axis": fa,
+                        "to_axis": ta,
+                        "distance_mm": round(_to_mm(m_sec.group(3), m_sec.group(4)), 3),
+                        "source_line": idx,
+                    })
 
         # 4. 正 X / 正 Y 方向（如“正 X 由 1 轴指向 3 轴，正 Y 由 A 轴指向 F 轴”）
         m_px = re.search(r"正\s*X\s*由\s*([0-9A-Za-z][0-9A-Za-z/\-]*)\s*轴指向\s*([0-9A-Za-z][0-9A-Za-z/\-]*)\s*轴", s)

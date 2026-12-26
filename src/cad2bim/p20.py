@@ -2,11 +2,11 @@
 
 import argparse
 from datetime import datetime
-import hashlib
 from pathlib import Path
 import sys
 import webbrowser
 
+from cad2bim.common import sha256_file as sha256
 from cad2bim.geo.column_sections import require
 from cad2bim.geo.compare import (
     actual_inventory,
@@ -16,14 +16,6 @@ from cad2bim.geo.compare import (
     expected_inventory,
 )
 from cad2bim.p02 import dump, embedded, load
-
-
-def sha256(path):
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _resolve_bound_dir(explicit, report_value, label):

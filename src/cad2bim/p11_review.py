@@ -98,8 +98,12 @@ def prepare(run, summary, rows, grid, matrix, cols, held, single, checks):
                         for line in entity["paths_mm"]
                     ]
                 )
-        label = one((r for r in rows if r["id"] == prov["label_id"]), "柱号原文")
-        data.append(dict(record=e, check=check, detail=paths, label_xy=transform(matrix, label["anchor_mm"])))
+        if prov.get("label_id") is not None:
+            label = one((r for r in rows if r["id"] == prov["label_id"]), "柱号原文")
+            label_xy = transform(matrix, label["anchor_mm"])
+        else:
+            label_xy = e["center_mm"]
+        data.append(dict(record=e, check=check, detail=paths, label_xy=label_xy))
     links = {}
     for label in ("single", "batch"):
         links[label] = {

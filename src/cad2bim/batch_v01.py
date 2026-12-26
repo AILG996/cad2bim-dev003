@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
-import json
 import os
 import sys
 import time
@@ -25,6 +24,14 @@ from pathlib import Path
 from cad2bim.adapters.codex_bridge import EVIDENCE_POLICIES
 from cad2bim.defaults import IGNORED_REFERENCE_FILENAME
 from cad2bim.io.manifest import scan_case_dirs
+from cad2bim.pipeline.run_registry import (
+    BATCH_SUMMARY_FILENAME,
+    RUN_META_FILENAME,
+    make_run_timestamp,
+    prepare_timestamped_run_dir,
+    write_json_atomic,
+    write_latest_pointer,
+)
 from cad2bim.pipeline_v01 import run_pipeline_v01
 
 
@@ -34,6 +41,7 @@ def _run_one(payload: dict) -> dict:
     out_path = Path(payload["out_path"])
     do_eval = payload["do_eval"]
     evidence_policy = payload.get("evidence_policy", "balanced")
+    run_id = payload.get("run_id")
     cid = entry["case_id"]
     cdir = Path(entry["case_dir"])
     odir = out_path / cid
@@ -42,12 +50,21 @@ def _run_one(payload: dict) -> dict:
         "case_key": entry["case_key"],
         "status": "failed",
         "evidence_policy": evidence_policy,
+        "run_id": run_id,
     }
     t0 = time.perf_counter()
     try:
-        summary = run_pipeline_v01(cdir, odir, evidence_policy=evidence_policy)
+        summary = run_pipeline_v01(
+            cdir,
+            odir,
+            evidence_policy=evidence_policy,
+            run_id=run_id,
+        )
         row.update({
             "status": "ok",
+            "run_id": summary.get("run_id") or run_id,
+            "generated_at": summary.get("generated_at"),
+            "ifc_mtime": summary.get("ifc_mtime"),
             "elapsed_seconds": summary["elapsed_seconds"],
             "views_detected": summary["views_detected"],
             "storey_count": len(summary.get("storeys", [])),
@@ -72,6 +89,8 @@ def _run_one(payload: dict) -> dict:
                 cats = ev["categories"]
                 row["eval"] = {
                     "approx_total_score_100": ev["approx_total_score_100"],
+                    "instance_approx_score_100": ev.get("instance_approx_score_100"),
+                    "bim_edit_3axis": ev.get("bim_edit_3axis"),
                     "wall_p": cats["wall"]["precision"],
                     "wall_r": cats["wall"]["recall"],
                     "wall_f1": cats["wall"]["f1"],
@@ -129,12 +148,24 @@ def run_batch_v01(
     workers: int = 1,
     package_zip: str | Path | None = None,
     evidence_policy: str = "balanced",
+    timestamped: bool = True,
+    run_prefix: str = "run",
 ) -> dict:
     if evidence_policy not in EVIDENCE_POLICIES:
         raise ValueError(f"不支持的证据策略: {evidence_policy!r}，仅允许 {EVIDENCE_POLICIES}")
     pack_path = Path(pack_dir).resolve()
-    out_path = Path(out_root).resolve()
-    out_path.mkdir(parents=True, exist_ok=True)
+    base_out_root = Path(out_root).resolve()
+    start_ts = make_run_timestamp()
+    batch_run_id = start_ts["run_id"]
+    start_iso = start_ts["generated_at"]
+
+    if timestamped:
+        run_dir, batch_run_id = prepare_timestamped_run_dir(
+            base_out_root, prefix=run_prefix, run_id=batch_run_id
+        )
+    else:
+        run_dir = base_out_root
+        run_dir.mkdir(parents=True, exist_ok=True)
 
     scan = scan_case_dirs(pack_path, pack_id=pack_path.name)
     case_entries = scan["cases"]
@@ -143,7 +174,13 @@ def run_batch_v01(
         case_entries = [c for c in case_entries if c["case_id"] in wanted]
 
     payloads = [
-        {"entry": entry, "out_path": str(out_path), "do_eval": do_eval, "evidence_policy": evidence_policy}
+        {
+            "entry": entry,
+            "out_path": str(run_dir),
+            "do_eval": do_eval,
+            "evidence_policy": evidence_policy,
+            "run_id": batch_run_id,
+        }
         for entry in case_entries
     ]
     if workers <= 1 or len(payloads) <= 1:
@@ -170,6 +207,7 @@ def run_batch_v01(
                         "case_id": entry["case_id"],
                         "case_key": entry["case_key"],
                         "status": "failed",
+                        "run_id": batch_run_id,
                         "error": f"{type(exc).__name__}: {exc}",
                         "wall_seconds": 0.0,
                     }
@@ -182,9 +220,24 @@ def run_batch_v01(
 
     ok_rows = [r for r in results if r["status"] == "ok"]
     eval_rows = [r for r in ok_rows if "eval" in r]
+    inst_scores = [
+        float(r["eval"]["instance_approx_score_100"])
+        for r in eval_rows
+        if isinstance((r.get("eval") or {}).get("instance_approx_score_100"), (int, float))
+    ]
+    finish_ts = make_run_timestamp()
+    finished_iso = finish_ts["generated_at"]
+    finished_epoch = finish_ts["generated_at_epoch"]
+
     summary_doc = {
+        "run_id": batch_run_id,
+        "started_at": start_iso,
+        "generated_at": finished_iso,
+        "generated_at_epoch": finished_epoch,
         "pack_dir": str(pack_path),
-        "out_root": str(out_path),
+        "base_out_root": str(base_out_root),
+        "out_root": str(run_dir),
+        "timestamped": bool(timestamped),
         "evidence_policy": evidence_policy,
         "total_cases": len(results),
         "ok_cases": len(ok_rows),
@@ -192,6 +245,11 @@ def run_batch_v01(
         "avg_approx_score_100": (
             round(sum(r["eval"]["approx_total_score_100"] for r in eval_rows) / len(eval_rows), 2)
             if eval_rows
+            else None
+        ),
+        "avg_instance_score_100": (
+            round(sum(inst_scores) / len(inst_scores), 2)
+            if inst_scores
             else None
         ),
         "avg_wall_f1": (
@@ -204,11 +262,40 @@ def run_batch_v01(
     }
     if package_zip:
         expected_ids = [entry["case_id"] for entry in case_entries]
-        summary_doc["submission"] = package_submission(out_path, package_zip, expected_ids)
-    (out_path / "batch_v01_summary.json").write_text(
-        json.dumps(summary_doc, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+        summary_doc["submission"] = package_submission(run_dir, package_zip, expected_ids)
+    write_json_atomic(run_dir / BATCH_SUMMARY_FILENAME, summary_doc)
+    write_json_atomic(run_dir / RUN_META_FILENAME, {
+        "schema_version": 1,
+        "kind": "batch",
+        "run_id": batch_run_id,
+        "started_at": start_iso,
+        "generated_at": finished_iso,
+        "generated_at_epoch": finished_epoch,
+        "pack_dir": str(pack_path),
+        "base_out_root": str(base_out_root),
+        "out_root": str(run_dir),
+        "timestamped": bool(timestamped),
+        "evidence_policy": evidence_policy,
+        "total_cases": len(results),
+        "ok_cases": len(ok_rows),
+        "failed_cases": len(results) - len(ok_rows),
+        "cases": [r["case_id"] for r in ok_rows],
+    })
+    if timestamped and len(ok_rows) > 0:
+        latest_ptr = write_latest_pointer(
+            base_out_root,
+            run_dir,
+            run_id=batch_run_id,
+            generated_at=finished_iso,
+            kind="batch",
+            extra={
+                "pack_dir": str(pack_path),
+                "ok_cases": len(ok_rows),
+                "total_cases": len(results),
+                "cases": [r["case_id"] for r in ok_rows],
+            },
+        )
+        summary_doc["latest_pointer"] = str(latest_ptr)
     return summary_doc
 
 
@@ -217,6 +304,17 @@ def _fmt_pct(v) -> str:
 
 
 def _print_table(summary_doc: dict) -> None:
+    run_id = summary_doc.get("run_id") or "-"
+    generated_at = summary_doc.get("generated_at") or "-"
+    out_root = summary_doc.get("out_root") or "-"
+    meta_line = f"批次号 {run_id} | 生成时间 {generated_at} | 输出目录 {out_root}"
+    if summary_doc.get("timestamped"):
+        latest_ptr = summary_doc.get("latest_pointer")
+        if latest_ptr:
+            meta_line += f" | LATEST.json 已更新 ({latest_ptr})"
+        elif summary_doc.get("ok_cases", 0) > 0:
+            meta_line += " | LATEST.json 已更新"
+    print(meta_line)
     print(f"批量跑通结果：{summary_doc['ok_cases']}/{summary_doc['total_cases']} 成功")
     header = (
         f"{'题号':<5} {'耗时':>6} {'有效/失败':>9} "
@@ -239,9 +337,14 @@ def _print_table(summary_doc: dict) -> None:
             f"{_fmt_pct(ev.get('stair_f1')):>6} {_fmt_pct(ev.get('railing_f1')):>6} {sc:>7}"
         )
     if summary_doc.get("avg_approx_score_100") is not None:
+        inst_part = (
+            f" | 实例级均分 = {summary_doc['avg_instance_score_100']:.2f}/100"
+            if summary_doc.get("avg_instance_score_100") is not None
+            else ""
+        )
         print(
             f"全包均值：墙 F1 = {summary_doc['avg_wall_f1']*100:.1f}% | "
-            f"八类近似总分 = {summary_doc['avg_approx_score_100']:.2f}/100"
+            f"八类近似总分 = {summary_doc['avg_approx_score_100']:.2f}/100{inst_part}"
         )
     if summary_doc.get("submission"):
         sub = summary_doc["submission"]
@@ -262,6 +365,16 @@ def main(argv: list[str] | None = None) -> int:
         default="balanced",
         help="证据门禁策略：strict 仅导出 T1+T2，balanced 允许高置信 T1+T2 与带告警的必要 T3",
     )
+    parser.add_argument(
+        "--flat",
+        action="store_true",
+        help="平铺模式：直接输出到 --out-root，不创建 run_YYYYMMDD_HHMMSS 子目录（默认创建时间戳批次目录并更新 LATEST.json）",
+    )
+    parser.add_argument(
+        "--run-prefix",
+        default="run",
+        help="时间戳批次子目录前缀（默认 'run'，生成 <prefix>_YYYYMMDD_HHMMSS）",
+    )
     args = parser.parse_args(argv)
 
     summary_doc = run_batch_v01(
@@ -272,6 +385,8 @@ def main(argv: list[str] | None = None) -> int:
         workers=max(1, args.workers),
         package_zip=args.package_zip,
         evidence_policy=args.evidence_policy,
+        timestamped=not args.flat,
+        run_prefix=args.run_prefix,
     )
     _print_table(summary_doc)
     return 0 if summary_doc["failed_cases"] == 0 else 1

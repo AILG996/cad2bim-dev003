@@ -22,20 +22,27 @@ from shapely.ops import polygonize
 from shapely.strtree import STRtree
 
 from cad2bim.geo.grid_aligner import apply_transform_2d
-from cad2bim.views.dxf_utils import get_text_anchor_xy, get_text_content, iter_filtered_entities
+from cad2bim.views.dxf_utils import (
+    decode_dxf_escapes,
+    get_effective_handle,
+    get_text_anchor_xy,
+    get_text_content,
+    iter_filtered_entities,
+)
 
 
 def _is_column_layer(layer_name: str, allow_hatch_layer: bool = False) -> bool:
-    u = layer_name.upper()
+    decoded = decode_dxf_escapes(layer_name or "")
+    u = decoded.upper()
     if any(skip in u for skip in ("TEXT", "DIM", "REIN", "HOOP", "MAINBAR", "FOCUS", "LOCAL", "PATT")):
         return False
-    if any(skip_cn in layer_name for skip_cn in ("标注", "箍筋", "纵筋", "文字", "表", "说明")):
+    if any(skip_cn in decoded for skip_cn in ("标注", "箍筋", "纵筋", "文字", "表", "说明")):
         return False
-    if allow_hatch_layer and "柱涂实" in layer_name:
+    if allow_hatch_layer and ("柱涂实" in decoded or ("填充" in decoded and "柱" in decoded)):
         return True
     if u in ("S_CL", "S-CL", "CL") or u.endswith(("_CL", "-CL")):
         return True
-    return any(k in u for k in ("COL", "ZHU")) or ("柱" in layer_name)
+    return any(k in u for k in ("COL", "ZHU")) or ("柱" in decoded)
 
 
 def _insert_geom_only_bbox(ent):
@@ -55,26 +62,124 @@ def _insert_geom_only_bbox(ent):
         return None
 
 
-def _valid_col_poly(poly: Polygon) -> Polygon | None:
-    if not poly.is_valid or poly.area < 30000.0 or poly.area > 2500000.0:
+def _strip_collinear_ring_vertices(
+    coords: list[tuple[float, float]],
+    angle_tol_deg: float = 3.0,
+) -> list[tuple[float, float]]:
+    """移除闭合多边形外环上的重复点与共线冗余中点（含首尾衔接处）。"""
+    raw = [(float(x), float(y)) for x, y in coords[:-1]] if len(coords) >= 2 else []
+    pts: list[tuple[float, float]] = []
+    for p in raw:
+        if not pts or math.hypot(p[0] - pts[-1][0], p[1] - pts[-1][1]) >= 1e-3:
+            pts.append(p)
+    while len(pts) >= 2 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) < 1e-3:
+        pts.pop()
+    if len(pts) < 3:
+        return pts
+
+    cos_tol = math.cos(math.radians(angle_tol_deg))
+    changed = True
+    while changed and len(pts) >= 4:
+        changed = False
+        n = len(pts)
+        next_pts: list[tuple[float, float]] = []
+        for i in range(n):
+            prev_p = pts[(i - 1) % n]
+            cur_p = pts[i]
+            nxt_p = pts[(i + 1) % n]
+            v1x, v1y = cur_p[0] - prev_p[0], cur_p[1] - prev_p[1]
+            v2x, v2y = nxt_p[0] - cur_p[0], nxt_p[1] - cur_p[1]
+            l1, l2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
+            if l1 < 1e-3 or l2 < 1e-3:
+                changed = True
+                continue
+            dot = (v1x * v2x + v1y * v2y) / (l1 * l2)
+            if dot >= cos_tol:
+                changed = True
+                continue
+            next_pts.append(cur_p)
+        pts = next_pts
+    return pts
+
+
+def _valid_col_poly(poly: Polygon, has_nearby_col_mark: bool = False) -> Polygon | None:
+    if poly is None or poly.is_empty or not poly.is_valid or poly.interiors or poly.area < 30000.0 or poly.area > 2500000.0:
         return None
     mrr = poly.minimum_rotated_rectangle
     if not mrr.is_valid or mrr.area <= 0:
         return None
     rectangularity = poly.area / mrr.area
-    if rectangularity < 0.72:
-        return None
     coords = list(mrr.exterior.coords)
     if len(coords) < 5:
         return None
     e1 = math.hypot(coords[1][0] - coords[0][0], coords[1][1] - coords[0][1])
     e2 = math.hypot(coords[2][0] - coords[1][0], coords[2][1] - coords[1][1])
     short_s, long_s = min(e1, e2), max(e1, e2)
-    if short_s < 180.0 or long_s > 1800.0:
+
+    # 1. 标准矩形/近似矩形柱通道（保持既有口径零回归）
+    if rectangularity >= 0.72:
+        if short_s < 180.0 or long_s > 1800.0:
+            return None
+        if short_s > 0 and (long_s / short_s) > 3.5:
+            return None
+        return poly
+
+    # 2. 正交异形暗柱通道（L/T/十字/阶梯型 YBZ/GBZ/AZ，保留真实多边形轮廓）
+    if rectangularity < 0.38:
         return None
-    if short_s > 0 and (long_s / short_s) > 3.5:
+    simp = poly.simplify(5.0, preserve_topology=True)
+    if simp.is_empty or not simp.is_valid or simp.geom_type != "Polygon":
         return None
-    return poly
+    if simp.area < 60_000.0 or simp.area > 2_500_000.0:
+        return None
+    minx, miny, maxx, maxy = simp.bounds
+    if max(maxx - minx, maxy - miny) > 3200.0 or long_s > 3000.0:
+        return None
+    if short_s <= 0.0 or (long_s / short_s) > 5.0:
+        return None
+
+    pts = _strip_collinear_ring_vertices(list(simp.exterior.coords), angle_tol_deg=3.0)
+    if not (6 <= len(pts) <= 12):
+        return None
+
+    n_pts = len(pts)
+    edge_vecs: list[tuple[float, float]] = []
+    edge_lens: list[float] = []
+    for idx in range(n_pts):
+        p0 = pts[idx]
+        p1 = pts[(idx + 1) % n_pts]
+        dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+        elen = math.hypot(dx, dy)
+        if elen < 179.5:
+            return None
+        edge_lens.append(elen)
+        edge_vecs.append((dx / elen, dy / elen))
+
+    sin_tol = math.sin(math.radians(3.0))
+    cos_tol = math.cos(math.radians(3.0))
+    for idx in range(n_pts):
+        ux0, uy0 = edge_vecs[idx]
+        ux1, uy1 = edge_vecs[(idx + 1) % n_pts]
+        dot = ux0 * ux1 + uy0 * uy1
+        if not (abs(dot) <= sin_tol or dot >= cos_tol):
+            return None
+
+    clean_poly = Polygon(pts)
+    if not clean_poly.is_valid or clean_poly.area < 60_000.0 or clean_poly.area > 2_500_000.0:
+        return None
+
+    # 肢厚合理性校验：至少约 170~180 mm 实肢，且排除无标注的粗大非柱实块
+    eroded_min = clean_poly.buffer(-85.0)
+    if eroded_min.is_empty or eroded_min.area <= 0.0:
+        return None
+    eroded_thick = clean_poly.buffer(-300.0)
+    if not has_nearby_col_mark and (eroded_thick.area / clean_poly.area) > 0.85:
+        return None
+    min_edge = min(edge_lens)
+    max_limb = 800.0 if has_nearby_col_mark else 600.0
+    if not (170.0 <= min_edge <= max_limb):
+        return None
+    return clean_poly
 
 
 def _extract_column_polygons(
@@ -100,6 +205,7 @@ def _extract_column_polygons(
         if not (is_col or is_hatch_col):
             continue
 
+        ent_hdl = get_effective_handle(ent)
         if et == "LWPOLYLINE":
             pts = [(float(p[0]), float(p[1])) for p in ent.get_points()]
             if len(pts) < 2:
@@ -112,12 +218,12 @@ def _extract_column_polygons(
                 gpts = [apply_transform_2d(p, mat) for p in pts]
                 vp = _valid_col_poly(Polygon(gpts))
                 if vp is not None:
-                    raw_polys.append((vp, ent.dxf.handle))
+                    raw_polys.append((vp, ent_hdl))
             else:
                 for a, b in zip(pts, pts[1:]):
                     ga, gb = apply_transform_2d(a, mat), apply_transform_2d(b, mat)
                     if math.hypot(gb[0] - ga[0], gb[1] - ga[1]) >= 100.0:
-                        loose_lines.append((LineString([ga, gb]), ent.dxf.handle))
+                        loose_lines.append((LineString([ga, gb]), ent_hdl))
 
         elif et == "LINE":
             s, t = ent.dxf.start, ent.dxf.end
@@ -126,7 +232,7 @@ def _extract_column_polygons(
                 continue
             ga, gb = apply_transform_2d((float(s.x), float(s.y)), mat), apply_transform_2d((float(t.x), float(t.y)), mat)
             if math.hypot(gb[0] - ga[0], gb[1] - ga[1]) >= 100.0:
-                loose_lines.append((LineString([ga, gb]), ent.dxf.handle))
+                loose_lines.append((LineString([ga, gb]), ent_hdl))
 
         elif et == "INSERT":
             pt = ent.dxf.insert
@@ -144,7 +250,7 @@ def _extract_column_polygons(
             gpts = [apply_transform_2d(p, mat) for p in corners_loc]
             vp = _valid_col_poly(Polygon(gpts))
             if vp is not None:
-                raw_polys.append((vp, ent.dxf.handle))
+                raw_polys.append((vp, ent_hdl))
 
         elif et == "SOLID":
             try:
@@ -160,7 +266,7 @@ def _extract_column_polygons(
                 if vp is None:
                     vp = _valid_col_poly(Polygon([gpts[0], gpts[1], gpts[3], gpts[2]]))
                 if vp is not None:
-                    raw_polys.append((vp, ent.dxf.handle))
+                    raw_polys.append((vp, ent_hdl))
             except Exception:
                 continue
 
@@ -182,7 +288,7 @@ def _extract_column_polygons(
                 gpts = [apply_transform_2d(p, mat) for p in pts_loc]
                 vp = _valid_col_poly(Polygon(gpts))
                 if vp is not None:
-                    raw_polys.append((vp, ent.dxf.handle))
+                    raw_polys.append((vp, ent_hdl))
 
     # 对散线段执行 polygonize 自动闭合柱矩形（保留真实来源句柄，禁止伪造 "polygonized"）
     if loose_lines:
@@ -335,15 +441,43 @@ def detect_columns_in_arch_view(
 
 
 def _median_short_side_mm(raw_polys: list[tuple[Polygon, str]]) -> float:
-    sides: list[float] = []
+    """
+    估算柱截面短边中位数（供识别 2:1 放大柱配筋详图）：
+    优先仅统计标准矩形柱（rectangularity >= 0.72）的最小外接矩形短边；
+    若整图仅含正交异形暗柱（L/T/十字），改用其最小外环边长（即真实肢厚），
+    防止 1:1 的 1000×1200 mm 暗柱被误判为 2:1 放大详图而整图跳过。
+    """
+    rect_sides: list[float] = []
+    ortho_limb_sides: list[float] = []
     for poly, _ in raw_polys:
+        if poly is None or poly.is_empty or not poly.is_valid:
+            continue
         mrr = poly.minimum_rotated_rectangle
+        if not mrr.is_valid or mrr.area <= 0.0:
+            continue
         coords = list(mrr.exterior.coords)
-        if len(coords) >= 5:
-            e1 = math.hypot(coords[1][0] - coords[0][0], coords[1][1] - coords[0][1])
-            e2 = math.hypot(coords[2][0] - coords[1][0], coords[2][1] - coords[1][1])
-            sides.append(min(e1, e2))
-    return float(np.median(sides)) if sides else 0.0
+        if len(coords) < 5:
+            continue
+        e1 = math.hypot(coords[1][0] - coords[0][0], coords[1][1] - coords[0][1])
+        e2 = math.hypot(coords[2][0] - coords[1][0], coords[2][1] - coords[1][1])
+        if (poly.area / mrr.area) >= 0.72:
+            rect_sides.append(min(e1, e2))
+        else:
+            simp = poly.simplify(5.0, preserve_topology=True)
+            if not simp.is_empty and simp.geom_type == "Polygon":
+                ring = _strip_collinear_ring_vertices(list(simp.exterior.coords), angle_tol_deg=3.0)
+                if len(ring) >= 4:
+                    elens = [
+                        math.hypot(ring[(i + 1) % len(ring)][0] - ring[i][0], ring[(i + 1) % len(ring)][1] - ring[i][1])
+                        for i in range(len(ring))
+                    ]
+                    if elens:
+                        ortho_limb_sides.append(min(elens))
+    if rect_sides:
+        return float(np.median(rect_sides))
+    if ortho_limb_sides:
+        return float(np.median(ortho_limb_sides))
+    return 0.0
 
 
 def extend_columns_z_extents(
@@ -833,3 +967,240 @@ def fill_vertical_column_gaps(
             curr_pts.append(pa)
             filled += 1
     return filled
+
+
+_SCHED_TITLE_RE = re.compile(r"(?:框架柱表|剪力墙边缘构件表|边缘构件表|暗柱表|柱一览表|柱表)")
+_SCHED_MARK_RE = re.compile(
+    r"(?<![A-Za-z])(KZZ|KZ|YBZ|GBZ|AZ|TZ|LZ|GZ)\s*[-]?\s*(\d+[A-Za-z]?)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_SCHED_SECT_RE = re.compile(r"(?<!\d)(\d{3,4})\s*[xX×\*]\s*(\d{3,4})(?!\d)")
+
+
+def _extract_schedule_texts(doc_struct, max_depth: int = 6) -> list[tuple[float, float, str, float]]:
+    """递归提取模型空间与嵌套图块内的所有文字（带块级缓存、环路检测与深度上限）。"""
+    if doc_struct is None:
+        return []
+    blk_text_cache: dict[str, bool] = {}
+
+    def _block_has_text(blk_name: str, visiting: frozenset[str], depth: int) -> bool:
+        cached = blk_text_cache.get(blk_name)
+        if cached is not None:
+            return cached
+        if depth > max_depth or blk_name in visiting:
+            return False
+        try:
+            blk = doc_struct.blocks.get(blk_name)
+        except Exception:
+            blk_text_cache[blk_name] = False
+            return False
+        if blk is None:
+            blk_text_cache[blk_name] = False
+            return False
+        next_vis = visiting | {blk_name}
+        hit_cycle = False
+        for child in blk:
+            et = child.dxftype()
+            if et in ("TEXT", "MTEXT", "ATTRIB"):
+                blk_text_cache[blk_name] = True
+                return True
+            if et == "INSERT":
+                if getattr(child, "attribs", None):
+                    blk_text_cache[blk_name] = True
+                    return True
+                sub_name = str(child.dxf.get("name", "") or "")
+                if sub_name in next_vis:
+                    hit_cycle = True
+                elif sub_name and _block_has_text(sub_name, next_vis, depth + 1):
+                    blk_text_cache[blk_name] = True
+                    return True
+        if not hit_cycle and depth < max_depth:
+            blk_text_cache[blk_name] = False
+        return False
+
+    out: list[tuple[float, float, str, float]] = []
+
+    def _text_height(ent) -> float:
+        et = ent.dxftype()
+        try:
+            if et == "MTEXT":
+                return float(ent.dxf.get("char_height", 0.0) or 0.0)
+            return float(ent.dxf.get("height", 0.0) or 0.0)
+        except Exception:
+            return 0.0
+
+    def _walk(entities, visiting: frozenset[str], depth: int) -> None:
+        for ent in entities:
+            et = ent.dxftype()
+            if et in ("TEXT", "MTEXT"):
+                txt = get_text_content(ent)
+                if txt:
+                    try:
+                        tx, ty = get_text_anchor_xy(ent)
+                        out.append((float(tx), float(ty), txt, _text_height(ent)))
+                    except Exception:
+                        pass
+            elif et == "INSERT":
+                try:
+                    for att in getattr(ent, "attribs", ()) or ():
+                        raw = decode_dxf_escapes(str(att.dxf.get("text", "") or ""))
+                        txt = raw.replace("\r", " ").replace("\n", " ").strip()
+                        if txt:
+                            tx, ty = get_text_anchor_xy(att)
+                            out.append((float(tx), float(ty), txt, float(att.dxf.get("height", 0.0) or 0.0)))
+                except Exception:
+                    pass
+                if depth < max_depth:
+                    blk_name = str(ent.dxf.get("name", "") or "")
+                    if blk_name and blk_name not in visiting and _block_has_text(blk_name, visiting, depth + 1):
+                        try:
+                            children = list(ent.virtual_entities())
+                        except Exception:
+                            continue
+                        _walk(children, visiting | {blk_name}, depth + 1)
+
+    try:
+        _walk(doc_struct.modelspace(), frozenset(), 0)
+    except Exception:
+        return out
+    return out
+
+
+def _parse_valid_col_section(txt: str) -> tuple[float, float] | None:
+    for m in _SCHED_SECT_RE.finditer(txt):
+        b_val = float(m.group(1))
+        h_val = float(m.group(2))
+        if 180.0 <= b_val <= 2000.0 and 180.0 <= h_val <= 2000.0:
+            return (b_val, h_val)
+    return None
+
+
+def _extract_col_marks(txt: str) -> list[str]:
+    marks: list[str] = []
+    seen: set[str] = set()
+    for m in _SCHED_MARK_RE.finditer(txt):
+        norm = f"{m.group(1).upper()}{m.group(2).upper()}"
+        if norm not in seen:
+            seen.add(norm)
+            marks.append(norm)
+    return marks
+
+
+def parse_column_schedule_table(doc_struct) -> dict[str, tuple[float, float]]:
+    """
+    扫描结构图模型空间及嵌套块中的柱表（`柱表` / `框架柱表` / `剪力墙边缘构件表` 等），
+    解析同表同行或同列配对的柱编号（`KZ|YBZ|GBZ|AZ|TZ|LZ|GZ`）与截面尺寸 `BxH`（180..2000 mm），
+    返回 `{norm_mark: (b_mm, h_mm)}`。
+    """
+    texts = _extract_schedule_texts(doc_struct, max_depth=6)
+    if not texts:
+        return {}
+
+    headers = [it for it in texts if len(it[2]) <= 40 and _SCHED_TITLE_RE.search(it[2])]
+    if not headers:
+        return {}
+
+    result: dict[str, tuple[float, float]] = {}
+
+    for hx, hy, _htxt, h_height in headers:
+        win = [
+            it for it in texts
+            if (hx - 30000.0) <= it[0] <= (hx + 30000.0)
+            and (hy - 45000.0) <= it[1] <= (hy + 15000.0)
+        ]
+        if len(win) < 2:
+            continue
+
+        pos_heights = [it[3] for it in win if it[3] > 0.0]
+        med_h = float(np.median(pos_heights)) if pos_heights else (h_height if h_height > 0.0 else 250.0)
+        row_tol = min(800.0, max(1.5 * med_h, 5.0))
+        col_tol = min(2000.0, max(5.0 * med_h, 20.0))
+        max_row_dx = max(60.0 * med_h, 15000.0)
+        max_col_dy = max(30.0 * med_h, 10000.0)
+
+        mark_items: list[tuple[float, float, list[str]]] = []
+        sect_items: list[tuple[float, float, tuple[float, float]]] = []
+
+        for tx, ty, txt, _th in win:
+            marks = _extract_col_marks(txt)
+            sect = _parse_valid_col_section(txt)
+            if marks and sect is not None:
+                for mk in marks:
+                    result.setdefault(mk, sect)
+                continue
+            if marks:
+                mark_items.append((tx, ty, marks))
+            elif sect is not None:
+                sect_items.append((tx, ty, sect))
+
+        if not mark_items or not sect_items:
+            continue
+
+        # 按 Y 坐标聚成水平表行
+        all_nodes: list[tuple[float, float, str, object]] = [
+            (x, y, "mark", mks) for x, y, mks in mark_items
+        ] + [
+            (x, y, "sect", sc) for x, y, sc in sect_items
+        ]
+        all_nodes.sort(key=lambda it: (-it[1], it[0]))
+        rows: list[list[tuple[float, float, str, object]]] = []
+        for node in all_nodes:
+            if rows and abs(node[1] - rows[-1][0][1]) <= row_tol:
+                rows[-1].append(node)
+            else:
+                rows.append([node])
+
+        # 通道 1：同行配对（标准横向柱表：每行 柱号 -> 截面 BxH）
+        unmatched_mark_rows: list[list[tuple[float, float, list[str]]]] = []
+        for row in rows:
+            row_marks = sorted([(x, y, val) for x, y, kind, val in row if kind == "mark"], key=lambda it: it[0])
+            row_sects = sorted([(x, y, val) for x, y, kind, val in row if kind == "sect"], key=lambda it: it[0])
+            if not row_marks:
+                continue
+            if row_sects:
+                for idx_m, (mx, _my, mks) in enumerate(row_marks):
+                    next_mx = row_marks[idx_m + 1][0] if (idx_m + 1 < len(row_marks)) else math.inf
+                    # 优先取当前柱号右侧、下一柱号左侧的截面；否则取同行最近截面
+                    right_cands = [
+                        (sx - mx, sc) for sx, _sy, sc in row_sects
+                        if (mx - row_tol) <= sx < (next_mx - 0.5 * row_tol) and (sx - mx) <= max_row_dx
+                    ]
+                    if right_cands:
+                        right_cands.sort(key=lambda it: abs(it[0]))
+                        chosen = right_cands[0][1]
+                    else:
+                        near_cands = [
+                            (abs(sx - mx), sc) for sx, _sy, sc in row_sects
+                            if abs(sx - mx) <= max_row_dx
+                        ]
+                        if not near_cands:
+                            continue
+                        near_cands.sort(key=lambda it: it[0])
+                        chosen = near_cands[0][1]
+                    for mk in mks:
+                        result.setdefault(mk, chosen)
+            else:
+                unmatched_mark_rows.append(row_marks)
+
+        # 通道 2：同列配对（竖向柱表：首行横向排列柱号，下方同列为截面 BxH）
+        for row_marks in unmatched_mark_rows:
+            xs = [mx for mx, _, _ in row_marks]
+            for idx_m, (mx, my, mks) in enumerate(row_marks):
+                left_bound = 0.5 * (xs[idx_m - 1] + mx) if idx_m > 0 else (mx - col_tol)
+                right_bound = 0.5 * (mx + xs[idx_m + 1]) if (idx_m + 1 < len(xs)) else (mx + col_tol)
+                col_cands: list[tuple[int, float, float, tuple[float, float]]] = []
+                for sx, sy, sc in sect_items:
+                    if not (left_bound <= sx <= right_bound):
+                        continue
+                    dx = abs(sx - mx)
+                    dy = abs(sy - my)
+                    if dx <= col_tol and 0.5 * row_tol < dy <= max_col_dy:
+                        below_pri = 0 if sy < my else 1
+                        col_cands.append((below_pri, dy, dx, sc))
+                if col_cands:
+                    col_cands.sort(key=lambda it: (it[0], it[1], it[2]))
+                    chosen = col_cands[0][3]
+                    for mk in mks:
+                        result.setdefault(mk, chosen)
+
+    return result
