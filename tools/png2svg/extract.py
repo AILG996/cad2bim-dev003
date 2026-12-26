@@ -1230,7 +1230,7 @@ def main():
         sys.exit(2)
     W, H, nl, nc, ncol, nglyph, ntext, ndoor = run_one(args.png, args.out, args.thresh, ocr=not args.no_ocr)
     print("png %dx%d lines=%d circles=%d cols=%d glyphs=%d text=%d doors=%d -> %s"
-          % (W, H, nl, nc, ncol, nglyph, ntext, args.out))
+          % (W, H, nl, nc, ncol, nglyph, ntext, ndoor, args.out))
 
 
 if __name__ == "__main__":
