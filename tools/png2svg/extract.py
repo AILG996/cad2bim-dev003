@@ -619,6 +619,65 @@ def label_glass(segs, cls, min_gap=2.0, max_gap=13.0, min_len=25, max_len=200):
     return _label_glass(segs, cls, min_gap, max_gap, min_len, max_len)
 
 
+def _propagate_grid(segs, cls, circles, tol=3.0, seed_minlen=60.0, prop_minlen=600.0):
+    """气泡种子 + 共线传播：把与"贴轴号气泡的正交轴段"共线(固定轴坐标差<=tol)、
+    长度>=prop_minlen 的 wall/annotation 长段改标 grid。
+
+    取证(_grid_forensic/_grid_touch)：参考件 grid 是贯穿全图的整线，而点划线轴在
+    形态学里被梁/板打断成碎段，只有首末段贴气泡。碎段因短被判 wall/annotation →
+    grid 类 cand=0 拖垮该题分类。气泡是轴端点唯一正证据，作种子；长段门槛(>=600px)
+    滤掉与轴共线的普通墙段(005 初版 60px 门槛把 wall 0.518 打成 0.459)。
+    仅重标已有段(不新增几何)，返回改标条数。"""
+    if not circles:
+        return 0
+    bubbles = []
+    for c in circles:
+        cx, cy, r = (c[0], c[1], c[2] if len(c) > 2 else 0.0)
+        bubbles.append((cx, cy, r or 0.0))
+    seeds = []  # ('v', x) or ('h', y)
+    for i, s in enumerate(segs):
+        if cls[i] not in ("wall", "annotation", "grid"):
+            continue
+        x1, y1, x2, y2 = s
+        L = math.hypot(x2 - x1, y2 - y1)
+        if L < seed_minlen:
+            continue
+        horiz = abs(y1 - y2) <= 2
+        vert = abs(x1 - x2) <= 2
+        if not (horiz or vert):
+            continue
+        for (cx, cy, r) in bubbles:
+            dd = min(math.hypot(x1 - cx, y1 - cy), math.hypot(x2 - cx, y2 - cy))
+            if dd <= max(r, 12.0) + 15:
+                seeds.append(("v", (x1 + x2) / 2) if vert else ("h", (y1 + y2) / 2))
+                break
+    if not seeds:
+        return 0
+    n = 0
+    for i, s in enumerate(segs):
+        if cls[i] not in ("wall", "annotation"):
+            continue
+        x1, y1, x2, y2 = s
+        L = math.hypot(x2 - x1, y2 - y1)
+        horiz = abs(y1 - y2) <= 2
+        vert = abs(x1 - x2) <= 2
+        if not (horiz or vert) or L < prop_minlen:
+            continue
+        fixed = (x1 + x2) / 2 if vert else (y1 + y2) / 2
+        for (o, sv) in seeds:
+            if (o == "v") != vert:
+                continue
+            if abs(fixed - sv) <= tol:
+                cls[i] = "grid"
+                n += 1
+                break
+    return n
+
+
+def propagate_grid(segs, cls, circles, tol=3.0, seed_minlen=60.0, prop_minlen=600.0):
+    return _propagate_grid(segs, cls, circles, tol, seed_minlen, prop_minlen)
+
+
 def _label_glass(segs, cls, min_gap=2.0, max_gap=13.0, min_len=25, max_len=200):
     """紧贴平行双线组(间距2~13px, 长25~200, 重叠>=0.7) -> glass。
 
@@ -1198,6 +1257,13 @@ def run_one(png, out, thresh=160, ocr=True, allow_rotate=False):
             x2, y2 = _rot_pt(s[2], s[3], th, cx0, cy0, inverse=False)
             inv.append((x1, y1, x2, y2))
         segs = inv
+    # R266: 气泡种子+共线传播补 grid（仅 th==0 时轴线在画布系正交才会触发，
+    # th!=0 的旋转图轴线倾斜→不匹配，与后处理等价）。必须在坐标回画布之后。
+    ngrid_prop = propagate_grid(segs, line_cls, circles)
+    if ngrid_prop:
+        _gp = os.environ.get("GRID_TRACE")
+        if _gp:
+            print("  grid_propagated=%d" % ngrid_prop)
     os.makedirs(os.path.dirname(os.path.abspath(out)) or ".", exist_ok=True)
     with open(out, "w", encoding="utf-8") as f:
         _out_arcs = _arcs if (th == 0.0 and n_single + n_double) else []
