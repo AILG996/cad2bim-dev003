@@ -1016,10 +1016,14 @@ def label_doors(arcs, segs, line_cls, pair_dist=220.0):
             b = arcs[j]
             if abs(a[2] - b[2]) > max(6.0, 0.25 * a[2]):
                 continue
+            # 弧线元组 = (cx,cy,r,a0,a1,sx,sy,ex,ey)；端点对距离必须用各自的 y：
+            #   a 起点(a5,a6) / a 终点(a7,a8)；b 起点(b5,b6) / b 终点(b7,b8)。
+            #   旧版三处误用 a[6]/b[6] 当终点 y，把约 90° 门弧的终点 y 当成起点 y，
+            #   配对距离算在错误坐标上 → 单/双开误分（001 single 29 vs ref 4）。
             d = min(math.hypot(a[5] - b[5], a[6] - b[6]),
-                    math.hypot(a[7] - b[7], a[6] - b[6]),
-                    math.hypot(a[5] - b[7], a[6] - b[7]),
-                    math.hypot(a[7] - b[5], a[6] - b[5]))
+                    math.hypot(a[5] - b[7], a[6] - b[8]),
+                    math.hypot(a[7] - b[5], a[8] - b[6]),
+                    math.hypot(a[7] - b[7], a[8] - b[8]))
             if d <= pair_dist and d < bd:
                 best, bd = j, d
         used[i] = True
@@ -1027,12 +1031,12 @@ def label_doors(arcs, segs, line_cls, pair_dist=220.0):
             used[best] = True
             n_double += 1
             cls = "double_leaf_door"
-            anchors = [(a[5], a[6]), (a[7], a[6]), (arcs[best][5], arcs[best][6]),
-                       (arcs[best][7], arcs[best][6])]
+            anchors = [(a[5], a[6]), (a[7], a[8]), (arcs[best][5], arcs[best][6]),
+                       (arcs[best][7], arcs[best][8])]
         else:
             n_single += 1
             cls = "single_leaf_door"
-            anchors = [(a[5], a[6]), (a[7], a[6])]
+            anchors = [(a[5], a[6]), (a[7], a[8])]
         # 重标注最近的直边(门扇)为门类
         for (px, py) in anchors:
             kbest, kbd = None, 1e9
