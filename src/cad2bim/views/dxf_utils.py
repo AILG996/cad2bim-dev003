@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 from typing import Iterator
+from cad2bim.obs import counters as _counters
 
 try:
     from ezdxf.lldxf.encoding import decode_mif_to_unicode as _ezdxf_decode_mif
@@ -38,7 +39,8 @@ def decode_dxf_escapes(text: str) -> str:
             try:
                 text = _ezdxf_decode_mif(text)
             except Exception:
-                pass
+                pass  # 刻意静默：图元级异常不可枚举，raise 会让整题失败
+                _counters.note_swallow("dxf_utils.decode_dxf_escapes")
         if "\\M+" in text:
             def _mif_sub(m: re.Match[str]) -> str:
                 enc = _MIF_ENCODING_MAP.get(m.group(1), "gb18030")
@@ -127,7 +129,78 @@ _AXIS_BUBBLE_R_MIN = 150.0
 _AXIS_BUBBLE_R_MAX = 600.0
 
 
-def block_has_axis_bubble_geometry(doc, block_name: str, cache: dict[str, bool]) -> bool:
+# ---------------------------------------------------------------------------
+# 块判定缓存（文档级）
+#
+# 为什么挂在 doc 上：`grid_aligner._extract_axes_in_view` 每次调用都新建一个局部
+# `_axis_block_cache`，而一张结构图会被 9~15 个视图反复取轴 —— 同一个天正轴号块
+# （005 `ST_SHEET_xx`、010 `GGH4FG` 这类）被逐图元重扫十几遍。块定义的判定结果
+# 只取决于 doc + block_name，与视图无关，因此天然可跨视图复用。
+# 生命周期与 `iter_grid_entities` 已有的 `_cad2bim_grid_entity_cache` 一致：
+# 挂在文档对象上，文档释放即回收，不会跨图纸串味。
+# ---------------------------------------------------------------------------
+_BLOCK_CACHE_ATTR = "_cad2bim_block_decision_cache"
+
+# 基准开关：置 False 时退化为「仅调用方局部缓存」的旧行为，用于 A/B 计时。
+DOC_BLOCK_CACHE_ENABLED = True
+
+# 可观测性：证明跨视图复用真的发生了（而不是"看起来该快"）。
+_BLOCK_CACHE_STATS = {"doc_hits": 0, "local_hits": 0, "scans": 0}
+
+
+def block_cache_stats() -> dict[str, int]:
+    """返回块判定缓存计数快照（doc_hits=跨视图命中，scans=真扫过块定义的次数）。"""
+    return dict(_BLOCK_CACHE_STATS)
+
+
+def reset_block_cache_stats() -> None:
+    """清零计数，供基准脚本与测试各自独立计量。"""
+    for k in _BLOCK_CACHE_STATS:
+        _BLOCK_CACHE_STATS[k] = 0
+
+
+def _doc_block_cache(doc) -> dict[str, bool] | None:
+    """取（或首次挂载）文档级块判定缓存；开关关闭或无法挂载时返回 None（无缓存）。"""
+    if not DOC_BLOCK_CACHE_ENABLED:
+        return None
+    cache = getattr(doc, _BLOCK_CACHE_ATTR, None)
+    if cache is None:
+        cache = {}
+        try:
+            setattr(doc, _BLOCK_CACHE_ATTR, cache)
+        except Exception:  # 极少数 doc 包装对象不允许 setattr：退化为无缓存，不影响正确性
+            _note_swallow("dxf_utils.doc_block_cache_attach")
+            return None
+    return cache
+
+
+def _cache_result(doc_cache: dict[str, bool] | None, caller_cache, key: str, value: bool) -> bool:
+    """把判定结果同时写回文档级缓存与调用方缓存（两者可能是同一个对象）。"""
+    if doc_cache is not None:
+        doc_cache[key] = value
+    if caller_cache is not None and caller_cache is not doc_cache:
+        caller_cache[key] = value
+    return value
+
+
+def _lookup(key: str, doc_cache: dict[str, bool] | None, caller_cache) -> bool | None:
+    """先查文档级（跨视图复用），再查调用方局部表；命中即返回，未命中返回 None。"""
+    if doc_cache is not None and key in doc_cache:
+        _BLOCK_CACHE_STATS["doc_hits"] += 1
+        return doc_cache[key]
+    if caller_cache is not None and caller_cache is not doc_cache and key in caller_cache:
+        _BLOCK_CACHE_STATS["local_hits"] += 1
+        return caller_cache[key]
+    _BLOCK_CACHE_STATS["scans"] += 1
+    return None
+
+
+def _note_swallow(site: str) -> None:
+    """静默吞掉异常的可观测计数（见 cad2bim.obs.counters）。"""
+    _counters.note_swallow(site)
+
+
+def block_has_axis_bubble_geometry(doc, block_name: str, cache: dict[str, bool] | None = None) -> bool:
     """几何结构判据：块内同时含「轴号气泡圆」与「≥2 个合法轴号文字」即视为轴号块。
 
     为什么需要它：`block_contains_grid` 只认块名关键词与轴网图层，而初赛实测把轴号
@@ -137,18 +210,22 @@ def block_has_axis_bubble_geometry(doc, block_name: str, cache: dict[str, bool])
 
     只放宽「从哪儿取输入」：展开出的实体仍要过 `_relevant` 与调用方的轴号正则、
     气泡圆配对、P07 间距门禁，对齐红线一字未动。
+
+    `cache` 现为可选：不传即完全走文档级缓存；传了也仍会读写文档级缓存，
+    调用方的局部表继续有效（向后兼容，行为只增不减）。
     """
     key = f"axisgeom:{block_name}"
-    if key in cache:
-        return cache[key]
+    doc_cache = _doc_block_cache(doc)
+    hit = _lookup(key, doc_cache, cache)
+    if hit is not None:
+        return hit
     try:
         blk = doc.blocks.get(block_name)
     except Exception:
-        cache[key] = False
-        return False
+        _note_swallow("dxf_utils.axis_bubble_get_block")
+        return _cache_result(doc_cache, cache, key, False)
     if blk is None:
-        cache[key] = False
-        return False
+        return _cache_result(doc_cache, cache, key, False)
     n_bubble = 0
     n_label = 0
     scanned = 0
@@ -161,6 +238,7 @@ def block_has_axis_bubble_geometry(doc, block_name: str, cache: dict[str, bool])
             try:
                 r = float(ent.dxf.radius)
             except Exception:
+                _note_swallow("dxf_utils.axis_bubble_radius")
                 continue
             if _AXIS_BUBBLE_R_MIN <= r <= _AXIS_BUBBLE_R_MAX:
                 n_bubble += 1
@@ -168,32 +246,35 @@ def block_has_axis_bubble_geometry(doc, block_name: str, cache: dict[str, bool])
             try:
                 raw = ent.dxf.get("text", "") if et != "MTEXT" else ent.text
             except Exception:
+                _note_swallow("dxf_utils.axis_bubble_text")
                 continue
             if raw and _AXIS_LABEL_RE.match(str(raw).strip()):
                 n_label += 1
         if n_bubble >= 1 and n_label >= 2:
-            cache[key] = True
-            return True
-    cache[key] = False
-    return False
+            return _cache_result(doc_cache, cache, key, True)
+    return _cache_result(doc_cache, cache, key, False)
 
 
-def block_contains_grid(doc, block_name: str, cache: dict[str, bool]) -> bool:
-    """带缓存检查指定块定义是否包含轴网图元（块名含关键词或含 ≥3 个轴网图层图元）。"""
-    if block_name in cache:
-        return cache[block_name]
+def block_contains_grid(doc, block_name: str, cache: dict[str, bool] | None = None) -> bool:
+    """带缓存检查指定块定义是否包含轴网图元（块名含关键词或含 ≥3 个轴网图层图元）。
+
+    `cache` 可选：省略即只用文档级缓存（推荐，跨视图复用）。传入时调用方表仍被写入，
+    旧调用点行为不变。
+    """
+    doc_cache = _doc_block_cache(doc)
+    hit = _lookup(block_name, doc_cache, cache)
+    if hit is not None:
+        return hit
     upper_name = block_name.upper()
     if any(k in upper_name for k in ("AXIS", "GRID")) or ("轴" in block_name):
-        cache[block_name] = True
-        return True
+        return _cache_result(doc_cache, cache, block_name, True)
     try:
         blk = doc.blocks.get(block_name)
     except Exception:
-        cache[block_name] = False
-        return False
+        _note_swallow("dxf_utils.grid_block_get_block")
+        return _cache_result(doc_cache, cache, block_name, False)
     if blk is None:
-        cache[block_name] = False
-        return False
+        return _cache_result(doc_cache, cache, block_name, False)
     grid_lines = 0
     grid_count = 0
     for ent in blk:
@@ -204,13 +285,10 @@ def block_contains_grid(doc, block_name: str, cache: dict[str, bool]) -> bool:
         elif is_grid_bubble_layer(ly):
             grid_count += 1
         if grid_lines >= 1 and grid_count >= 3:
-            cache[block_name] = True
-            return True
-    if block_has_axis_bubble_geometry(doc, block_name, cache):
-        cache[block_name] = True
-        return True
-    cache[block_name] = False
-    return False
+            return _cache_result(doc_cache, cache, block_name, True)
+    if block_has_axis_bubble_geometry(doc, block_name, cache if cache is not None else doc_cache):
+        return _cache_result(doc_cache, cache, block_name, True)
+    return _cache_result(doc_cache, cache, block_name, False)
 
 
 def iter_grid_entities(doc, max_depth: int = 5) -> Iterator:
@@ -270,14 +348,16 @@ def iter_grid_entities(doc, max_depth: int = 5) -> Iterator:
                     try:
                         ent.dxf.layer = eff_ly
                     except Exception:
-                        pass
+                        pass  # 刻意静默：图元级异常不可枚举，raise 会让整题失败
+                        _counters.note_swallow("dxf_utils.iter_grid_entities.walk")
                 yield ent
 
     flattened = list(_walk(doc.modelspace(), 0, None))
     try:
         setattr(doc, cache_attr, (max_depth, flattened))
     except Exception:
-        pass
+        pass  # 刻意静默：图元级异常不可枚举，raise 会让整题失败
+        _counters.note_swallow("dxf_utils.iter_grid_entities.walk#2")
     return iter(flattened)
 
 
@@ -371,18 +451,21 @@ def iter_filtered_entities(
                             try:
                                 ent.dxf.layer = eff_ly
                             except Exception:
-                                pass
+                                pass  # 刻意静默：图元级异常不可枚举，raise 会让整题失败
+                                _counters.note_swallow("dxf_utils.iter_filtered_entities.walk#3")
                         resolved_h = _resolve_virtual_handle(ent, insert_path)
                         if resolved_h is not None and ent.dxf.get("handle", None) is None:
                             try:
                                 ent.dxf.handle = resolved_h
                             except Exception:
-                                pass
+                                pass  # 刻意静默：图元级异常不可枚举，raise 会让整题失败
+                                _counters.note_swallow("dxf_utils.iter_filtered_entities.walk#4")
                         if insert_path:
                             try:
                                 setattr(ent, "_cad2bim_insert_path", [h for h in insert_path if h])
                             except Exception:
-                                pass
+                                pass  # 刻意静默：图元级异常不可枚举，raise 会让整题失败
+                                _counters.note_swallow("dxf_utils.iter_filtered_entities.walk#5")
                     yield ent
 
     yield from _walk(doc.modelspace(), 0, None, ())
