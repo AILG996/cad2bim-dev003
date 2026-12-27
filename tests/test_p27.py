@@ -18,6 +18,7 @@ P27_RUN = Path("artifacts/codex_acceptance/20261222-192622-812765")
 P22_RUN = Path("artifacts/antigravity_handoff_p23/p27_run/p22/sample/20261222-193048-147774")
 
 
+from artifact_gate import needs_artifacts
 def test_p27_guard_blocks_forbidden_paths():
     for path in (
         "data/sample/001/reference.ifc",
@@ -34,6 +35,7 @@ def test_p27_guard_blocks_forbidden_paths():
     guard("open", ("artifacts/p26/sample/20261222-191624-660175/model_full.json",))
 
 
+@needs_artifacts(P27_RUN / 'frozen.json')
 def test_p27_frozen_hashes_and_eval_geometry_compat():
     frozen, model_path, ifc_path = resolve_frozen_model(P27_RUN)
     assert frozen["status"] == "frozen"
@@ -58,6 +60,7 @@ def test_p27_frozen_hashes_and_eval_geometry_compat():
     assert all("storey" in r for r in output)
 
 
+@needs_artifacts(P27_RUN / 'frozen.json')
 def test_p27_independent_readback_passes():
     expected = json.loads((P27_RUN / "expected.json").read_text("utf8"))
     mapping = json.loads((P27_RUN / "mapping.json").read_text("utf8"))
@@ -84,6 +87,7 @@ def test_p27_independent_readback_passes():
     assert not res["shift_errors"]
 
 
+@needs_artifacts(P27_RUN / 'frozen.json')
 def test_p27_adversarial_faults_detected_without_mutating_source(tmp_path):
     ifc_path = P27_RUN / "model.ifc"
     before = digest(ifc_path)
@@ -100,6 +104,7 @@ def test_p27_adversarial_faults_detected_without_mutating_source(tmp_path):
     assert digest(ifc_path) == before
 
 
+@needs_artifacts(P27_RUN / 'evaluation/report.json')
 def test_p27_eval_report_distinguishes_gates_and_not_official():
     report = json.loads((P27_RUN / "evaluation/report.json").read_text("utf8"))
     frozen = json.loads((P27_RUN / "frozen.json").read_text("utf8"))
@@ -114,6 +119,7 @@ def test_p27_eval_report_distinguishes_gates_and_not_official():
     assert (P27_RUN / "evaluation/audit.txt").is_file()
 
 
+@needs_artifacts(P27_RUN / 'frozen.json')
 def test_p27_package_allows_export_ifc_and_blocks_reference(tmp_path):
     pkg = P22_RUN / "package"
     ver = verify_package(pkg, allow_export_ifc=True)

@@ -13,6 +13,14 @@ from cad2bim.geo.merge import (
 )
 
 
+from artifact_gate import needs_artifacts
+
+# 本机历史批次产物（artifacts/ 不随仓库分发，缺失时由 artifact_gate 诚实 skip）
+CODEX_BASE = "artifacts/codex_acceptance/20261222-180839-993344"
+P18_DIR = CODEX_BASE + "/p18/sample/20261222-180859-406003"
+P11_DIR = CODEX_BASE + "/p11/001/20261222-180841-371634"
+P12_DIR = "artifacts/p12/sample/20261221-185042-507947"
+P13_DIR = "artifacts/p13/sample/20261222-123818-687302"
 def wall(key, x0, x1, run="R1", thickness=240):
     return dict(
         id=key,
@@ -478,6 +486,7 @@ def test_p24_merge_rejects_overlapping_structure_elements():
         )
 
 
+@needs_artifacts(CODEX_BASE + "/p19/sample/20261222-180859-588111/model.json", P18_DIR, P11_DIR, P12_DIR, P13_DIR)
 def test_p24_p19_and_acceptance_geometry_with_41_structures(tmp_path):
     """P24 实测回归：P19 接入 41 个结构件后共 195 条，原 154 条不变，P20 漏建归零，验收几何与错例检出通过。"""
     import hashlib
