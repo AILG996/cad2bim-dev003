@@ -23,6 +23,7 @@ from shapely.strtree import STRtree
 
 from cad2bim.geo.grid_aligner import apply_transform_2d
 from cad2bim.views.dxf_utils import get_text_anchor_xy, get_text_content, iter_filtered_entities
+from cad2bim.obs import counters as _counters
 
 
 def _is_column_layer(layer_name: str, allow_hatch_layer: bool = False) -> bool:
@@ -46,7 +47,8 @@ def _insert_geom_only_bbox(ent):
             if ve.dxftype() in ("LINE", "LWPOLYLINE", "POLYLINE", "SOLID", "ARC", "CIRCLE"):
                 geom_ents.append(ve)
     except Exception:
-        pass
+        pass  # 刻意静默：图元级异常不可枚举，raise 会让整题失败
+        _counters.note_swallow("column_detector._insert_geom_only_bbox")
     target = geom_ents if geom_ents else [ent]
     try:
         ext = ezbbox.extents(target, fast=True)
@@ -211,7 +213,8 @@ def _extract_column_polygons(
                             matched_handles.append(lh)
                     raw_polys.append((vp, matched_handles[0] if matched_handles else None))
         except Exception:
-            pass
+            pass  # 刻意静默：图元级异常不可枚举，raise 会让整题失败
+            _counters.note_swallow("column_detector._pred")
 
     return raw_polys
 
@@ -413,7 +416,8 @@ def extend_columns_z_extents(
                             col.setdefault("provenance", {})["z_top_extended_to_roof"] = round(target_zt, 1)
                             stats["extended_top"] += 1
                 except Exception:
-                    pass
+                    pass  # 刻意静默：图元级异常不可枚举，raise 会让整题失败
+                    _counters.note_swallow("column_detector.extend_columns_z_extents")
     return stats
 
 

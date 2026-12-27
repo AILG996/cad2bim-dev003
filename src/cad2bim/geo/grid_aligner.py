@@ -294,8 +294,9 @@ def _extract_axes_in_view(doc, bbox_mm: list[float]) -> tuple[dict[str, float], 
     attrib_bubbles: list[tuple[str, float, float]] = []
     circles: list[tuple[float, float, float]] = []
     texts: list[tuple[str, list[tuple[float, float]]]] = []
-    # 轴号块几何判据的按调用缓存（同一次视图提取内反复命中同名天正块）。
-    _axis_block_cache: dict[str, bool] = {}
+    # 轴号块几何判据不再按调用建表：判定结果只取决于 (doc, block_name)，与视图无关，
+    # 交给 dxf_utils 的文档级缓存跨视图复用（一张图 9~15 个视图不再重扫同一块定义）。
+    _axis_block_cache = None
 
     for ent in iter_grid_entities(doc):
         et = ent.dxftype()
