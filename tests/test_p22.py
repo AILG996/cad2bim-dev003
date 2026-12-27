@@ -14,6 +14,13 @@ from cad2bim.geo.packaging import (
 )
 
 
+from artifact_gate import needs_artifacts
+
+# 本机历史批次产物（artifacts/ 不随仓库分发，缺失时由 artifact_gate 诚实 skip）
+BASELINE_P19 = "artifacts/codex_acceptance/20261222-180839-993344/p19/sample/20261222-180859-588111"
+P12_SRC = "artifacts/p12/sample/20261221-185042-507947"
+P13_SRC = "artifacts/p13/sample/20261222-123818-687302"
+STALE_P23 = "artifacts/p23/sample/20261222-182445-804089"
 def make_package(tmp_path):
     package = tmp_path / "package"
     (package / "data").mkdir(parents=True)
@@ -161,6 +168,7 @@ def test_p23_checklist_no_hardcoded_199_or_5_cases():
     assert len(checks) == 8 and all(row["ok"] for row in checks), [c for c in checks if not c["ok"]]
 
 
+@needs_artifacts(BASELINE_P19, P12_SRC, P13_SRC, STALE_P23)
 def test_p23_p22_rejects_mismatched_p23_batch(tmp_path):
     """P23 错例：P22 显式传入串批 P23 时必须拦截。"""
     from pathlib import Path

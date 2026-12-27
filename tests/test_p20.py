@@ -14,6 +14,13 @@ from cad2bim.geo.compare import (
 )
 
 
+from artifact_gate import needs_artifacts
+
+# 本机历史批次产物（artifacts/ 不随仓库分发，缺失时由 artifact_gate 诚实 skip）
+BASELINE_P19 = "artifacts/codex_acceptance/20261222-180839-993344/p19/sample/20261222-180859-588111"
+P11_SRC = "artifacts/codex_acceptance/20261222-180839-993344/p11/001/20261222-180841-371634"
+P12_SRC = "artifacts/p12/sample/20261221-185042-507947"
+P13_SRC = "artifacts/p13/sample/20261222-123818-687302"
 def reports():
     return (
         dict(ok=True, accepted=2),
@@ -241,6 +248,7 @@ def test_p23_detects_test_leak_and_wrong_case_in_model():
     assert any(row["kind"] == "wrong_case" for row in issues)
 
 
+@needs_artifacts(BASELINE_P19)
 def test_p23_p20_requires_explicit_p12_p13_binding(tmp_path):
     """P23 错例：P20 不允许按最新时间盲挑 P12/P13，缺少显式绑定须报错。"""
     import pytest
@@ -252,6 +260,7 @@ def test_p23_p20_requires_explicit_p12_p13_binding(tmp_path):
         p20.process(baseline_p19, root=tmp_path)
 
 
+@needs_artifacts(BASELINE_P19, P12_SRC, P13_SRC)
 def test_p23_p20_rejects_cross_batch_p07_mismatch(tmp_path):
     """P23 错例：P12/P13 引用不同 P07 批次（串批）必须被拦截。"""
     import json
@@ -271,6 +280,7 @@ def test_p23_p20_rejects_cross_batch_p07_mismatch(tmp_path):
         p20.process(baseline_p19, root=tmp_path / "out", p12=fake_p12, p13=p13_src)
 
 
+@needs_artifacts(BASELINE_P19, P12_SRC, P13_SRC)
 def test_p23_baseline_001_regression_exposes_41_real_structure(tmp_path):
     """P23 回归断言：旧 P19 基线校正后保持 154 条不变，暴露 41 个实图结构候选缺项。"""
     from pathlib import Path
@@ -291,6 +301,7 @@ def test_p23_baseline_001_regression_exposes_41_real_structure(tmp_path):
     assert (run / "issues.json").is_file()
 
 
+@needs_artifacts(P11_SRC, P12_SRC, P13_SRC)
 def test_p23_collect_structure_rejects_test_and_wrong_case_groups():
     """P23 错例：强制纳入 P13 steps/gable 或 P12 drop/demo 时必须被 TEST/异题校验拦截。"""
     import pytest
@@ -310,6 +321,7 @@ def test_p23_collect_structure_rejects_test_and_wrong_case_groups():
         collect_structure_expected(p11_src, p12_src, p13_src, "sample:001", p12_groups=("frame", "before"))
 
 
+@needs_artifacts(P11_SRC, P12_SRC, P13_SRC)
 def test_p23_collect_structure_rejects_duplicate_element_id(tmp_path):
     """P23 错例：上游结构清单存在重复编号必须拦截。"""
     import json
