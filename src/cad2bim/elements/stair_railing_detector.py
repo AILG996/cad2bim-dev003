@@ -1270,7 +1270,9 @@ def _build_railings_for_storey(
             stair_mask = unary_union(valid_sw)
 
     raw_segs: list[tuple[tuple[float, float], tuple[float, float], str, str]] = []
-    for ent in iter_filtered_entities(doc_arch, _is_railing_layer, max_depth=2, min_hits=1):
+    for ent in iter_filtered_entities(
+        doc_arch, _is_railing_layer, max_depth=2, min_hits=1, cache_key="railing"
+    ):
         et = ent.dxftype()
         if et not in ("LINE", "LWPOLYLINE"):
             continue

@@ -66,7 +66,7 @@ def _extract_footings_from_struct(
     if not plans:
         return []
     f_ents = [
-        e for e in iter_filtered_entities(doc_struct, _is_foundation_layer)
+        e for e in iter_filtered_entities(doc_struct, _is_foundation_layer, cache_key="foundation_slab")
         if e.dxftype() == "LWPOLYLINE" and e.closed
     ]
 

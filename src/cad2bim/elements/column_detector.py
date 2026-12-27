@@ -93,7 +93,15 @@ def _extract_column_polygons(
     def _pred(ly: str) -> bool:
         return _is_column_layer(ly, allow_hatch_layer=include_hatch)
 
-    entities = precollected_ents if precollected_ents is not None else list(iter_filtered_entities(doc, _pred))
+    entities = (
+        precollected_ents
+        if precollected_ents is not None
+        else list(
+            iter_filtered_entities(
+                doc, _pred, cache_key="column_hatch" if include_hatch else "column_plain"
+            )
+        )
+    )
     for ent in entities:
         et = ent.dxftype()
         ly = ent.dxf.layer
@@ -440,7 +448,11 @@ def detect_columns_from_struct(
     if not plans:
         return {}
 
-    pre_ents = list(iter_filtered_entities(doc_struct, lambda ly: _is_column_layer(ly, allow_hatch_layer=True)))
+    pre_ents = list(
+        iter_filtered_entities(
+            doc_struct, lambda ly: _is_column_layer(ly, allow_hatch_layer=True), cache_key="column_hatch"
+        )
+    )
     struct_cols_by_storey: dict[str, list[dict]] = {}
 
     sorted_sids = sorted(storey_elev_map.keys(), key=lambda s: float(storey_elev_map[s]["z_bottom_mm"]))
