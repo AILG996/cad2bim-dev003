@@ -28,10 +28,11 @@ _MIF_ENCODING_MAP = {
 }
 _MIF_ESCAPE_RE = re.compile(r"\\M\+([1-5])([0-9A-Fa-f]{4})")
 _UNICODE_ESCAPE_RE = re.compile(r"\\U\+([0-9A-Fa-f]{4})")
+_LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 
 
 def decode_dxf_escapes(text: str) -> str:
-    """将 AutoCAD MIF 多字节转义（如 `\\M+5xxxx`）与 Unicode 转义（`\\U+xxxx`）还原为可读字符。"""
+    """将 AutoCAD MIF 多字节转义（如 `\\M+5xxxx`）与 Unicode 转义（`\\U+xxxx`）还原为可读字符，并剔除孤立代理项防 UTF-8 编码崩溃。"""
     if not text:
         return ""
     if "\\M+" in text:
@@ -51,10 +52,15 @@ def decode_dxf_escapes(text: str) -> str:
     if "\\U+" in text:
         def _uni_sub(m: re.Match[str]) -> str:
             try:
-                return chr(int(m.group(1), 16))
+                cp = int(m.group(1), 16)
+                if 0xD800 <= cp <= 0xDFFF:
+                    return ""
+                return chr(cp)
             except Exception:
                 return ""
         text = _UNICODE_ESCAPE_RE.sub(_uni_sub, text)
+    if _LONE_SURROGATE_RE.search(text):
+        text = _LONE_SURROGATE_RE.sub("", text)
     return text
 
 

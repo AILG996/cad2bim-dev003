@@ -424,3 +424,32 @@ def test_wave5_decision_wall_closed_drop_slab_end_to_end(tmp_path: Path, monkeyp
     assert len(drop_slabs) == 1, f"Expected 1 decision wall-closed drop slab on F2 卫生间, got {drop_slabs}"
     assert abs(float(drop_slabs[0]["z_top_mm"]) - 3450.0) <= 1.0
 
+
+def test_wave5_foundation_gap_diagnosis_and_host_audit_relink_fields(tmp_path: Path):
+    """验证 Fix 1 (host_audit.json 含 before_relink/relink_meta) 与 Fix 3 (contract_check.json 含 foundation_gap_diagnosis)。"""
+    case_dir = _build_synthetic_two_storey_case(tmp_path / "mini_fdn_diag")
+    inst_path = case_dir / "instruction.md"
+    inst_path.write_text(
+        inst_path.read_text(encoding="utf-8") + "\n- 本工程采用独立基础，未在当前简化图纸中提供基础平面图。\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "out_fdn_diag"
+
+    summary = run_pipeline_v01(case_dir, out_dir)
+    assert summary["p08_audit"]["rejected_count"] == 0
+    assert summary["verify_readback"]["failed_element_count"] == 0
+
+    ha = json.loads((out_dir / "host_audit.json").read_text(encoding="utf-8"))
+    assert "before_relink" in ha and isinstance(ha["before_relink"], dict)
+    assert "separated_gt_50mm" in ha["before_relink"]
+    assert ha["applied"] is True
+    assert ha["geometry_unchanged"] is True
+    assert isinstance(ha["relinked_count"], int)
+
+    cc = json.loads((out_dir / "contract_check.json").read_text(encoding="utf-8"))
+    assert any(v.get("kind") == "lowest_storey_foundation_support" for v in (cc.get("violations") or []))
+    diag = cc.get("foundation_gap_diagnosis")
+    assert isinstance(diag, dict)
+    assert diag.get("diagnosis") == "missing_in_dxf"
+    assert isinstance(diag.get("evidence"), dict)
+

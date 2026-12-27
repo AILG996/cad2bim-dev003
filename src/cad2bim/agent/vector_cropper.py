@@ -11,6 +11,7 @@ with axis-number bubbles cleanly repasted along all four outer margins.
 from __future__ import annotations
 
 from collections import Counter
+import io
 import math
 from pathlib import Path
 import re
@@ -46,6 +47,11 @@ def _bboxes_overlap(
     b_maxx: float,
     b_maxy: float,
 ) -> bool:
+    if not all(
+        math.isfinite(v)
+        for v in (a_minx, a_miny, a_maxx, a_maxy, b_minx, b_miny, b_maxx, b_maxy)
+    ):
+        return False
     return not (a_maxx < b_minx or a_minx > b_maxx or a_maxy < b_miny or a_miny > b_maxy)
 
 
@@ -1200,4 +1206,1212 @@ def build_opening_requery_bundle(
         "candidates": list(eff_cands_doc.get("candidates") or []),
         "recommended_candidate_id": eff_cands_doc.get("recommended_candidate_id"),
         "png_path": crop_summary.get("png_path") if crop_summary else None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# CrossProjection-Style Pre-Aligned Candidate Visual Harness
+# ---------------------------------------------------------------------------
+
+_CANDIDATE_PALETTE: tuple[str, ...] = (
+    "#E63946",
+    "#2563EB",
+    "#059669",
+    "#D97706",
+    "#7C3AED",
+    "#0891B2",
+    "#DB2777",
+    "#4F46E5",
+)
+
+
+def _extract_axis_dicts(axis_labels: dict[str, Any] | None) -> tuple[dict[str, float], dict[str, float]]:
+    if not isinstance(axis_labels, dict):
+        return {}, {}
+    raw_v = (
+        axis_labels.get("v_axes_dxf_mm")
+        or axis_labels.get("v_axes")
+        or axis_labels.get("x")
+        or {}
+    )
+    raw_h = (
+        axis_labels.get("h_axes_dxf_mm")
+        or axis_labels.get("h_axes")
+        or axis_labels.get("y")
+        or {}
+    )
+    v_out: dict[str, float] = {}
+    h_out: dict[str, float] = {}
+    if isinstance(raw_v, dict):
+        for k, v in raw_v.items():
+            fv = _safe_float_vc(v)
+            if fv is not None:
+                v_out[str(k)] = fv
+    if isinstance(raw_h, dict):
+        for k, v in raw_h.items():
+            fv = _safe_float_vc(v)
+            if fv is not None:
+                h_out[str(k)] = fv
+    return v_out, h_out
+
+
+def _collect_local_crop_vectors(
+    doc,
+    win_bounds: tuple[float, float, float, float],
+    max_primitives: int = 800,
+    max_texts: int = 400,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Collect primitives and texts using separate caps so dense geometry never starves text labels."""
+    if doc is None:
+        return [], []
+    xmin, ymin, xmax, ymax = win_bounds
+    if not all(math.isfinite(v) for v in (xmin, ymin, xmax, ymax)):
+        return [], []
+    primitives: list[dict[str, Any]] = []
+    texts: list[dict[str, Any]] = []
+    prim_cap = max(1, int(max_primitives))
+    text_cap = max(1, int(max_texts))
+
+    for ent, eff_layer, _ins_path in _iter_crop_entities(doc, win_bounds):
+        if len(primitives) >= prim_cap and len(texts) >= text_cap:
+            break
+        et = ent.dxftype()
+        layer = decode_dxf_escapes(str(eff_layer or ""))
+        if et in ("TEXT", "MTEXT"):
+            if len(texts) >= text_cap:
+                continue
+            tx, ty = get_text_anchor_xy(ent)
+            if math.isfinite(tx) and math.isfinite(ty) and _point_in_box(tx, ty, xmin, ymin, xmax, ymax):
+                txt = get_text_content(ent)
+                if txt:
+                    texts.append({"x": round(tx, 2), "y": round(ty, 2), "text": txt, "layer": layer})
+        elif len(primitives) >= prim_cap:
+            continue
+        elif et == "LINE":
+            s, e = ent.dxf.start, ent.dxf.end
+            x0, y0, x1, y1 = float(s.x), float(s.y), float(e.x), float(e.y)
+            if not all(math.isfinite(v) for v in (x0, y0, x1, y1)):
+                continue
+            if _bboxes_overlap(min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1), xmin, ymin, xmax, ymax):
+                primitives.append({"type": "LINE", "layer": layer, "p0": [x0, y0], "p1": [x1, y1]})
+        elif et == "LWPOLYLINE":
+            try:
+                pts = [(float(p[0]), float(p[1])) for p in ent.get_points("xy")]
+            except Exception:
+                continue
+            if len(pts) < 2:
+                continue
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            if not (all(math.isfinite(v) for v in xs) and all(math.isfinite(v) for v in ys)):
+                continue
+            if _bboxes_overlap(min(xs), min(ys), max(xs), max(ys), xmin, ymin, xmax, ymax):
+                primitives.append({
+                    "type": "LWPOLYLINE",
+                    "layer": layer,
+                    "points": [[p[0], p[1]] for p in pts],
+                    "closed": bool(ent.closed),
+                })
+        elif et == "CIRCLE":
+            c = ent.dxf.center
+            cx, cy, r = float(c.x), float(c.y), abs(float(ent.dxf.radius))
+            if not all(math.isfinite(v) for v in (cx, cy, r)):
+                continue
+            if _bboxes_overlap(cx - r, cy - r, cx + r, cy + r, xmin, ymin, xmax, ymax):
+                primitives.append({"type": "CIRCLE", "layer": layer, "center": [cx, cy], "radius": r})
+        elif et == "ARC":
+            c = ent.dxf.center
+            cx, cy, r = float(c.x), float(c.y), abs(float(ent.dxf.radius))
+            sa, ea = float(ent.dxf.start_angle), float(ent.dxf.end_angle)
+            if not all(math.isfinite(v) for v in (cx, cy, r, sa, ea)):
+                continue
+            if _bboxes_overlap(cx - r, cy - r, cx + r, cy + r, xmin, ymin, xmax, ymax):
+                primitives.append({
+                    "type": "ARC",
+                    "layer": layer,
+                    "center": [cx, cy],
+                    "radius": r,
+                    "start_angle": sa,
+                    "end_angle": ea,
+                })
+    return primitives, texts
+
+
+def _normalize_candidate_entry(cand: dict[str, Any], idx: int) -> dict[str, Any]:
+    tag = f"#C{idx + 1}"
+    color = _CANDIDATE_PALETTE[idx % len(_CANDIDATE_PALETTE)]
+    cid = str(cand.get("id") or cand.get("candidate_id") or f"cand_{idx + 1}")
+    label = str(cand.get("label") or cid)
+
+    bbox_val = cand.get("bbox_mm")
+    line_val = cand.get("line_mm")
+    xy_val = cand.get("xy_mm")
+
+    geom_kind = "none"
+    geom_data: Any = None
+    if isinstance(bbox_val, (list, tuple)) and len(bbox_val) == 4:
+        nums = [_safe_float_vc(v) for v in bbox_val]
+        if all(v is not None for v in nums):
+            x0, y0, x1, y1 = [float(v) for v in nums]  # type: ignore[arg-type]
+            geom_kind = "bbox"
+            geom_data = [min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)]
+    elif isinstance(line_val, (list, tuple)):
+        if len(line_val) == 2 and all(isinstance(pt, (list, tuple)) and len(pt) >= 2 for pt in line_val):
+            nums = [
+                _safe_float_vc(line_val[0][0]),
+                _safe_float_vc(line_val[0][1]),
+                _safe_float_vc(line_val[1][0]),
+                _safe_float_vc(line_val[1][1]),
+            ]
+            if all(v is not None for v in nums):
+                geom_kind = "line"
+                geom_data = [[float(nums[0]), float(nums[1])], [float(nums[2]), float(nums[3])]]  # type: ignore[arg-type]
+        elif len(line_val) == 4:
+            nums = [_safe_float_vc(v) for v in line_val]
+            if all(v is not None for v in nums):
+                geom_kind = "line"
+                geom_data = [[float(nums[0]), float(nums[1])], [float(nums[2]), float(nums[3])]]  # type: ignore[arg-type]
+    elif isinstance(xy_val, (list, tuple)) and len(xy_val) >= 2:
+        nx, ny = _safe_float_vc(xy_val[0]), _safe_float_vc(xy_val[1])
+        if nx is not None and ny is not None:
+            geom_kind = "xy"
+            geom_data = [nx, ny]
+
+    return {
+        "tag": tag,
+        "id": cid,
+        "label": label,
+        "color": color,
+        "geometry_kind": geom_kind,
+        "geometry": geom_data,
+    }
+
+
+def render_prealigned_candidate_crop(
+    doc,
+    bbox_mm: list[float],
+    candidates: list[dict[str, Any]],
+    *,
+    title: str = "",
+    out_path: str | Path | None = None,
+    ref_elevs_mm: list[float] | None = None,
+    axis_labels: dict[str, Any] | None = None,
+    size_px: tuple[int, int] = (1024, 768),
+) -> dict[str, Any]:
+    """
+    Render a CrossProjection-style pre-aligned local DXF crop overlaid with color-coded
+    numbered candidate tags (`#C1`, `#C2`, ...), optional elevation ruler ticks, and
+    outer-margin axis bubbles. Ready to pass `images=[png_bytes]` directly to
+    `MultiProviderClient.complete_json(..., role="vision")`.
+
+    Coordinate convention: `bbox_mm`, `candidates` (`bbox_mm` / `line_mm` / `xy_mm`), and
+    `axis_labels` coordinates are **DXF local coordinates (mm)** matching `doc.modelspace()`.
+    Callers holding global post-alignment coordinates must inverse-transform them into DXF
+    local space before calling this function.
+    """
+    if not isinstance(bbox_mm, (list, tuple)) or len(bbox_mm) != 4:
+        raise ValueError("bbox_mm must be a 4-element list [xmin, ymin, xmax, ymax]")
+    raw_coords = [_safe_float_vc(v) for v in bbox_mm]
+    if not all(v is not None for v in raw_coords):
+        raise ValueError("bbox_mm must contain finite numeric values")
+    bx0, by0, bx1, by1 = [float(v) for v in raw_coords]  # type: ignore[arg-type]
+    xmin, xmax = min(bx0, bx1), max(bx0, bx1)
+    ymin, ymax = min(by0, by1), max(by0, by1)
+    norm_bbox = [round(xmin, 2), round(ymin, 2), round(xmax, 2), round(ymax, 2)]
+    win_bounds = (xmin, ymin, xmax, ymax)
+
+    w_px = max(256, int(size_px[0]))
+    h_px = max(256, int(size_px[1]))
+
+    norm_cands = [
+        _normalize_candidate_entry(c, idx)
+        for idx, c in enumerate(candidates or [])
+        if isinstance(c, dict)
+    ]
+    candidate_legend = [
+        {
+            "tag": c["tag"],
+            "id": c["id"],
+            "label": c["label"],
+            "color": c["color"],
+            "geometry_kind": c["geometry_kind"],
+        }
+        for c in norm_cands
+    ]
+
+    v_map, h_map = _extract_axis_dicts(axis_labels)
+    v_axes = _select_bracketing_axes(v_map, xmin, xmax) if v_map else []
+    h_axes = _select_bracketing_axes(h_map, ymin, ymax) if h_map else []
+    primitives, texts = _collect_local_crop_vectors(doc, win_bounds)
+    clean_elevs = sorted(
+        {round(float(v), 1) for v in (ref_elevs_mm or []) if _safe_float_vc(v) is not None}
+    )
+
+    try:
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        from matplotlib.figure import Figure
+        from matplotlib.patches import Arc, Circle, Rectangle
+    except ImportError:
+        return {
+            "png_path": None,
+            "png_bytes": None,
+            "width_px": 0,
+            "height_px": 0,
+            "candidate_legend": candidate_legend,
+            "bbox_mm": norm_bbox,
+            "fallback_reason": "matplotlib_unavailable",
+            "vector_summary": {
+                "primitive_count": len(primitives),
+                "text_count": len(texts),
+                "texts": texts[:40],
+                "v_axes": v_axes,
+                "h_axes": h_axes,
+                "ref_elevs_mm": clean_elevs,
+            },
+        }
+
+    dpi = 100
+    fig = Figure(figsize=(w_px / dpi, h_px / dpi), dpi=dpi, facecolor="#FFFFFF")
+    canvas = FigureCanvasAgg(fig)
+
+    has_ruler = bool(clean_elevs)
+    main_rect = [0.09, 0.11, 0.72 if has_ruler else 0.82, 0.76]
+    ax = fig.add_axes(main_rect)
+    ax.set_facecolor("#FFFFFF")
+    ax.set_aspect("equal", adjustable="box")
+
+    w = max(xmax - xmin, 100.0)
+    h = max(ymax - ymin, 100.0)
+    margin_x = 0.13 * w
+    margin_y = 0.13 * h
+
+    # Crop border
+    ax.add_patch(
+        Rectangle((xmin, ymin), w, h, fill=False, edgecolor="#94A3B8", linewidth=1.0, zorder=1)
+    )
+
+    # Local grid lines
+    for vax in v_axes:
+        if vax["in_window"]:
+            vx = float(vax["dxf_coord_mm"])
+            ax.plot([vx, vx], [ymin, ymax], color="#EF4444", linewidth=0.7, linestyle=(0, (6, 3, 1.5, 3)), alpha=0.55, zorder=2)
+    for hax in h_axes:
+        if hax["in_window"]:
+            hy = float(hax["dxf_coord_mm"])
+            ax.plot([xmin, xmax], [hy, hy], color="#EF4444", linewidth=0.7, linestyle=(0, (6, 3, 1.5, 3)), alpha=0.55, zorder=2)
+
+    # Horizontal elevation reference ticks when values fall inside crop Y range
+    for ez in clean_elevs:
+        if ymin <= ez <= ymax:
+            ax.plot([xmin, xmax], [ez, ez], color="#0284C7", linewidth=0.85, linestyle=":", alpha=0.75, zorder=2)
+            ax.text(
+                xmax - 0.015 * w,
+                ez,
+                f"EL {ez:+.0f}",
+                fontsize=6.5,
+                color="#0369A1",
+                ha="right",
+                va="bottom",
+                bbox={"boxstyle": "round,pad=0.12", "facecolor": "#E0F2FE", "edgecolor": "#0284C7", "lw": 0.5, "alpha": 0.85},
+                zorder=4,
+            )
+
+    # DXF vector primitives
+    for prim in primitives:
+        ptype = prim["type"]
+        is_grid = is_grid_line_layer(prim.get("layer", ""))
+        color = "#CBD5E1" if is_grid else "#1E293B"
+        lw = 0.6 if is_grid else 1.1
+        ls = "--" if is_grid else "-"
+        if ptype == "LINE":
+            p0, p1 = prim["p0"], prim["p1"]
+            ax.plot([p0[0], p1[0]], [p0[1], p1[1]], color=color, linewidth=lw, linestyle=ls, zorder=3)
+        elif ptype == "LWPOLYLINE":
+            pts = prim["points"]
+            if len(pts) >= 2:
+                xs = [p[0] for p in pts]
+                ys = [p[1] for p in pts]
+                if prim.get("closed"):
+                    xs.append(pts[0][0])
+                    ys.append(pts[0][1])
+                ax.plot(xs, ys, color=color, linewidth=lw, linestyle=ls, zorder=3)
+        elif ptype == "CIRCLE":
+            cx, cy = prim["center"]
+            ax.add_patch(Circle((cx, cy), float(prim["radius"]), fill=False, edgecolor="#475569", linewidth=0.9, zorder=3))
+        elif ptype == "ARC":
+            cx, cy = prim["center"]
+            r = float(prim["radius"])
+            ax.add_patch(
+                Arc(
+                    (cx, cy),
+                    width=2.0 * r,
+                    height=2.0 * r,
+                    angle=0.0,
+                    theta1=float(prim.get("start_angle", 0.0)),
+                    theta2=float(prim.get("end_angle", 90.0)),
+                    edgecolor="#0D9488",
+                    linewidth=0.9,
+                    zorder=3,
+                )
+            )
+
+    # DXF text entities
+    for txt in texts:
+        ax.text(
+            float(txt["x"]),
+            float(txt["y"]),
+            str(txt["text"])[:40],
+            fontsize=6.5,
+            color="#334155",
+            ha="left",
+            va="bottom",
+            clip_on=True,
+            bbox={"boxstyle": "round,pad=0.12", "facecolor": "#FEFCE8", "edgecolor": "#CA8A04", "alpha": 0.72, "lw": 0.4},
+            zorder=4,
+        )
+
+    # Color-coded numbered candidate overlays (#C1, #C2, ...)
+    for cand in norm_cands:
+        tag = cand["tag"]
+        c_hex = cand["color"]
+        gkind = cand["geometry_kind"]
+        gdata = cand["geometry"]
+        badge_style = {
+            "boxstyle": "round,pad=0.22",
+            "facecolor": c_hex,
+            "edgecolor": "#FFFFFF",
+            "linewidth": 1.1,
+        }
+        if gkind == "bbox" and gdata is not None:
+            cx0, cy0, cx1, cy1 = gdata
+            cw, ch = max(cx1 - cx0, 20.0), max(cy1 - cy0, 20.0)
+            ax.add_patch(
+                Rectangle(
+                    (cx0, cy0),
+                    cw,
+                    ch,
+                    facecolor=c_hex,
+                    edgecolor=c_hex,
+                    linewidth=2.2,
+                    linestyle="-",
+                    alpha=0.18,
+                    zorder=6,
+                )
+            )
+            ax.add_patch(
+                Rectangle(
+                    (cx0, cy0),
+                    cw,
+                    ch,
+                    fill=False,
+                    edgecolor=c_hex,
+                    linewidth=2.2,
+                    linestyle="-",
+                    zorder=7,
+                )
+            )
+            ax.text(cx0, cy1, tag, fontsize=8.5, fontweight="bold", color="#FFFFFF", ha="left", va="bottom", bbox=badge_style, zorder=8)
+        elif gkind == "line" and gdata is not None:
+            p0, p1 = gdata[0], gdata[1]
+            ax.plot([p0[0], p1[0]], [p0[1], p1[1]], color=c_hex, linewidth=3.0, solid_capstyle="round", zorder=7)
+            ax.scatter([p0[0], p1[0]], [p0[1], p1[1]], s=28, color=c_hex, edgecolor="#FFFFFF", linewidth=0.8, zorder=7)
+            mx, my = 0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])
+            ax.text(mx, my, tag, fontsize=8.5, fontweight="bold", color="#FFFFFF", ha="center", va="bottom", bbox=badge_style, zorder=8)
+        elif gkind == "xy" and gdata is not None:
+            px, py = gdata[0], gdata[1]
+            ax.scatter([px], [py], s=140, facecolors="none", edgecolors=c_hex, linewidths=2.4, zorder=7)
+            ax.scatter([px], [py], s=32, color=c_hex, zorder=7)
+            ax.text(px, py + 0.03 * h, tag, fontsize=8.5, fontweight="bold", color="#FFFFFF", ha="center", va="bottom", bbox=badge_style, zorder=8)
+
+    # Outer-margin axis bubbles
+    bubble_in = {"boxstyle": "circle,pad=0.26", "facecolor": "#FFFFFF", "edgecolor": "#B91C1C", "linewidth": 1.2}
+    bubble_out = {"boxstyle": "circle,pad=0.22", "facecolor": "#FEF2F2", "edgecolor": "#991B1B", "linewidth": 0.9, "linestyle": "--"}
+    y_top_b, y_bot_b = ymax + 0.55 * margin_y, ymin - 0.55 * margin_y
+    for vax in v_axes:
+        vx = float(vax["dxf_coord_mm"])
+        in_w = bool(vax["in_window"])
+        bx = min(xmax, max(xmin, vx))
+        lbl = str(vax["label"]) if in_w else (f"<{vax['label']}" if vx < xmin else f"{vax['label']}>")
+        st = bubble_in if in_w else bubble_out
+        for by, ey in ((y_top_b, ymax), (y_bot_b, ymin)):
+            ax.plot([bx, bx], [ey, by], color="#B91C1C", linewidth=0.7, zorder=4)
+            ax.text(bx, by, lbl, fontsize=7.5, fontweight="bold", color="#991B1B", ha="center", va="center", bbox=st, zorder=9)
+
+    x_left_b, x_right_b = xmin - 0.55 * margin_x, xmax + 0.55 * margin_x
+    for hax in h_axes:
+        hy = float(hax["dxf_coord_mm"])
+        in_w = bool(hax["in_window"])
+        by = min(ymax, max(ymin, hy))
+        lbl = str(hax["label"]) if in_w else (f"v{hax['label']}" if hy < ymin else f"^{hax['label']}")
+        st = bubble_in if in_w else bubble_out
+        for bx, ex in ((x_left_b, xmin), (x_right_b, xmax)):
+            ax.plot([ex, bx], [by, by], color="#B91C1C", linewidth=0.7, zorder=4)
+            ax.text(bx, by, lbl, fontsize=7.5, fontweight="bold", color="#991B1B", ha="center", va="center", bbox=st, zorder=9)
+
+    ax.set_xlim(xmin - margin_x, xmax + margin_x)
+    ax.set_ylim(ymin - margin_y, ymax + margin_y)
+    ax.tick_params(labelsize=6.5, colors="#64748B")
+    eff_title = title or f"Candidate Crop | Candidates={len(norm_cands)} | Entities={len(primitives) + len(texts)}"
+    ax.set_title(eff_title, fontsize=10.0, fontweight="bold", color="#0F172A", pad=10)
+
+    # Optional dedicated right-hand elevation scale ruler strip
+    if has_ruler:
+        rax = fig.add_axes([0.84, 0.14, 0.13, 0.70])
+        rax.set_facecolor("#F8FAFC")
+        e_min, e_max = min(clean_elevs), max(clean_elevs)
+        pad_e = max(500.0, 0.12 * (e_max - e_min)) if e_max > e_min else 1000.0
+        rax.set_ylim(e_min - pad_e, e_max + pad_e)
+        rax.set_xlim(0.0, 1.0)
+        rax.plot([0.18, 0.18], [e_min - pad_e * 0.5, e_max + pad_e * 0.5], color="#0284C7", linewidth=1.6)
+        for ez in clean_elevs:
+            rax.plot([0.10, 0.30], [ez, ez], color="#0284C7", linewidth=1.4)
+            rax.text(0.34, ez, f"{ez:+.0f} mm", fontsize=7.0, color="#0F172A", va="center", ha="left")
+        rax.set_xticks([])
+        rax.set_yticks([])
+        for spine in rax.spines.values():
+            spine.set_edgecolor("#CBD5E1")
+        rax.set_title("Elev Scale", fontsize=8.0, color="#0369A1", pad=6)
+
+    # Bottom candidate tag legend strip
+    if norm_cands:
+        legend_parts = [f"{c['tag']}={c['label'][:24]}" for c in norm_cands[:8]]
+        if len(norm_cands) > 8:
+            legend_parts.append(f"... (+{len(norm_cands) - 8} more)")
+        fig.text(
+            0.5,
+            0.025,
+            "Candidates: " + "  |  ".join(legend_parts),
+            ha="center",
+            va="bottom",
+            fontsize=8.0,
+            color="#0F172A",
+            bbox={"boxstyle": "round,pad=0.3", "facecolor": "#F1F5F9", "edgecolor": "#94A3B8", "lw": 0.7},
+        )
+
+    buf = io.BytesIO()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        canvas.print_figure(buf, format="png", dpi=dpi)
+    png_bytes = buf.getvalue()
+
+    png_path_str: str | None = None
+    if out_path is not None:
+        out_p = Path(out_path)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_bytes(png_bytes)
+        png_path_str = str(out_p)
+
+    return {
+        "png_path": png_path_str,
+        "png_bytes": png_bytes,
+        "width_px": w_px,
+        "height_px": h_px,
+        "candidate_legend": candidate_legend,
+        "bbox_mm": norm_bbox,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Dual-View Pair Renderer (Plan Red-Highlight + Raw Detail Crop)
+# ---------------------------------------------------------------------------
+
+
+def _discretize_lwpolyline_xy(ent, max_arc_segs: int = 48) -> tuple[list[tuple[float, float]], bool]:
+    """Discretize an LWPOLYLINE into finite 2D points, expanding bulge segments into arcs."""
+    try:
+        raw_pts = list(ent.get_points("xyb"))
+    except Exception:
+        return [], False
+    if len(raw_pts) < 2:
+        return [], False
+    closed = bool(getattr(ent, "closed", False))
+    n = len(raw_pts)
+    seg_count = n if closed else n - 1
+    out: list[tuple[float, float]] = []
+    for i in range(seg_count):
+        x1, y1, b = float(raw_pts[i][0]), float(raw_pts[i][1]), float(raw_pts[i][2])
+        nx, ny, _nb = raw_pts[(i + 1) % n]
+        x2, y2 = float(nx), float(ny)
+        if not all(math.isfinite(v) for v in (x1, y1, x2, y2, b)):
+            return [], False
+        if i == 0:
+            out.append((x1, y1))
+        if abs(b) > 1e-6:
+            dx = x2 - x1
+            dy = y2 - y1
+            chord = math.hypot(dx, dy)
+            if chord > 1e-9:
+                theta = 4.0 * math.atan(b)
+                r = chord * (1.0 + b * b) / (4.0 * abs(b))
+                h = chord * (1.0 - b * b) / (4.0 * b)
+                mx = 0.5 * (x1 + x2)
+                my = 0.5 * (y1 + y2)
+                ux = -dy / chord
+                uy = dx / chord
+                cx = mx + h * ux
+                cy = my + h * uy
+                if all(math.isfinite(v) for v in (cx, cy, r, theta)) and r > 1e-9:
+                    a0 = math.atan2(y1 - cy, x1 - cx)
+                    n_seg = max(6, min(max_arc_segs, int(math.ceil(abs(theta) / (math.pi / 16.0)))))
+                    for s in range(1, n_seg):
+                        ang = a0 + theta * (s / n_seg)
+                        px = cx + r * math.cos(ang)
+                        py = cy + r * math.sin(ang)
+                        if math.isfinite(px) and math.isfinite(py):
+                            out.append((px, py))
+        out.append((x2, y2))
+    return out, closed
+
+
+def _leader_vertices_xy(ent) -> list[tuple[float, float]]:
+    """Extract finite 2D vertices from a DXF LEADER entity."""
+    raw = getattr(ent, "vertices", None)
+    if raw is None:
+        return []
+    pts: list[tuple[float, float]] = []
+    try:
+        for v in raw:
+            px, py = float(v[0]), float(v[1])
+            if math.isfinite(px) and math.isfinite(py):
+                pts.append((px, py))
+    except Exception:
+        return []
+    return pts
+
+
+def _view_entity_xy_bbox(ent) -> tuple[float, float, float, float] | None:
+    """Compute finite 2D AABB for view-pair entities including bulge LWPOLYLINE and LEADER."""
+    et = ent.dxftype()
+    if et == "LWPOLYLINE":
+        pts, _ = _discretize_lwpolyline_xy(ent)
+        if not pts:
+            return None
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        return (min(xs), min(ys), max(xs), max(ys))
+    if et == "LEADER":
+        pts = _leader_vertices_xy(ent)
+        if not pts:
+            return None
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        return (min(xs), min(ys), max(xs), max(ys))
+    return _entity_xy_bbox(ent)
+
+
+def _get_view_block_local_bbox(
+    doc,
+    block_name: str,
+    cache: dict[tuple[str, int], Any],
+    visiting: set[str],
+    remaining_depth: int,
+) -> tuple[float, float, float, float] | object | None:
+    """Compute cycle-safe local AABB for a block including LEADER and nested INSERTs."""
+    key = (block_name, remaining_depth)
+    if key in cache:
+        return cache[key]
+    if block_name in visiting:
+        return None
+    try:
+        blk = doc.blocks.get(block_name)
+    except Exception:
+        cache[key] = None
+        return None
+    if blk is None:
+        cache[key] = _EMPTY_BLOCK
+        return _EMPTY_BLOCK
+
+    visiting.add(block_name)
+    minx = miny = math.inf
+    maxx = maxy = -math.inf
+    unknown = False
+    has_any = False
+
+    try:
+        for ent in blk:
+            et = ent.dxftype()
+            if et in ("LINE", "LWPOLYLINE", "CIRCLE", "ARC", "TEXT", "MTEXT", "LEADER"):
+                bb = _view_entity_xy_bbox(ent)
+                if bb is None:
+                    unknown = True
+                    break
+                has_any = True
+                minx = min(minx, bb[0])
+                miny = min(miny, bb[1])
+                maxx = max(maxx, bb[2])
+                maxy = max(maxy, bb[3])
+            elif et == "INSERT" and remaining_depth > 0:
+                sub_name = str(ent.dxf.get("name", "") or "")
+                if not sub_name:
+                    continue
+                sub_bb = _get_view_block_local_bbox(doc, sub_name, cache, visiting, remaining_depth - 1)
+                if sub_bb is _EMPTY_BLOCK:
+                    continue
+                if sub_bb is None:
+                    unknown = True
+                    break
+                t_bb = _transform_bbox_by_insert(sub_bb, ent)
+                if t_bb is None:
+                    unknown = True
+                    break
+                has_any = True
+                minx = min(minx, t_bb[0])
+                miny = min(miny, t_bb[1])
+                maxx = max(maxx, t_bb[2])
+                maxy = max(maxy, t_bb[3])
+    except Exception:
+        unknown = True
+    finally:
+        visiting.discard(block_name)
+
+    if unknown:
+        result: Any = None
+    elif not has_any:
+        result = _EMPTY_BLOCK
+    else:
+        result = (minx, miny, maxx, maxy)
+    cache[key] = result
+    return result
+
+
+def _iter_view_pair_entities(
+    doc,
+    win_bounds: tuple[float, float, float, float],
+    max_depth: int = 3,
+):
+    """Yield supported view-pair entities with cycle-safe nested INSERT expansion up to `max_depth`."""
+    dxf_xmin, dxf_ymin, dxf_xmax, dxf_ymax = win_bounds
+    block_bbox_cache: dict[tuple[str, int], Any] = {}
+
+    def _walk(
+        entities,
+        depth: int,
+        inherited_layer: str | None,
+        insert_path: tuple[str, ...],
+        active_blocks: frozenset[str],
+    ):
+        for ent in entities:
+            et = ent.dxftype()
+            raw_ly = str(ent.dxf.get("layer", "") or "")
+            eff_ly = inherited_layer if (inherited_layer and raw_ly == "0") else raw_ly
+            if et in ("LINE", "LWPOLYLINE", "CIRCLE", "ARC", "TEXT", "MTEXT", "LEADER"):
+                yield ent, eff_ly, insert_path
+            elif et == "INSERT" and depth < max_depth:
+                blk_name = str(ent.dxf.get("name", "") or "")
+                if not blk_name or blk_name in active_blocks:
+                    continue
+                remaining_depth = max_depth - 1 - depth
+                local_bb = _get_view_block_local_bbox(doc, blk_name, block_bbox_cache, set(), remaining_depth)
+                if local_bb is _EMPTY_BLOCK:
+                    continue
+                if local_bb is not None:
+                    world_bb = _transform_bbox_by_insert(local_bb, ent)
+                    if world_bb is not None and not _bboxes_overlap(
+                        world_bb[0], world_bb[1], world_bb[2], world_bb[3],
+                        dxf_xmin, dxf_ymin, dxf_xmax, dxf_ymax,
+                    ):
+                        continue
+                ins_h, _ = resolve_entity_handle_and_path(ent, insert_path)
+                next_path = (
+                    (*insert_path, ins_h)
+                    if (ins_h and (not insert_path or insert_path[-1] != ins_h))
+                    else insert_path
+                )
+                try:
+                    children = list(ent.virtual_entities())
+                except Exception:
+                    continue
+                yield from _walk(children, depth + 1, eff_ly, next_path, active_blocks | {blk_name})
+
+    yield from _walk(doc.modelspace(), 0, None, (), frozenset())
+
+
+def _collect_view_pair_data(
+    doc,
+    win_bounds: tuple[float, float, float, float],
+    *,
+    max_primitives: int = 1200,
+    max_texts: int = 600,
+    max_depth: int = 3,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, int]]:
+    """Collect primitives (with bulge discretization and LEADER) and handle-preserving text tokens."""
+    if doc is None:
+        return [], [], {"primitives_truncated": 0, "texts_truncated": 0, "max_depth": int(max_depth)}
+    xmin, ymin, xmax, ymax = win_bounds
+    if not all(math.isfinite(v) for v in (xmin, ymin, xmax, ymax)):
+        return [], [], {"primitives_truncated": 0, "texts_truncated": 0, "max_depth": int(max_depth)}
+
+    primitives: list[dict[str, Any]] = []
+    tokens: list[dict[str, Any]] = []
+    prim_cap = max(1, int(max_primitives))
+    text_cap = max(1, int(max_texts))
+    prims_truncated = 0
+    texts_truncated = 0
+
+    for ent, eff_layer, insert_path in _iter_view_pair_entities(doc, win_bounds, max_depth=max_depth):
+        et = ent.dxftype()
+        layer = decode_dxf_escapes(str(eff_layer or ""))
+        if et in ("TEXT", "MTEXT"):
+            tx, ty = get_text_anchor_xy(ent)
+            if not (math.isfinite(tx) and math.isfinite(ty) and _point_in_box(tx, ty, xmin, ymin, xmax, ymax)):
+                continue
+            txt = get_text_content(ent)
+            if not txt:
+                continue
+            if len(tokens) >= text_cap:
+                texts_truncated += 1
+                continue
+            eff_handle, _ = resolve_entity_handle_and_path(ent, insert_path)
+            if not eff_handle:
+                eff_handle = get_effective_handle(ent, insert_path)
+            tokens.append({
+                "handle": str(eff_handle or "").strip(),
+                "text": txt,
+                "xy_mm": [round(tx, 2), round(ty, 2)],
+                "layer": layer,
+            })
+        elif et == "LINE":
+            s, e = ent.dxf.start, ent.dxf.end
+            x0, y0, x1, y1 = float(s.x), float(s.y), float(e.x), float(e.y)
+            if not all(math.isfinite(v) for v in (x0, y0, x1, y1)):
+                continue
+            if not _bboxes_overlap(min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1), xmin, ymin, xmax, ymax):
+                continue
+            if len(primitives) >= prim_cap:
+                prims_truncated += 1
+                continue
+            primitives.append({"type": "LINE", "layer": layer, "p0": [x0, y0], "p1": [x1, y1]})
+        elif et == "LWPOLYLINE":
+            pts, closed = _discretize_lwpolyline_xy(ent)
+            if len(pts) < 2:
+                continue
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            if not _bboxes_overlap(min(xs), min(ys), max(xs), max(ys), xmin, ymin, xmax, ymax):
+                continue
+            if len(primitives) >= prim_cap:
+                prims_truncated += 1
+                continue
+            primitives.append({
+                "type": "LWPOLYLINE",
+                "layer": layer,
+                "points": [[p[0], p[1]] for p in pts],
+                "closed": closed,
+            })
+        elif et == "LEADER":
+            pts = _leader_vertices_xy(ent)
+            if len(pts) < 2:
+                continue
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            if not _bboxes_overlap(min(xs), min(ys), max(xs), max(ys), xmin, ymin, xmax, ymax):
+                continue
+            if len(primitives) >= prim_cap:
+                prims_truncated += 1
+                continue
+            primitives.append({
+                "type": "LEADER",
+                "layer": layer,
+                "points": [[p[0], p[1]] for p in pts],
+            })
+        elif et == "CIRCLE":
+            c = ent.dxf.center
+            cx, cy, r = float(c.x), float(c.y), abs(float(ent.dxf.radius))
+            if not all(math.isfinite(v) for v in (cx, cy, r)):
+                continue
+            if not _bboxes_overlap(cx - r, cy - r, cx + r, cy + r, xmin, ymin, xmax, ymax):
+                continue
+            if len(primitives) >= prim_cap:
+                prims_truncated += 1
+                continue
+            primitives.append({"type": "CIRCLE", "layer": layer, "center": [cx, cy], "radius": r})
+        elif et == "ARC":
+            c = ent.dxf.center
+            cx, cy, r = float(c.x), float(c.y), abs(float(ent.dxf.radius))
+            sa, ea = float(ent.dxf.start_angle), float(ent.dxf.end_angle)
+            if not all(math.isfinite(v) for v in (cx, cy, r, sa, ea)):
+                continue
+            if not _bboxes_overlap(cx - r, cy - r, cx + r, cy + r, xmin, ymin, xmax, ymax):
+                continue
+            if len(primitives) >= prim_cap:
+                prims_truncated += 1
+                continue
+            primitives.append({
+                "type": "ARC",
+                "layer": layer,
+                "center": [cx, cy],
+                "radius": r,
+                "start_angle": sa,
+                "end_angle": ea,
+            })
+
+    stats = {
+        "primitive_count": len(primitives),
+        "text_count": len(tokens),
+        "primitives_truncated": prims_truncated,
+        "texts_truncated": texts_truncated,
+        "max_depth": int(max_depth),
+    }
+    return primitives, tokens, stats
+
+
+def _normalize_bbox_mm(bbox_mm: Any, label: str) -> tuple[float, float, float, float]:
+    if not isinstance(bbox_mm, (list, tuple)) or len(bbox_mm) != 4:
+        raise ValueError(f"{label} must be a 4-element [xmin, ymin, xmax, ymax] sequence")
+    vals = [_safe_float_vc(v) for v in bbox_mm]
+    if not all(v is not None for v in vals):
+        raise ValueError(f"{label} must contain finite numeric values")
+    x0, y0, x1, y1 = [float(v) for v in vals]  # type: ignore[arg-type]
+    return (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+
+
+def _normalize_target_outline_mm(target_outline_mm: Any) -> list[tuple[float, float]]:
+    if target_outline_mm is None:
+        return []
+    if not isinstance(target_outline_mm, (list, tuple)) or not target_outline_mm:
+        return []
+    # Check if given as bbox [x0, y0, x1, y1]
+    if len(target_outline_mm) == 4 and all(not isinstance(el, (list, tuple)) for el in target_outline_mm):
+        x0, y0, x1, y1 = _normalize_bbox_mm(target_outline_mm, "target_outline_mm")
+        return [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    pts: list[tuple[float, float]] = []
+    for item in target_outline_mm:
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            px, py = _safe_float_vc(item[0]), _safe_float_vc(item[1])
+            if px is not None and py is not None:
+                pts.append((px, py))
+    return pts
+
+
+def _render_single_view_png(
+    win_bounds: tuple[float, float, float, float],
+    primitives: list[dict[str, Any]],
+    tokens: list[dict[str, Any]],
+    *,
+    dpi: int,
+    highlight_outline: list[tuple[float, float]] | None = None,
+    title: str = "",
+    min_text_px: float | None = None,
+    som_tags: list[dict[str, Any]] | None = None,
+    exclude_text_layers: bool = False,
+) -> bytes:
+    """Render one clean headless Agg PNG without fabricating any text or numeric labels."""
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+    from matplotlib.patches import Arc, Circle, Polygon as MplPolygon, Rectangle
+
+    xmin, ymin, xmax, ymax = win_bounds
+    w = max(xmax - xmin, 100.0)
+    h = max(ymax - ymin, 100.0)
+    aspect = min(1.8, max(0.55, h / w))
+    fig_w = 7.0
+    fig_h = max(3.85, min(9.0, fig_w * aspect))
+    eff_dpi = int(dpi)
+    base_fontsize = 6.5
+    if min_text_px is not None and float(min_text_px) > 0.0:
+        # Ensure readable label height while capping long image edge at <= 2200 px
+        target_px = max(12.0, min(32.0, float(min_text_px)))
+        max_long_in = max(fig_w, fig_h)
+        max_dpi_cap = max(72, int(2200.0 / max_long_in))
+        eff_dpi = min(max_dpi_cap, max(eff_dpi, 200))
+        req_pt = target_px * 72.0 / max(72.0, float(eff_dpi))
+        base_fontsize = max(base_fontsize, min(14.0, round(req_pt, 2)))
+    fig = Figure(figsize=(fig_w, fig_h), dpi=eff_dpi, facecolor="#FFFFFF")
+    canvas = FigureCanvasAgg(fig)
+    ax = fig.add_subplot(111)
+    ax.set_facecolor("#FFFFFF")
+    ax.set_aspect("equal", adjustable="box")
+
+    pad_x = (0.14 if som_tags else 0.06) * w
+    pad_y = (0.14 if som_tags else 0.06) * h
+    ax.add_patch(Rectangle((xmin, ymin), w, h, fill=False, edgecolor="#CBD5E1", linewidth=0.7, zorder=1))
+
+    for prim in primitives:
+        ptype = prim["type"]
+        lay_up = str(prim.get("layer", "") or "").upper()
+        if exclude_text_layers and any(k in lay_up for k in ("TEXT", "DIM", "ANNO", "NOTE", "HATCH", "PUB_TEXT")):
+            continue
+        is_grid = is_grid_line_layer(prim.get("layer", ""))
+        color = "#CBD5E1" if is_grid else "#1E293B"
+        lw = 0.6 if is_grid else 1.05
+        ls = "--" if is_grid else "-"
+        if ptype == "LINE":
+            p0, p1 = prim["p0"], prim["p1"]
+            ax.plot([p0[0], p1[0]], [p0[1], p1[1]], color=color, linewidth=lw, linestyle=ls, zorder=2)
+        elif ptype == "LWPOLYLINE":
+            pts = prim["points"]
+            if len(pts) >= 2:
+                xs = [p[0] for p in pts]
+                ys = [p[1] for p in pts]
+                if prim.get("closed"):
+                    xs.append(pts[0][0])
+                    ys.append(pts[0][1])
+                ax.plot(xs, ys, color=color, linewidth=lw, linestyle=ls, zorder=2)
+        elif ptype == "LEADER":
+            pts = prim["points"]
+            if len(pts) >= 2:
+                xs = [p[0] for p in pts]
+                ys = [p[1] for p in pts]
+                ax.plot(xs, ys, color="#475569", linewidth=0.9, zorder=3)
+                ax.scatter([xs[0]], [ys[0]], s=14, color="#475569", zorder=3)
+        elif ptype == "CIRCLE":
+            cx, cy = prim["center"]
+            ax.add_patch(
+                Circle((cx, cy), float(prim["radius"]), fill=False, edgecolor="#334155", linewidth=0.9, zorder=2)
+            )
+        elif ptype == "ARC":
+            cx, cy = prim["center"]
+            r = float(prim["radius"])
+            ax.add_patch(
+                Arc(
+                    (cx, cy),
+                    width=2.0 * r,
+                    height=2.0 * r,
+                    angle=0.0,
+                    theta1=float(prim.get("start_angle", 0.0)),
+                    theta2=float(prim.get("end_angle", 90.0)),
+                    edgecolor="#334155",
+                    linewidth=0.9,
+                    zorder=2,
+                )
+            )
+
+    if highlight_outline:
+        if len(highlight_outline) >= 3:
+            ax.add_patch(
+                MplPolygon(
+                    highlight_outline,
+                    closed=True,
+                    facecolor="#FEE2E2",
+                    edgecolor="#DC2626",
+                    linewidth=2.0,
+                    alpha=0.28,
+                    zorder=6,
+                )
+            )
+            ax.add_patch(
+                MplPolygon(
+                    highlight_outline,
+                    closed=True,
+                    fill=False,
+                    edgecolor="#DC2626",
+                    linewidth=2.0,
+                    zorder=7,
+                )
+            )
+        elif len(highlight_outline) == 2:
+            p0, p1 = highlight_outline
+            ax.plot([p0[0], p1[0]], [p0[1], p1[1]], color="#DC2626", linewidth=2.0, zorder=7)
+
+    if not exclude_text_layers:
+        for tok in tokens:
+            tx, ty = float(tok["xy_mm"][0]), float(tok["xy_mm"][1])
+            ax.text(
+                tx,
+                ty,
+                str(tok["text"]),
+                fontsize=base_fontsize,
+                color="#0F172A",
+                ha="left",
+                va="bottom",
+                clip_on=True,
+                zorder=5,
+            )
+
+    # Lightweight DXF-native Set-of-Mark edge tags placed strictly in clear outer margins
+    if som_tags:
+        for idx_tag, item in enumerate(som_tags):
+            if not isinstance(item, dict):
+                continue
+            tag_txt = str(item.get("tag") or "").strip()
+            xy = item.get("xy_mm")
+            if not tag_txt or not isinstance(xy, (list, tuple)) or len(xy) < 2:
+                continue
+            tx, ty = float(xy[0]), float(xy[1])
+            edge = str(item.get("edge") or "").strip().lower()
+            if edge not in {"top", "bottom", "left", "right"}:
+                d_top = abs(ymax - ty)
+                d_bot = abs(ty - ymin)
+                d_left = abs(tx - xmin)
+                d_right = abs(xmax - tx)
+                edge = min(
+                    [("top", d_top), ("bottom", d_bot), ("left", d_left), ("right", d_right)],
+                    key=lambda kv: kv[1],
+                )[0]
+            if edge == "top":
+                lx, ly = max(xmin, min(xmax, tx)), ymax + 0.55 * pad_y
+            elif edge == "bottom":
+                lx, ly = max(xmin, min(xmax, tx)), ymin - 0.55 * pad_y
+            elif edge == "left":
+                lx, ly = xmin - 0.55 * pad_x, max(ymin, min(ymax, ty))
+            else:
+                lx, ly = xmax + 0.55 * pad_x, max(ymin, min(ymax, ty))
+            ax.plot([tx, lx], [ty, ly], color="#2563EB", linewidth=0.85, linestyle=":", zorder=8)
+            ax.scatter([tx], [ty], s=12, color="#2563EB", zorder=9)
+            ax.text(
+                lx,
+                ly,
+                f"[{tag_txt}]",
+                fontsize=max(7.5, base_fontsize),
+                fontweight="bold",
+                color="#1D4ED8",
+                ha="center",
+                va="center",
+                bbox={"boxstyle": "round,pad=0.18", "facecolor": "#EFF6FF", "edgecolor": "#2563EB", "linewidth": 0.9},
+                zorder=10,
+            )
+
+    ax.set_xlim(xmin - pad_x, xmax + pad_x)
+    ax.set_ylim(ymin - pad_y, ymax + pad_y)
+    ax.set_xticks([])
+    ax.set_yticks([])
+    for spine in ax.spines.values():
+        spine.set_edgecolor("#E2E8F0")
+    if title:
+        ax.set_title(title, fontsize=max(8.5, base_fontsize), color="#0F172A", pad=6)
+
+    buf = io.BytesIO()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        canvas.print_figure(buf, format="png", dpi=eff_dpi)
+    return buf.getvalue()
+
+
+def render_view_pair_pngs(
+    doc_arch,
+    *,
+    plan_bbox_mm,
+    target_outline_mm,
+    detail_bbox_mm,
+    mat=None,
+    global_to_local_mat=None,
+    dpi: int = 160,
+    max_primitives: int = 1200,
+    max_texts: int = 600,
+) -> dict[str, Any]:
+    """
+    Render a pair of clean headless PNGs for dual-view visual review:
+      1) `plan_png`: plan crop (`plan_bbox_mm`, transformed via `mat` / `global_to_local_mat`
+         if provided) with `target_outline_mm` highlighted in red (`#DC2626`, linewidth 2.0).
+      2) `detail_png`: raw detail crop (`detail_bbox_mm`) preserving original text and
+         dimension labels with zero fabricated values.
+
+    Coordinate transform convention:
+      `mat` (or its explicit alias `global_to_local_mat`) MUST be the `global_to_local`
+      3x3 affine matrix (`np.linalg.inv(frame["transform_2d"])`) when `plan_bbox_mm` /
+      `target_outline_mm` are in global mm coordinates, matching `crop_conflict_region`'s
+      internal inverse convention. Do NOT pass forward `local_to_global` (`frame["transform_2d"]`).
+
+    Handles `LINE`, bulge-arc-discretized `LWPOLYLINE`, `CIRCLE`, `ARC`, `TEXT`, `MTEXT`,
+    `LEADER`, and nested `INSERT` (`max_depth=3`, cycle-safe). Skips tokens with empty
+    handles from `plan_tokens` / `detail_tokens` while still rendering geometry and labels.
+    Returns `rendered=False` gracefully with collected tokens if `matplotlib` is unavailable.
+    """
+    import hashlib
+
+    if mat is not None and global_to_local_mat is not None:
+        raise ValueError("Specify only one of 'mat' or 'global_to_local_mat'")
+    eff_mat = global_to_local_mat if global_to_local_mat is not None else mat
+
+    raw_plan_bbox = _normalize_bbox_mm(plan_bbox_mm, "plan_bbox_mm")
+    detail_bounds = _normalize_bbox_mm(detail_bbox_mm, "detail_bbox_mm")
+    raw_outline = _normalize_target_outline_mm(target_outline_mm)
+
+    if eff_mat is not None:
+        t_mat = np.asarray(eff_mat, dtype=float)
+        if t_mat.shape != (3, 3) or not np.isfinite(t_mat).all():
+            raise ValueError("mat/global_to_local_mat must be a finite 3x3 matrix")
+        px0, py0, px1, py1 = raw_plan_bbox
+        plan_corners = [
+            _apply_2d(t_mat, px0, py0),
+            _apply_2d(t_mat, px1, py0),
+            _apply_2d(t_mat, px1, py1),
+            _apply_2d(t_mat, px0, py1),
+        ]
+        xs = [c[0] for c in plan_corners]
+        ys = [c[1] for c in plan_corners]
+        if not (all(math.isfinite(v) for v in xs) and all(math.isfinite(v) for v in ys)):
+            raise ValueError("transformed plan_bbox_mm contains non-finite values")
+        plan_bounds = (min(xs), min(ys), max(xs), max(ys))
+        outline_local = [_apply_2d(t_mat, pt[0], pt[1]) for pt in raw_outline]
+        outline_local = [pt for pt in outline_local if math.isfinite(pt[0]) and math.isfinite(pt[1])]
+    else:
+        plan_bounds = raw_plan_bbox
+        outline_local = raw_outline
+
+    eff_dpi = max(72, int(dpi))
+    plan_prims, raw_plan_tokens, plan_stats = _collect_view_pair_data(
+        doc_arch,
+        plan_bounds,
+        max_primitives=max_primitives,
+        max_texts=max_texts,
+        max_depth=3,
+    )
+    detail_prims, raw_detail_tokens, detail_stats = _collect_view_pair_data(
+        doc_arch,
+        detail_bounds,
+        max_primitives=max_primitives,
+        max_texts=max_texts,
+        max_depth=3,
+    )
+    plan_tokens = [t for t in raw_plan_tokens if t.get("handle")]
+    detail_tokens = [t for t in raw_detail_tokens if t.get("handle")]
+    plan_stats["text_count"] = len(plan_tokens)
+    plan_stats["texts_skipped_empty_handle"] = len(raw_plan_tokens) - len(plan_tokens)
+    detail_stats["text_count"] = len(detail_tokens)
+    detail_stats["texts_skipped_empty_handle"] = len(raw_detail_tokens) - len(detail_tokens)
+
+    crop_meta: dict[str, Any] = {
+        "dpi": eff_dpi,
+        "mat_applied": eff_mat is not None,
+        "plan_bbox_mm": [round(v, 2) for v in plan_bounds],
+        "detail_bbox_mm": [round(v, 2) for v in detail_bounds],
+        "plan_stats": plan_stats,
+        "detail_stats": detail_stats,
+    }
+    if len(plan_tokens) == 0 and len(plan_prims) == 0:
+        crop_meta["zero_entities_warning"] = True
+
+    try:
+        import matplotlib.backends.backend_agg  # noqa: F401
+        import matplotlib.figure  # noqa: F401
+    except ImportError:
+        crop_meta["fallback_reason"] = "matplotlib_unavailable"
+        return {
+            "rendered": False,
+            "plan_png": b"",
+            "detail_png": b"",
+            "plan_sha256": "",
+            "detail_sha256": "",
+            "plan_tokens": plan_tokens,
+            "detail_tokens": detail_tokens,
+            "crop_meta": crop_meta,
+        }
+
+    plan_png = _render_single_view_png(
+        plan_bounds,
+        plan_prims,
+        raw_plan_tokens,
+        dpi=eff_dpi,
+        highlight_outline=outline_local,
+        title="Plan View",
+    )
+    detail_png = _render_single_view_png(
+        detail_bounds,
+        detail_prims,
+        raw_detail_tokens,
+        dpi=eff_dpi,
+        highlight_outline=None,
+        title="Detail View",
+    )
+
+    return {
+        "rendered": True,
+        "plan_png": plan_png,
+        "detail_png": detail_png,
+        "plan_sha256": hashlib.sha256(plan_png).hexdigest(),
+        "detail_sha256": hashlib.sha256(detail_png).hexdigest(),
+        "plan_tokens": plan_tokens,
+        "detail_tokens": detail_tokens,
+        "crop_meta": crop_meta,
     }

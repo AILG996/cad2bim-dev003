@@ -21,6 +21,7 @@ from collections import defaultdict
 from ezdxf import bbox as ezbbox
 import numpy as np
 from shapely.geometry import LineString, Polygon
+from shapely.ops import nearest_points
 from shapely.strtree import STRtree
 
 from cad2bim.elements.wall_detector import pair_wall_edges
@@ -357,15 +358,123 @@ def parse_opening_schedule(doc) -> dict[str, dict]:
     return schedule
 
 
+def _is_finite_num(val) -> bool:
+    if isinstance(val, bool):
+        return False
+    try:
+        return math.isfinite(float(val))
+    except (TypeError, ValueError):
+        return False
+
+
+def _match_revision_override(
+    clean_code: str,
+    storey_id: str | None,
+    center_mm: list[float] | tuple[float, float] | None,
+    revision_overrides: dict[str, dict] | None,
+) -> dict | None:
+    """
+    匹配显式修订覆盖规则（revision_overrides）。
+    支持键形式 `"{storey_id}:{code}"`、`"{code}"` 或任意 ID（要求值内声明 storey_id/scope_floors 与 code/target_codes）。
+    若提供 `axis_bbox_xy_mm`，则要求 `center_mm` 严格落入该 XY 包围盒内。
+    """
+    if not revision_overrides or not isinstance(revision_overrides, dict):
+        return None
+    norm_code = _normalize_code(clean_code) if clean_code else ""
+    sid = str(storey_id or "").strip().upper()
+    c_xy: tuple[float, float] | None = None
+    if (
+        isinstance(center_mm, (list, tuple))
+        and len(center_mm) >= 2
+        and _is_finite_num(center_mm[0])
+        and _is_finite_num(center_mm[1])
+    ):
+        c_xy = (float(center_mm[0]), float(center_mm[1]))
+
+    for raw_key, ov in revision_overrides.items():
+        if not isinstance(ov, dict):
+            continue
+        key_s = str(raw_key or "").strip().upper()
+
+        scope_floors: set[str] | None = None
+        if ov.get("scope_floors") is not None:
+            scope_floors = {
+                str(f).strip().upper() for f in (ov.get("scope_floors") or []) if str(f).strip()
+            }
+        elif ov.get("storey_id") is not None:
+            s_val = str(ov.get("storey_id") or "").strip().upper()
+            scope_floors = {s_val} if s_val else set()
+        elif ":" in key_s:
+            k_sid = key_s.split(":", 1)[0].strip()
+            if k_sid:
+                scope_floors = {k_sid}
+
+        retains_floors = {
+            str(f).strip().upper() for f in (ov.get("retains_floors") or []) if str(f).strip()
+        }
+        if isinstance(ov.get("retains_scope"), dict):
+            retains_floors.update(
+                str(f).strip().upper()
+                for f in (ov["retains_scope"].get("floors") or [])
+                if str(f).strip()
+            )
+        if sid and sid in retains_floors:
+            continue
+        if scope_floors is not None:
+            if not sid or sid not in scope_floors:
+                continue
+
+        target_codes: set[str] | None = None
+        if ov.get("target_codes") is not None:
+            target_codes = {
+                _normalize_code(str(c)) for c in (ov.get("target_codes") or []) if str(c).strip()
+            }
+        elif ov.get("code") is not None:
+            c_val = _normalize_code(str(ov.get("code") or ""))
+            target_codes = {c_val} if c_val else set()
+        elif ":" in key_s:
+            k_code = _normalize_code(key_s.split(":", 1)[1])
+            if k_code:
+                target_codes = {k_code}
+        elif key_s:
+            target_codes = {_normalize_code(key_s)}
+
+        if target_codes is not None:
+            if not norm_code or norm_code not in target_codes:
+                continue
+
+        raw_bbox = ov.get("axis_bbox_xy_mm")
+        if raw_bbox is not None:
+            if (
+                not isinstance(raw_bbox, (list, tuple))
+                or len(raw_bbox) != 4
+                or not all(_is_finite_num(v) for v in raw_bbox)
+            ):
+                continue
+            if c_xy is None:
+                continue
+            x0, y0, x1, y1 = (float(v) for v in raw_bbox)
+            if not (min(x0, x1) <= c_xy[0] <= max(x0, x1) and min(y0, y1) <= c_xy[1] <= max(y0, y1)):
+                continue
+
+        return ov
+    return None
+
+
 def infer_opening_dims(
     code: str,
     schedule: dict[str, dict],
     fallback_kind: str,
     fallback_width_mm: float,
     storey_height_mm: float,
+    *,
+    storey_id: str | None = None,
+    z_bottom_mm: float = 0.0,
+    center_mm: list[float] | tuple[float, float] | None = None,
+    revision_overrides: dict[str, dict] | None = None,
 ) -> dict:
     """
-    结合门窗表、国标编号与层高防穿板规则推断门窗宽/高/窗台高与类别。
+    结合门窗表、国标编号、软推断规则与可选 `revision_overrides` 推断门窗宽/高/窗台高与类别。
     """
     clean = _normalize_code(code) if code else ""
     base = clean.split(".")[0] if clean else ""
@@ -413,6 +522,7 @@ def infer_opening_dims(
     if source == "fallback":
         fallback_reasons.append("opening_dim_fallback")
 
+    sill_rule_overridable = False
     if kind == "door":
         sill_mm = 0.0
         sill_source = "door_ground_zero"
@@ -433,11 +543,14 @@ def infer_opening_dims(
         sill_source = "code_high_window_rule"
         sill_tier = "T2"
         sill_status = "inferred"
+        sill_rule_overridable = True
     elif clean.startswith("MLC") or height_mm >= 2400.0:
+        # 软推断规则（T2 / inferred）：允许被经过核验的显式 revision_overrides 覆盖。
         sill_mm = 0.0
         sill_source = "code_full_height_rule"
         sill_tier = "T2"
         sill_status = "inferred"
+        sill_rule_overridable = True
     else:
         sill_mm = 900.0
         sill_source = "default_900"
@@ -445,14 +558,133 @@ def infer_opening_dims(
         sill_status = "unknown_default"
         fallback_reasons.append("opening_sill_default_900")
 
-    # 防穿板钳制：sill + height <= storey_height - 150
-    max_head = max(400.0, storey_height_mm - 150.0)
-    if sill_mm + height_mm > max_head:
-        sill_mm = max(0.0, max_head - height_mm)
-    if sill_mm + height_mm > max_head:
-        height_mm = max(300.0, max_head - sill_mm)
+    ov = _match_revision_override(clean, storey_id, center_mm, revision_overrides)
+    override_applied = False
+    override_z_bottom: float | None = None
+    override_z_top: float | None = None
+    override_width_explicit = False
+    override_meta: dict | None = None
+    if ov is not None:
+        base_z = float(z_bottom_mm) if _is_finite_num(z_bottom_mm) else 0.0
+        ov_w = float(ov["width_mm"]) if _is_finite_num(ov.get("width_mm")) and float(ov["width_mm"]) > 0.0 else None
+        ov_h = float(ov["height_mm"]) if _is_finite_num(ov.get("height_mm")) and float(ov["height_mm"]) > 0.0 else None
+        ov_sill = float(ov["sill_mm"]) if _is_finite_num(ov.get("sill_mm")) else None
+        ov_zb = float(ov["z_bottom_mm"]) if _is_finite_num(ov.get("z_bottom_mm")) else None
+        ov_zt = float(ov["z_top_mm"]) if _is_finite_num(ov.get("z_top_mm")) else None
 
-    return {
+        # 显式校验修订覆盖：拒绝倒置区间、负窗台高、矛盾 sill/z_bottom 及门非零窗台高（不静默回落到部分字段）
+        invalid_ov = False
+        if ov_zb is not None and ov_zt is not None and ov_zt <= ov_zb:
+            invalid_ov = True
+        elif ov_sill is not None and ov_sill < 0.0:
+            invalid_ov = True
+        elif ov_zb is not None and (ov_zb - base_z) < 0.0:
+            invalid_ov = True
+        elif ov_sill is not None and ov_zb is not None and abs(ov_sill - (ov_zb - base_z)) > 2.0:
+            invalid_ov = True
+        elif ov_sill is not None and ov_zt is not None and ov_zt <= (base_z + ov_sill):
+            invalid_ov = True
+        elif kind == "door" and (
+            (ov_sill is not None and ov_sill > 0.0)
+            or (ov_zb is not None and (ov_zb - base_z) > 0.0)
+        ):
+            invalid_ov = True
+
+        if not invalid_ov:
+            orig_height_mm = height_mm
+            cand_w = ov_w if ov_w is not None else width_mm
+            cand_h = ov_h if ov_h is not None else height_mm
+            cand_sill = sill_mm
+            cand_zb: float | None = None
+            cand_zt: float | None = None
+            cand_applied = False
+            explicit_zt = False
+
+            if ov_zb is not None and ov_zt is not None:
+                cand_zb = ov_zb
+                cand_zt = ov_zt
+                cand_h = ov_zt - ov_zb
+                cand_sill = ov_sill if ov_sill is not None else (ov_zb - base_z)
+                cand_applied = True
+                explicit_zt = True
+            elif ov_sill is not None:
+                cand_sill = ov_sill
+                cand_zb = base_z + cand_sill
+                if ov_zt is not None:
+                    cand_zt = ov_zt
+                    cand_h = ov_zt - cand_zb
+                    explicit_zt = True
+                else:
+                    cand_zt = cand_zb + cand_h
+                cand_applied = True
+            elif ov_zb is not None:
+                cand_zb = ov_zb
+                cand_sill = ov_zb - base_z
+                cand_zt = cand_zb + cand_h
+                cand_applied = True
+            elif ov_zt is not None:
+                cand_zb = base_z + cand_sill
+                if ov_zt > cand_zb:
+                    cand_zt = ov_zt
+                    cand_h = ov_zt - cand_zb
+                    cand_applied = True
+                    explicit_zt = True
+
+            if cand_applied and cand_zb is not None and cand_zt is not None:
+                # 未显式指定 z_top_mm 时，钳制 sill_mm + height_mm <= storey_height_mm 防止穿板
+                if not explicit_zt and cand_sill + cand_h > storey_height_mm:
+                    cand_sill = max(0.0, storey_height_mm - cand_h)
+                    if cand_sill + cand_h > storey_height_mm:
+                        cand_h = max(300.0, storey_height_mm - cand_sill)
+                    cand_zb = base_z + cand_sill
+                    cand_zt = cand_zb + cand_h
+
+                if ov_w is not None:
+                    width_mm = cand_w
+                    override_width_explicit = True
+                height_mm = cand_h
+                sill_mm = cand_sill
+                override_z_bottom = cand_zb
+                override_z_top = cand_zt
+                override_applied = True
+                sill_source = "revision_override"
+                sill_tier = "T1"
+                sill_status = "verified"
+                sill_rule_overridable = False
+                fallback_reasons = [r for r in fallback_reasons if r != "opening_sill_default_900"]
+                override_meta = {
+                    "revision_id": ov.get("revision_id"),
+                    "evidence_ids": list(ov.get("evidence_ids") or []),
+                    "width_overridden": ov_w is not None,
+                    "height_overridden": (ov_h is not None) or explicit_zt or abs(cand_h - orig_height_mm) > 1e-6,
+                }
+            elif ov_w is not None or ov_h is not None:
+                if ov_zt is None:
+                    if ov_w is not None:
+                        width_mm = cand_w
+                        override_width_explicit = True
+                    if ov_h is not None:
+                        height_mm = cand_h
+                    override_meta = {
+                        "revision_id": ov.get("revision_id"),
+                        "evidence_ids": list(ov.get("evidence_ids") or []),
+                        "width_overridden": ov_w is not None,
+                        "height_overridden": ov_h is not None,
+                    }
+
+    height_clamped_from_multi_storey = False
+    raw_height_before_clamp = float(height_mm)
+    if not override_applied:
+        # 防穿板钳制：sill + height <= storey_height - 150（仅对未获显式修订覆盖的默认/推断值生效）
+        max_head = max(400.0, storey_height_mm - 150.0)
+        if raw_height_before_clamp > storey_height_mm + 1.0:
+            height_clamped_from_multi_storey = True
+        if sill_mm + height_mm > max_head:
+            sill_mm = max(0.0, max_head - height_mm)
+        if sill_mm + height_mm > max_head:
+            height_mm = max(300.0, max_head - sill_mm)
+
+    result = {
         "kind": kind,
         "width_mm": round(float(width_mm), 2),
         "height_mm": round(float(height_mm), 2),
@@ -461,8 +693,44 @@ def infer_opening_dims(
         "sill_source": sill_source,
         "sill_tier": sill_tier,
         "sill_status": sill_status,
+        "sill_rule_overridable": sill_rule_overridable,
+        "height_clamped_from_multi_storey": height_clamped_from_multi_storey,
         "fallback_reasons": fallback_reasons,
     }
+    if override_applied:
+        result["z_bottom_mm"] = round(float(override_z_bottom), 2)
+        result["z_top_mm"] = round(float(override_z_top), 2)
+        result["revision_override_applied"] = True
+        result["revision_override_width_explicit"] = override_width_explicit
+        if override_meta is not None:
+            result["revision_override_meta"] = override_meta
+    return result
+
+
+def resolve_opening_dimensions(
+    code: str,
+    schedule: dict[str, dict],
+    fallback_kind: str,
+    fallback_width_mm: float,
+    storey_height_mm: float,
+    *,
+    storey_id: str | None = None,
+    z_bottom_mm: float = 0.0,
+    center_mm: list[float] | tuple[float, float] | None = None,
+    revision_overrides: dict[str, dict] | None = None,
+) -> dict:
+    """`infer_opening_dims` 的语义别名，支持 `revision_overrides` 显式覆盖软推断规则。"""
+    return infer_opening_dims(
+        code,
+        schedule,
+        fallback_kind,
+        fallback_width_mm,
+        storey_height_mm,
+        storey_id=storey_id,
+        z_bottom_mm=z_bottom_mm,
+        center_mm=center_mm,
+        revision_overrides=revision_overrides,
+    )
 
 
 def build_opening_field_evidence(
@@ -480,6 +748,7 @@ def build_opening_field_evidence(
     sill_status: str | None = None,
     fallback_reasons: list[str] | None = None,
     width_measured_override: bool = False,
+    height_clamped_from_multi_storey: bool = False,
 ) -> dict[str, dict]:
     """
     构造标准化字段级证据（field_evidence），将位置、宽、高、窗台高、宿主墙分别定级，
@@ -517,7 +786,9 @@ def build_opening_field_evidence(
         eff_sill_handles: list[str] = []
     else:
         eff_sill_tier = sill_tier or (
-            "T1" if eff_sill_src in {"opening_schedule", "plan_annotation", "door_ground_zero"} else "T3"
+            "T1"
+            if eff_sill_src in {"opening_schedule", "plan_annotation", "door_ground_zero", "revision_override"}
+            else "T3"
         )
         eff_sill_status = sill_status or ("verified" if eff_sill_tier == "T1" else "inferred")
         eff_sill_handles = list(clean_h) if eff_sill_tier == "T1" else []
@@ -550,6 +821,7 @@ def build_opening_field_evidence(
             "tier": eff_sill_tier,
             "status": eff_sill_status,
             "handles": eff_sill_handles,
+            **({"height_clamped_from_multi_storey": True} if height_clamped_from_multi_storey else {}),
         },
         "host_wall": {
             "value": host_id,
@@ -754,6 +1026,8 @@ def _detect_channel_a_inserts(
     storey_name: str,
     z_bottom_mm: float,
     storey_height_mm: float,
+    *,
+    revision_overrides: dict[str, dict] | None = None,
 ) -> list[dict]:
     x0, y0, x1, y1 = bbox_mm
     results: list[dict] = []
@@ -856,8 +1130,22 @@ def _detect_channel_a_inserts(
             if near_codes:
                 code = near_codes[0][2]
 
-        dims = infer_opening_dims(code, schedule, fallback_kind, raw_w, storey_height_mm)
-        width_measured_override = bool(350.0 <= raw_w <= 12000.0 and abs(raw_w - dims["width_mm"]) > 400.0)
+        dims = infer_opening_dims(
+            code,
+            schedule,
+            fallback_kind,
+            raw_w,
+            storey_height_mm,
+            storey_id=storey_id,
+            z_bottom_mm=z_bottom_mm,
+            center_mm=[gcx, gcy],
+            revision_overrides=revision_overrides,
+        )
+        width_measured_override = bool(
+            not dims.get("revision_override_width_explicit")
+            and 350.0 <= raw_w <= 12000.0
+            and abs(raw_w - dims["width_mm"]) > 400.0
+        )
         width_use = raw_w if width_measured_override else dims["width_mm"]
         if width_use < 350.0 or width_use > 15000.0:
             continue
@@ -887,8 +1175,8 @@ def _detect_channel_a_inserts(
         nx, ny = -math.sin(sang), math.cos(sang)
         prof = _rect_profile(scx + nx * body_off, scy + ny * body_off, sang, width_use, body_thick)
         void_prof = _rect_profile(scx, scy, sang, width_use, sthick)
-        z_b = z_bottom_mm + dims["sill_mm"]
-        z_t = z_b + dims["height_mm"]
+        z_b = float(dims["z_bottom_mm"]) if "z_bottom_mm" in dims else (z_bottom_mm + dims["sill_mm"])
+        z_t = float(dims["z_top_mm"]) if "z_top_mm" in dims else (z_b + dims["height_mm"])
         eff_h, eff_path = resolve_entity_handle_and_path(ent)
         op_handles = _merge_handles([eff_h or get_effective_handle(ent)])
         handle_fallback = None
@@ -919,15 +1207,207 @@ def _detect_channel_a_inserts(
             "sill_source": dims.get("sill_source"),
             "sill_tier": dims.get("sill_tier"),
             "sill_status": dims.get("sill_status"),
+            "height_clamped_from_multi_storey": bool(dims.get("height_clamped_from_multi_storey", False)),
             "width_measured_override": width_measured_override,
             "fallback_reasons": list(dims.get("fallback_reasons") or []),
             "storey_id": storey_id,
             "storey_name": storey_name,
         }
+        if dims.get("revision_override_meta"):
+            rec["revision_override_meta"] = dict(dims["revision_override_meta"])
         if handle_fallback:
             rec["handle_fallback"] = handle_fallback
         results.append(rec)
     return results
+
+
+def _has_solid_wall_pier_between(
+    geom_a: LineString,
+    geom_b: LineString,
+    wall_polys: list[Polygon],
+    wall_tree: STRtree | None,
+) -> bool:
+    """
+    判定两条门窗图元之间是否夹有一段真实实墙垛（宽 >= 75 mm、面积 >= 12000 mm²），
+    用于防止并查集把夹着实墙垛的两樘相邻窗错误合并成一樘通长窗；
+    同时放行位于同一连续未断实墙上的同樘窗图元，以及仅擦过墙端边线的平行窗框双线。
+    """
+    if wall_tree is None or not wall_polys:
+        return False
+    gap_d = geom_a.distance(geom_b)
+    if gap_d < 70.0:
+        return False
+    pa, pb = nearest_points(geom_a, geom_b)
+    connector = LineString([pa, pb])
+    conn_len = connector.length
+    if conn_len < 70.0:
+        return False
+    centroid_seg = LineString([geom_a.centroid, geom_b.centroid])
+    for idx in wall_tree.query(connector):
+        wp = wall_polys[int(idx)]
+        if wp.area < 12000.0:
+            continue
+        # 必须真正穿过实墙内部（缩进 5 mm），杜绝沿墙端边线擦边导致的误判
+        wp_inner = wp.buffer(-5.0)
+        if wp_inner.is_empty:
+            continue
+        cross_len = connector.intersection(wp_inner).length
+        if cross_len < 65.0 or cross_len < 0.55 * conn_len:
+            continue
+        if centroid_seg.intersection(wp_inner).length < 65.0:
+            continue
+        wp_core = wp.buffer(-15.0)
+        if not wp_core.is_empty:
+            if geom_a.intersection(wp_core).length >= 40.0 or geom_b.intersection(wp_core).length >= 40.0:
+                continue
+        return True
+    return False
+
+
+def _refine_opening_by_jamb_walls(
+    scx: float,
+    scy: float,
+    sang: float,
+    sthick: float,
+    width_use: float,
+    walls: list[dict],
+    wall_tree: STRtree | None,
+    *,
+    dim_source: str,
+    is_door: bool,
+) -> tuple[float, float, float, dict]:
+    """
+    切墙前按真实两侧墙端（jamb）精校洞口沿墙中点与洞宽：
+    - 消除单开门“弧心 + r/2”相对真实墙端的毫米级偏移（如 12.5 mm 导致洞内穿墙）；
+    - 消除无号窗簇被伸出窗台/窗框线拉宽造成的两端伸入实墙端重叠；
+    - 仅在墙端共线、厚度一致且与洞口端距 <= 65 mm 时生效，不破坏连续未断墙。
+    """
+    meta: dict = {"jamb_snap_applied": False}
+    if wall_tree is None or not walls or width_use < 400.0 or sthick < 80.0:
+        return scx, scy, width_use, meta
+
+    ux, uy = math.cos(sang), math.sin(sang)
+    nx, ny = -uy, ux
+    hw = width_use * 0.5
+    sin_tol = math.sin(math.radians(12.0))
+    lat_tol = 0.35 * sthick + 35.0
+
+    probe = Polygon(_rect_profile(scx, scy, sang, width_use + 300.0, sthick + 120.0))
+    left_cands: list[tuple[float, float, str]] = []
+    right_cands: list[tuple[float, float, str]] = []
+    collinear_walls: list[tuple[float, float, str]] = []
+
+    for idx in wall_tree.query(probe):
+        w = walls[int(idx)]
+        cl = w.get("centerline_mm")
+        prof = w.get("profile_mm")
+        if not cl or len(cl) != 2 or not prof or len(prof) < 3:
+            continue
+        wt = float(w.get("thickness_mm") or 0.0)
+        if abs(wt - sthick) > 50.0:
+            continue
+        (x1, y1), (x2, y2) = cl
+        wlen = math.hypot(x2 - x1, y2 - y1)
+        if wlen < 80.0:
+            continue
+        wux, wuy = (x2 - x1) / wlen, (y2 - y1) / wlen
+        if abs(ux * wuy - uy * wux) > sin_tol:
+            continue
+        mx, my = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
+        lat_d = abs((mx - scx) * nx + (my - scy) * ny)
+        if lat_d > lat_tol:
+            continue
+        us = [(float(px) - scx) * ux + (float(py) - scy) * uy for px, py in prof]
+        u_min, u_max = min(us), max(us)
+        wid = str(w.get("element_id") or "")
+        collinear_walls.append((u_min, u_max, wid))
+        # 跳过贯穿整个洞口的连续实墙（它将在切墙阶段被洞口切开，本身不是墙端）
+        if u_min < -hw - 40.0 and u_max > hw + 40.0:
+            continue
+        if u_min < -hw - 30.0 and (-hw - 65.0 <= u_max <= -hw + 65.0):
+            left_cands.append((abs(u_max - (-hw)), u_max, wid))
+        if u_max > hw + 30.0 and (hw - 65.0 <= u_min <= hw + 65.0):
+            right_cands.append((abs(u_min - hw), u_min, wid))
+
+    if not left_cands and not right_cands:
+        return scx, scy, width_use, meta
+
+    left_cands.sort(key=lambda t: t[0])
+    right_cands.sort(key=lambda t: t[0])
+
+    if left_cands and right_cands:
+        _, u_left, left_id = left_cands[0]
+        _, u_right, right_id = right_cands[0]
+        gap_w = u_right - u_left
+        delta_u = 0.5 * (u_left + u_right)
+        if gap_w >= 450.0 and abs(delta_u) <= 60.0:
+            if dim_source in ("schedule", "code_gb4"):
+                if abs(gap_w - width_use) <= 25.0:
+                    new_w = gap_w if abs(gap_w - width_use) <= 10.0 else width_use
+                    new_scx = scx + ux * delta_u
+                    new_scy = scy + uy * delta_u
+                    meta.update({
+                        "jamb_snap_applied": True,
+                        "jamb_mode": "both_jambs_code",
+                        "jamb_delta_u_mm": round(delta_u, 2),
+                        "jamb_gap_w_mm": round(gap_w, 2),
+                        "left_jamb_id": left_id,
+                        "right_jamb_id": right_id,
+                    })
+                    return new_scx, new_scy, new_w, meta
+            else:
+                if (width_use - 140.0) <= gap_w <= (width_use + 40.0):
+                    new_scx = scx + ux * delta_u
+                    new_scy = scy + uy * delta_u
+                    meta.update({
+                        "jamb_snap_applied": True,
+                        "jamb_mode": "both_jambs_fallback",
+                        "jamb_delta_u_mm": round(delta_u, 2),
+                        "jamb_gap_w_mm": round(gap_w, 2),
+                        "left_jamb_id": left_id,
+                        "right_jamb_id": right_id,
+                    })
+                    return new_scx, new_scy, gap_w, meta
+        return scx, scy, width_use, meta
+
+    # 单侧墙端轻微侵入（0.5..35 mm）：仅当向空侧微调不撞到对侧共线墙时执行
+    shift = 0.0
+    jamb_id = ""
+    side_tag = ""
+    if left_cands:
+        _, u_left, jamb_id = left_cands[0]
+        protrude = u_left - (-hw)
+        if 0.5 <= protrude <= 35.0:
+            shift = protrude
+            side_tag = "left_jamb_flush"
+    elif right_cands:
+        _, u_right, jamb_id = right_cands[0]
+        protrude = hw - u_right
+        if 0.5 <= protrude <= 35.0:
+            shift = -protrude
+            side_tag = "right_jamb_flush"
+
+    if abs(shift) >= 0.5:
+        new_lo = -hw + shift
+        new_hi = hw + shift
+        creates_new_clash = False
+        for u_min, u_max, wid in collinear_walls:
+            if wid == jamb_id:
+                continue
+            ov = min(new_hi, u_max) - max(new_lo, u_min)
+            if ov > 2.0 and not (u_min < -hw - 40.0 and u_max > hw + 40.0):
+                creates_new_clash = True
+                break
+        if not creates_new_clash:
+            meta.update({
+                "jamb_snap_applied": True,
+                "jamb_mode": side_tag,
+                "jamb_delta_u_mm": round(shift, 2),
+                "jamb_id": jamb_id,
+            })
+            return scx + ux * shift, scy + uy * shift, width_use, meta
+
+    return scx, scy, width_use, meta
 
 
 def _detect_channel_b_vectors(
@@ -942,6 +1422,8 @@ def _detect_channel_b_vectors(
     storey_name: str,
     z_bottom_mm: float,
     storey_height_mm: float,
+    *,
+    revision_overrides: dict[str, dict] | None = None,
 ) -> list[dict]:
     x0, y0, x1, y1 = bbox_mm
     items: list[dict] = []
@@ -1027,10 +1509,24 @@ def _detect_channel_b_vectors(
     if not items:
         return []
 
-    # 并查集按 180 mm 距离聚类门窗符号线
+    # 预先提取实墙多边形，用于并查集“墙垛隔断护栏”与切墙前墙端复量
+    solid_wall_polys: list[Polygon] = []
+    for w in walls:
+        prof = w.get("profile_mm")
+        if prof and len(prof) >= 3:
+            try:
+                wp = Polygon(prof)
+                if wp.is_valid and wp.area >= 12000.0:
+                    solid_wall_polys.append(wp)
+            except Exception:
+                continue
+    solid_wall_tree = STRtree(solid_wall_polys) if solid_wall_polys else None
+
+    # 并查集按 180 mm 距离聚类门窗符号线（跨过真实实墙垛时禁止合并）
     geoms = [it["geom"] for it in items]
     tree = STRtree(geoms)
     parent = list(range(len(items)))
+    pier_guard_splits = 0
 
     def _find(x: int) -> int:
         while parent[x] != x:
@@ -1050,6 +1546,12 @@ def _detect_channel_b_vectors(
             if j > i:
                 if it["is_arc"] and items[j]["is_arc"]:
                     if it["geom"].distance(items[j]["geom"]) > 80.0:
+                        continue
+                if (not it["is_arc"]) and (not items[j]["is_arc"]):
+                    if _has_solid_wall_pier_between(
+                        it["geom"], items[j]["geom"], solid_wall_polys, solid_wall_tree
+                    ):
+                        pier_guard_splits += 1
                         continue
                 _union(i, j)
 
@@ -1159,8 +1661,25 @@ def _detect_channel_b_vectors(
                         if not arc_claims_it:
                             code = cand_code
 
-        dims = infer_opening_dims(code, schedule, fallback_kind, raw_w, storey_height_mm)
-        width_use = raw_w if (double_door_exact or (not has_arc and dims["dim_source"] == "fallback")) else dims["width_mm"]
+        dims = infer_opening_dims(
+            code,
+            schedule,
+            fallback_kind,
+            raw_w,
+            storey_height_mm,
+            storey_id=storey_id,
+            z_bottom_mm=z_bottom_mm,
+            center_mm=[gcx, gcy],
+            revision_overrides=revision_overrides,
+        )
+        width_use = (
+            raw_w
+            if (
+                not dims.get("revision_override_width_explicit")
+                and (double_door_exact or (not has_arc and dims["dim_source"] == "fallback"))
+            )
+            else dims["width_mm"]
+        )
         if width_use < 400.0 or width_use > 15000.0:
             continue
 
@@ -1217,6 +1736,20 @@ def _detect_channel_b_vectors(
                         width_use = proj_w
         if host_id is None and not code:
             continue
+        # 切墙前按真实两侧墙端（jamb）精校洞口沿墙中心与洞宽（消除弧心偏移与伸出窗台线穿墙）
+        scx, scy, width_use, jamb_meta = _refine_opening_by_jamb_walls(
+            scx,
+            scy,
+            sang,
+            sthick,
+            width_use,
+            walls,
+            wall_tree,
+            dim_source=str(dims.get("dim_source") or "fallback"),
+            is_door=(dims["kind"] == "door"),
+        )
+        if pier_guard_splits > 0:
+            jamb_meta["view_pier_guard_splits"] = pier_guard_splits
         # 无宿主门门禁：若无圆弧但具备经过几何宽度校验的门编号（如宽推拉门 M4321/M5521），
         # 允许在 ≤8000 mm 且邻近 500 mm 内存在墙体夹持时保留；仅拦截浮空或未校验噪声门簇。
         if dims["kind"] == "door" and host_id is None:
@@ -1252,8 +1785,8 @@ def _detect_channel_b_vectors(
                 body_off = swing_sign * max(0.0, sthick * 0.5 - body_thick * 0.5)
         prof = _rect_profile(scx + nx * body_off, scy + ny * body_off, sang, width_use, body_thick)
         void_prof = _rect_profile(scx, scy, sang, width_use, sthick)
-        z_b = z_bottom_mm + dims["sill_mm"]
-        z_t = z_b + dims["height_mm"]
+        z_b = float(dims["z_bottom_mm"]) if "z_bottom_mm" in dims else (z_bottom_mm + dims["sill_mm"])
+        z_t = float(dims["z_top_mm"]) if "z_top_mm" in dims else (z_b + dims["height_mm"])
         cl_handles = _merge_handles([it.get("handle") for it in cl])[:8]
         cl_insert_path: list[str] = []
         for it in cl:
@@ -1288,11 +1821,16 @@ def _detect_channel_b_vectors(
             "sill_source": dims.get("sill_source"),
             "sill_tier": dims.get("sill_tier"),
             "sill_status": dims.get("sill_status"),
+            "height_clamped_from_multi_storey": bool(dims.get("height_clamped_from_multi_storey", False)),
             "width_measured_override": bool(double_door_exact or (not has_arc and dims["dim_source"] == "fallback")),
             "fallback_reasons": list(dims.get("fallback_reasons") or []),
             "storey_id": storey_id,
             "storey_name": storey_name,
         }
+        if dims.get("revision_override_meta"):
+            rec["revision_override_meta"] = dict(dims["revision_override_meta"])
+        if jamb_meta.get("jamb_snap_applied") or jamb_meta.get("view_pier_guard_splits"):
+            rec["jamb_refinement"] = jamb_meta
         if handle_fallback:
             rec["handle_fallback"] = handle_fallback
         results.append(rec)
@@ -1905,6 +2443,8 @@ def detect_openings_in_view(
     z_bottom_mm: float,
     z_top_mm: float,
     schedule: dict[str, dict] | None = None,
+    *,
+    revision_overrides: dict[str, dict] | None = None,
 ) -> tuple[list[dict], list[dict]]:
     """
     在单个楼层视图中识别门、窗与幕墙，返回 `(doors_and_windows, curtain_walls)`。
@@ -1930,12 +2470,14 @@ def detect_openings_in_view(
     chan_a = _detect_channel_a_inserts(
         msp, bbox_mm, mat, walls, wall_tree, codes, sched,
         storey_id, storey_name, z_bottom_mm, storey_height_mm,
+        revision_overrides=revision_overrides,
     )
     all_openings = list(chan_a)
     if len(chan_a) < 3:
         chan_b = _detect_channel_b_vectors(
             msp, bbox_mm, mat, walls, wall_tree, codes, sched,
             storey_id, storey_name, z_bottom_mm, storey_height_mm,
+            revision_overrides=revision_overrides,
         )
         all_openings.extend(chan_b)
 
@@ -1960,7 +2502,36 @@ def detect_openings_in_view(
             sill_status=op.get("sill_status"),
             fallback_reasons=op_fb_reasons,
             width_measured_override=bool(op.get("width_measured_override", False)),
+            height_clamped_from_multi_storey=bool(op.get("height_clamped_from_multi_storey", False)),
         )
+        ov_meta = op.get("revision_override_meta")
+        if isinstance(ov_meta, dict):
+            sill_fe = field_evidence.get("sill_height_mm")
+            if isinstance(sill_fe, dict):
+                if ov_meta.get("revision_id") is not None:
+                    sill_fe["revision_id"] = ov_meta["revision_id"]
+                if ov_meta.get("evidence_ids"):
+                    sill_fe["evidence_ids"] = list(ov_meta["evidence_ids"])
+            if ov_meta.get("width_overridden"):
+                w_fe = field_evidence.get("width_mm")
+                if isinstance(w_fe, dict):
+                    w_fe["source"] = "revision_override"
+                    w_fe["tier"] = "T1"
+                    w_fe["status"] = "verified"
+                    if ov_meta.get("revision_id") is not None:
+                        w_fe["revision_id"] = ov_meta["revision_id"]
+                    if ov_meta.get("evidence_ids"):
+                        w_fe["evidence_ids"] = list(ov_meta["evidence_ids"])
+            if ov_meta.get("height_overridden"):
+                h_fe = field_evidence.get("height_mm")
+                if isinstance(h_fe, dict):
+                    h_fe["source"] = "revision_override"
+                    h_fe["tier"] = "T1"
+                    h_fe["status"] = "verified"
+                    if ov_meta.get("revision_id") is not None:
+                        h_fe["revision_id"] = ov_meta["revision_id"]
+                    if ov_meta.get("evidence_ids"):
+                        h_fe["evidence_ids"] = list(ov_meta["evidence_ids"])
         elements_dw.append({
             "element_id": f"{prefix}-{storey_id}-{idx:03d}",
             "category": "door" if is_door else "window",
@@ -2003,6 +2574,9 @@ def detect_openings_in_view(
             "warnings": [],
         })
 
+    if elements_dw:
+        _inherit_mlc_assembly_door_heights(elements_dw)
+
     curtains = _detect_channel_c_curtain_walls(
         msp, bbox_mm, mat, storey_id, storey_name, z_bottom_mm, z_top_mm, doc=doc
     )
@@ -2013,11 +2587,97 @@ def detect_openings_in_view(
     return elements_dw, curtains
 
 
+def _inherit_mlc_assembly_door_heights(elements_dw: list[dict]) -> int:
+    """
+    门连窗/落地幕墙组合高度继承（如 MLC6330 旁无编号嵌入门）：
+    当无编号门触发 `opening_dim_fallback` 退化为默认 2100 mm 高，且与同层同轴紧邻（间距 <= 120 mm）
+    的已查表门连窗/幕墙（`MLC*` / `MC*` / `MQ*`）共线贴接、且后者顶标高更高时，继承该门连窗的顶标高，
+    避免在门连窗整洞内部误补实体砌块过梁墙。
+    """
+    mlc_ops = [
+        e for e in elements_dw
+        if str((e.get("provenance") or {}).get("code") or "").upper().startswith(("MLC", "MC", "MQ"))
+        and str((e.get("provenance") or {}).get("dim_source") or "") == "schedule"
+        and e.get("center_mm") is not None
+        and e.get("angle_rad") is not None
+    ]
+    if not mlc_ops:
+        return 0
+
+    updated = 0
+    for d in elements_dw:
+        if d.get("category") != "door":
+            continue
+        d_prov = d.get("provenance") or {}
+        d_code = str(d_prov.get("code") or "").strip()
+        d_fbs = list(d.get("fallback_reasons") or d_prov.get("fallback_reasons") or [])
+        if d_code or ("opening_dim_fallback" not in d_fbs and str(d_prov.get("dim_source") or "") != "fallback"):
+            continue
+        if d.get("center_mm") is None or d.get("angle_rad") is None:
+            continue
+        dcx, dcy = float(d["center_mm"][0]), float(d["center_mm"][1])
+        da = float(d["angle_rad"])
+        dux, duy = math.cos(da), math.sin(da)
+        dnx, dny = -duy, dux
+        dw = float(d.get("width_mm") or 0.0)
+        ds_c = dcx * dux + dcy * duy
+        ds0, ds1 = ds_c - 0.5 * dw, ds_c + 0.5 * dw
+        doff = dcx * dnx + dcy * dny
+        d_zb = float(d["z_bottom_mm"])
+        d_zt = float(d["z_top_mm"])
+
+        best_mlc = None
+        best_gap = 121.0
+        for m in mlc_ops:
+            m_zt = float(m["z_top_mm"])
+            m_zb = float(m["z_bottom_mm"])
+            if m_zt <= d_zt + 100.0 or m_zb > d_zb + 100.0:
+                continue
+            mcx, mcy = float(m["center_mm"][0]), float(m["center_mm"][1])
+            ma = float(m["angle_rad"])
+            mux, muy = math.cos(ma), math.sin(ma)
+            if abs(dux * mux + duy * muy) < 0.96:
+                continue
+            moff = mcx * dnx + mcy * dny
+            if abs(moff - doff) > 120.0:
+                continue
+            mw = float(m.get("width_mm") or 0.0)
+            ms_c = mcx * dux + mcy * duy
+            ms0, ms1 = ms_c - 0.5 * mw, ms_c + 0.5 * mw
+            gap = max(ds0, ms0) - min(ds1, ms1)
+            if -dw <= gap <= 120.0 and gap < best_gap:
+                best_gap = gap
+                best_mlc = m
+
+        if best_mlc is not None:
+            new_zt = float(best_mlc["z_top_mm"])
+            d["z_top_mm"] = round(new_zt, 2)
+            d["height_mm"] = round(new_zt - d_zb, 2)
+            new_fbs = [fb for fb in d_fbs if fb != "opening_dim_fallback"]
+            d["fallback_reasons"] = new_fbs
+            d_prov["fallback_reasons"] = list(new_fbs)
+            d_prov["dim_source"] = "mlc_assembly_inherit"
+            d_prov["height_inherited_from_mlc"] = best_mlc.get("element_id")
+            d_prov["mlc_code"] = (best_mlc.get("provenance") or {}).get("code")
+            fe_h = (d_prov.get("field_evidence") or {}).get("height_mm")
+            if isinstance(fe_h, dict):
+                fe_h["value"] = d["height_mm"]
+                fe_h["source"] = "mlc_assembly_inherit"
+                fe_h["tier"] = "T1"
+                fe_h["status"] = "verified"
+            d["provenance"] = d_prov
+            d["warnings"] = [w for w in (d.get("warnings") or []) if w != "fallback:opening_dim_fallback"]
+            updated += 1
+    return updated
+
+
 def apply_openings_to_walls(
     walls: list[dict],
     openings: list[dict],
     z_bottom_mm: float,
     z_top_mm: float,
+    *,
+    lineage_out: list[dict] | None = None,
 ) -> list[dict]:
     """
     在墙体上落实门窗留洞：
@@ -2073,6 +2733,9 @@ def apply_openings_to_walls(
                 matched_op_indices.add(idx)
 
         if not cut_intervals:
+            w_prov_keep = dict(w.get("provenance") or {})
+            w_prov_keep.setdefault("logical_wall_id", w.get("element_id"))
+            w["provenance"] = w_prov_keep
             new_walls.append(w)
             continue
 
@@ -2091,6 +2754,8 @@ def apply_openings_to_walls(
         part_idx = 0
         w_prov = w.get("provenance") or {}
         w_handles = _merge_handles(w_prov.get("handles"))
+        logical_wid = str(w_prov.get("logical_wall_id") or w.get("element_id") or "")
+        split_children_ids: list[str] = []
         for s0, s1, op in merged:
             if (s0 - cursor) >= 120.0:
                 part_idx += 1
@@ -2098,7 +2763,12 @@ def apply_openings_to_walls(
                 seg_len = s0 - cursor
                 mx, my = wx1 + ux * mid_t, wy1 + uy * mid_t
                 pw = dict(w)
-                pw["provenance"] = dict(w_prov, handles=list(w_handles))
+                pw["provenance"] = dict(
+                    w_prov,
+                    handles=list(w_handles),
+                    parent_wall_id=w.get("element_id"),
+                    logical_wall_id=logical_wid,
+                )
                 pw["element_id"] = f"{w['element_id']}-P{part_idx}"
                 pw["profile_mm"] = _rect_profile(mx, my, math.atan2(uy, ux), seg_len, w_thick)
                 pw["centerline_mm"] = [
@@ -2107,6 +2777,7 @@ def apply_openings_to_walls(
                 ]
                 pw["length_mm"] = round(seg_len, 2)
                 new_walls.append(pw)
+                split_children_ids.append(pw["element_id"])
 
             # 洞口处补窗台墙 / 过梁墙（合并宿主墙 + 洞口句柄，避免独立副本丢失溯源）
             mid_t = 0.5 * (s0 + s1)
@@ -2120,10 +2791,17 @@ def apply_openings_to_walls(
             if (op_zb - z_bottom_mm) >= 100.0:
                 part_idx += 1
                 sw = dict(w)
+                sw["host_id"] = None
                 sw["provenance"] = dict(
                     w_prov,
                     handles=list(merged_sl_handles),
                     insert_path=list(merged_sl_path),
+                    source_detail="opening_infill_wall",
+                    sub_role="sill",
+                    opening_id=op.get("element_id"),
+                    source_opening_id=op.get("element_id"),
+                    parent_wall_id=w.get("element_id"),
+                    logical_wall_id=logical_wid,
                 )
                 sw["element_id"] = f"{w['element_id']}-SL{part_idx}"
                 sw["profile_mm"] = _rect_profile(mx, my, math.atan2(uy, ux), seg_len, w_thick)
@@ -2131,13 +2809,21 @@ def apply_openings_to_walls(
                 sw["z_bottom_mm"] = round(float(z_bottom_mm), 2)
                 sw["z_top_mm"] = round(op_zb, 2)
                 new_walls.append(sw)
+                split_children_ids.append(sw["element_id"])
             if (z_top_mm - op_zt) >= 100.0:
                 part_idx += 1
                 lw = dict(w)
+                lw["host_id"] = None
                 lw["provenance"] = dict(
                     w_prov,
                     handles=list(merged_sl_handles),
                     insert_path=list(merged_sl_path),
+                    source_detail="opening_infill_wall",
+                    sub_role="lintel",
+                    opening_id=op.get("element_id"),
+                    source_opening_id=op.get("element_id"),
+                    parent_wall_id=w.get("element_id"),
+                    logical_wall_id=logical_wid,
                 )
                 lw["element_id"] = f"{w['element_id']}-LN{part_idx}"
                 lw["profile_mm"] = _rect_profile(mx, my, math.atan2(uy, ux), seg_len, w_thick)
@@ -2145,6 +2831,7 @@ def apply_openings_to_walls(
                 lw["z_bottom_mm"] = round(op_zt, 2)
                 lw["z_top_mm"] = round(float(z_top_mm), 2)
                 new_walls.append(lw)
+                split_children_ids.append(lw["element_id"])
 
             cursor = max(cursor, s1)
 
@@ -2154,7 +2841,12 @@ def apply_openings_to_walls(
             seg_len = wl - cursor
             mx, my = wx1 + ux * mid_t, wy1 + uy * mid_t
             pw = dict(w)
-            pw["provenance"] = dict(w_prov, handles=list(w_handles))
+            pw["provenance"] = dict(
+                w_prov,
+                handles=list(w_handles),
+                parent_wall_id=w.get("element_id"),
+                logical_wall_id=logical_wid,
+            )
             pw["element_id"] = f"{w['element_id']}-P{part_idx}"
             pw["profile_mm"] = _rect_profile(mx, my, math.atan2(uy, ux), seg_len, w_thick)
             pw["centerline_mm"] = [
@@ -2163,6 +2855,16 @@ def apply_openings_to_walls(
             ]
             pw["length_mm"] = round(seg_len, 2)
             new_walls.append(pw)
+            split_children_ids.append(pw["element_id"])
+
+        if lineage_out is not None and split_children_ids:
+            lineage_out.append({
+                "old_id": str(w.get("element_id") or ""),
+                "logical_wall_id": logical_wid,
+                "new_ids": list(split_children_ids),
+                "reason": "opening_split",
+                "handles": list(w_handles),
+            })
 
     # 对墙线本来已断开的门窗洞口补建窗台墙与过梁墙
     if new_walls:
@@ -2172,13 +2874,35 @@ def apply_openings_to_walls(
         exist_polys = []
         exist_tree = None
 
+    # 预提取原始直墙轴线框，供缺口中 unhosted 或默认厚度门窗按同轴邻接墙垛继承真实墙厚（如 250 / 240 / 300 mm）
+    flank_wall_frames: list[tuple[float, float, float, float, float, float, float]] = []
+    for w in walls:
+        cl = w.get("centerline_mm")
+        wt = float(w.get("thickness_mm") or 0.0)
+        if not cl or len(cl) != 2 or wt < 100.0 or wt > 500.0:
+            continue
+        (wx1, wy1), (wx2, wy2) = cl
+        wdx, wdy = float(wx2) - float(wx1), float(wy2) - float(wy1)
+        wln = math.hypot(wdx, wdy)
+        if wln < 50.0:
+            continue
+        wux, wuy = wdx / wln, wdy / wln
+        if wux < -1e-6 or (abs(wux) <= 1e-6 and wuy < 0.0):
+            wux, wuy = -wux, -wuy
+        wnx, wny = -wuy, wux
+        ws0 = min(wx1 * wux + wy1 * wuy, wx2 * wux + wy2 * wuy)
+        ws1 = max(wx1 * wux + wy1 * wuy, wx2 * wux + wy2 * wuy)
+        woff = 0.5 * ((wx1 + wx2) * wnx + (wy1 + wy2) * wny)
+        flank_wall_frames.append((wux, wuy, woff, ws0, ws1, wt, wln))
+
     for idx, op in enumerate(openings):
         if idx in matched_op_indices:
             continue
         # 夹在两柱间完全断开的宽洞口（即便 host_id=None）也补建窗台墙与过梁墙
         if float(op.get("width_mm", 0.0)) < 600.0:
             continue
-        if float(op.get("host_thickness_mm", op.get("thickness_mm", 0.0))) < 100.0:
+        cur_infill_thick = float(op.get("host_thickness_mm", op.get("thickness_mm", 0.0)))
+        if cur_infill_thick < 100.0:
             continue
         op_poly = op_polys[idx]
         if not op_poly.is_valid or op_poly.area < 10000.0:
@@ -2202,7 +2926,74 @@ def apply_openings_to_walls(
         host_prov = (host_wall.get("provenance") or {}) if host_wall else {}
         infill_handles = _merge_handles(host_prov.get("handles"), op_prov.get("handles"))
         infill_insert_path = list(host_prov.get("insert_path") or op_prov.get("insert_path") or [])
+
+        # W2：若缺口门窗为 unhosted 兜底或同轴两侧邻接实墙一致具有不同墙厚（如 250 mm 墙内门洞误承默认 200 mm），
+        # 按两侧同轴墙垛继承真实墙厚与对齐轴线
+        infill_profile = op.get("void_profile_mm", op["profile_mm"])
+        infill_thick = cur_infill_thick
+        infill_thick_src = None
+        if flank_wall_frames and op.get("center_mm") is not None and op.get("angle_rad") is not None:
+            ocx, ocy = float(op["center_mm"][0]), float(op["center_mm"][1])
+            oa = float(op["angle_rad"])
+            oux, ouy = math.cos(oa), math.sin(oa)
+            if oux < -1e-6 or (abs(oux) <= 1e-6 and ouy < 0.0):
+                oux, ouy = -oux, -ouy
+            onx, ony = -ouy, oux
+            op_w = float(op.get("width_mm", 0.0))
+            os_c = ocx * oux + ocy * ouy
+            os0, os1 = os_c - 0.5 * op_w, os_c + 0.5 * op_w
+            ooff = ocx * onx + ocy * ony
+            flanks: list[tuple[float, float, float]] = []
+            for wux, wuy, woff, ws0, ws1, wt, wln in flank_wall_frames:
+                dot = oux * wux + ouy * wuy
+                if abs(dot) < 0.98:
+                    continue
+                f_off = woff if dot >= 0 else -woff
+                if abs(f_off - ooff) > 55.0:
+                    continue
+                f_s0 = ws0 if dot >= 0 else -ws1
+                f_s1 = ws1 if dot >= 0 else -ws0
+                s_gap = max(f_s0, os0) - min(f_s1, os1)
+                if -20.0 <= s_gap <= 45.0:
+                    flanks.append((wt, f_off, wln))
+            if flanks:
+                f_ts = [f[0] for f in flanks]
+                if (max(f_ts) - min(f_ts)) <= 5.0:
+                    w_sum = sum(max(f[2], 1.0) for f in flanks)
+                    flank_t = round(sum(f[0] * max(f[2], 1.0) for f in flanks) / w_sum, 2)
+                    flank_off = sum(f[1] * max(f[2], 1.0) for f in flanks) / w_sum
+                    fe_host = ((op_prov.get("field_evidence") or {}).get("host_wall") or {})
+                    is_unhosted = (host_wall is None) or (str(fe_host.get("source") or "") == "unhosted")
+                    if abs(flank_t - cur_infill_thick) > 5.0 and (is_unhosted or len(flanks) >= 2):
+                        ht = 0.5 * flank_t
+                        rebuilt_inf = [
+                            [round(os0 * oux + (flank_off - ht) * onx, 2), round(os0 * ouy + (flank_off - ht) * ony, 2)],
+                            [round(os1 * oux + (flank_off - ht) * onx, 2), round(os1 * ouy + (flank_off - ht) * ony, 2)],
+                            [round(os1 * oux + (flank_off + ht) * onx, 2), round(os1 * ouy + (flank_off + ht) * ony, 2)],
+                            [round(os0 * oux + (flank_off + ht) * onx, 2), round(os0 * ouy + (flank_off + ht) * ony, 2)],
+                        ]
+                        if Polygon(rebuilt_inf).is_valid and Polygon(rebuilt_inf).area >= 10000.0:
+                            infill_thick = flank_t
+                            infill_profile = rebuilt_inf
+                            op["host_thickness_mm"] = flank_t
+                            infill_thick_src = "flanking_collinear_wall"
+
         if (op_zb - z_bottom_mm) >= 100.0:
+            sill_prov = {
+                "file": "architecture.dxf",
+                "view_id": op["storey_id"],
+                "handles": list(infill_handles),
+                "insert_path": list(infill_insert_path),
+                "source_type": "opening_infill_wall",
+                "source_detail": "opening_infill_wall",
+                "sub_role": "sill",
+                "opening_id": op.get("element_id"),
+                "source_opening_id": op.get("element_id"),
+                "parent_wall_id": op.get("host_id"),
+                "logical_wall_id": host_prov.get("logical_wall_id") or op.get("host_id"),
+            }
+            if infill_thick_src:
+                sill_prov["thickness_source"] = infill_thick_src
             new_walls.append({
                 "element_id": f"W-{op['storey_id']}-SL-{idx + 1:03d}",
                 "category": "wall",
@@ -2211,24 +3002,33 @@ def apply_openings_to_walls(
                 "storey_id": op["storey_id"],
                 "storey_name": op["storey_name"],
                 "geometry_type": "vertical_extrusion",
-                "profile_mm": op.get("void_profile_mm", op["profile_mm"]),
-                "thickness_mm": op.get("host_thickness_mm", op["thickness_mm"]),
+                "profile_mm": infill_profile,
+                "thickness_mm": infill_thick,
                 "length_mm": op["width_mm"],
                 "z_bottom_mm": round(float(z_bottom_mm), 2),
                 "z_top_mm": round(op_zb, 2),
                 "host_id": None,
                 "parent_id": None,
-                "provenance": {
-                    "file": "architecture.dxf",
-                    "view_id": op["storey_id"],
-                    "handles": list(infill_handles),
-                    "insert_path": list(infill_insert_path),
-                    "source_type": "opening_infill_wall",
-                },
+                "provenance": sill_prov,
                 "confidence": 0.6,
                 "warnings": [],
             })
         if (z_top_mm - op_zt) >= 100.0:
+            lint_prov = {
+                "file": "architecture.dxf",
+                "view_id": op["storey_id"],
+                "handles": list(infill_handles),
+                "insert_path": list(infill_insert_path),
+                "source_type": "opening_infill_wall",
+                "source_detail": "opening_infill_wall",
+                "sub_role": "lintel",
+                "opening_id": op.get("element_id"),
+                "source_opening_id": op.get("element_id"),
+                "parent_wall_id": op.get("host_id"),
+                "logical_wall_id": host_prov.get("logical_wall_id") or op.get("host_id"),
+            }
+            if infill_thick_src:
+                lint_prov["thickness_source"] = infill_thick_src
             new_walls.append({
                 "element_id": f"W-{op['storey_id']}-LN-{idx + 1:03d}",
                 "category": "wall",
@@ -2237,20 +3037,14 @@ def apply_openings_to_walls(
                 "storey_id": op["storey_id"],
                 "storey_name": op["storey_name"],
                 "geometry_type": "vertical_extrusion",
-                "profile_mm": op.get("void_profile_mm", op["profile_mm"]),
-                "thickness_mm": op.get("host_thickness_mm", op["thickness_mm"]),
+                "profile_mm": infill_profile,
+                "thickness_mm": infill_thick,
                 "length_mm": op["width_mm"],
                 "z_bottom_mm": round(op_zt, 2),
                 "z_top_mm": round(float(z_top_mm), 2),
                 "host_id": None,
                 "parent_id": None,
-                "provenance": {
-                    "file": "architecture.dxf",
-                    "view_id": op["storey_id"],
-                    "handles": list(infill_handles),
-                    "insert_path": list(infill_insert_path),
-                    "source_type": "opening_infill_wall",
-                },
+                "provenance": lint_prov,
                 "confidence": 0.6,
                 "warnings": [],
             })

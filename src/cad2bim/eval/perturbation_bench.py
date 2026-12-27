@@ -812,3 +812,150 @@ def run_perturbation_stress_test(
         encoding="utf-8",
     )
     return report
+
+
+# ---------------------------------------------------------------------------
+# 4. Generalization Perturbations for AI Drawing Understanding (Task 6)
+# ---------------------------------------------------------------------------
+
+_TITLE_SYNONYM_REPLACEMENTS: tuple[tuple[str, str], ...] = (
+    ("几何协调修订", "节点构造变更单"),
+    ("门窗—梁节点", "窗顶与连梁详图"),
+    ("门窗-梁节点", "窗顶与连梁详图"),
+    ("仅替代", "本变更单替换"),
+    ("保留原图", "维持原设计不变"),
+    ("标高以米计，其余尺寸以毫米计", "标高单位：m，尺寸单位：mm"),
+)
+
+
+def perturb_revision_dxf_generalization(
+    src_dxf: str | Path,
+    dst_dxf: str | Path,
+    *,
+    shift_xy_mm: tuple[float, float] = (180000.0, -95000.0),
+    shuffle_detail_slots: list[tuple[float, float, float, float]] | None = None,
+    reword_titles: bool = True,
+    scrub_layers: bool = True,
+    seed: int = 77,
+) -> dict[str, Any]:
+    """
+    Generate an unseen perturbed DXF variant combining:
+    1) Sheet-frame translation (`shift_xy_mm`),
+    2) Optional detail-slot permutation (`shuffle_detail_slots`: list of `(x0, y0, x1, y1)` bboxes
+       whose contained entities are cyclically swapped),
+    3) Title & clause synonym rewording (`reword_titles`),
+    4) Deterministic opaque layer scrubbing (`scrub_layers`).
+
+    Strictly isolated in `cad2bim.eval`; never mutates `src_dxf`.
+    """
+    src_path = Path(src_dxf).resolve()
+    dst_path = Path(dst_dxf).resolve()
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    doc = ezdxf.readfile(str(src_path))
+    msp = doc.modelspace()
+
+    # 1. Optional cyclic slot shuffle on detail regions before global shift
+    slot_perm: list[int] = []
+    if shuffle_detail_slots and len(shuffle_detail_slots) >= 2:
+        n_slots = len(shuffle_detail_slots)
+        rng = random.Random(seed)
+        slot_perm = list(range(n_slots))
+        while slot_perm == list(range(n_slots)):
+            rng.shuffle(slot_perm)
+
+        slot_centers = [
+            (0.5 * (b[0] + b[2]), 0.5 * (b[1] + b[3])) for b in shuffle_detail_slots
+        ]
+        # Pre-assign entities so one entity is moved at most once
+        ent_to_slot: list[tuple[Any, int]] = []
+        for ent in list(msp):
+            pt = None
+            et = ent.dxftype()
+            try:
+                if et in ("TEXT", "MTEXT"):
+                    pt = get_text_anchor_xy(ent)
+                elif et == "LINE":
+                    pt = (
+                        0.5 * (float(ent.dxf.start.x) + float(ent.dxf.end.x)),
+                        0.5 * (float(ent.dxf.start.y) + float(ent.dxf.end.y)),
+                    )
+                elif et == "LWPOLYLINE":
+                    pts = list(ent.get_points("xy"))
+                    if pts:
+                        pt = (
+                            sum(float(p[0]) for p in pts) / len(pts),
+                            sum(float(p[1]) for p in pts) / len(pts),
+                        )
+            except Exception:
+                pt = None
+            if pt is None:
+                continue
+            for idx_s, (x0, y0, x1, y1) in enumerate(shuffle_detail_slots):
+                if x0 <= pt[0] <= x1 and y0 <= pt[1] <= y1:
+                    ent_to_slot.append((ent, idx_s))
+                    break
+
+        for ent, idx_s in ent_to_slot:
+            dst_s = slot_perm[idx_s]
+            dx_s = slot_centers[dst_s][0] - slot_centers[idx_s][0]
+            dy_s = slot_centers[dst_s][1] - slot_centers[idx_s][1]
+            if abs(dx_s) > 1e-6 or abs(dy_s) > 1e-6:
+                try:
+                    ent.transform(Matrix44.translate(dx_s, dy_s, 0.0))
+                except Exception:
+                    pass
+
+    # 2. Global sheet-frame translation
+    sx, sy = float(shift_xy_mm[0]), float(shift_xy_mm[1])
+    if abs(sx) > 1e-6 or abs(sy) > 1e-6:
+        mat = Matrix44.translate(sx, sy, 0.0)
+        for ent in list(msp):
+            try:
+                ent.transform(mat)
+            except Exception:
+                pass
+
+    # 3. Title & scope clause synonym rewording
+    reworded_count = 0
+    if reword_titles:
+        for ent in list(msp):
+            et = ent.dxftype()
+            if et == "TEXT":
+                raw = str(ent.dxf.get("text", "") or "")
+                nxt = raw
+                for old_s, new_s in _TITLE_SYNONYM_REPLACEMENTS:
+                    nxt = nxt.replace(old_s, new_s)
+                if nxt != raw:
+                    ent.dxf.text = nxt
+                    reworded_count += 1
+            elif et == "MTEXT":
+                raw = str(ent.text or "")
+                nxt = raw
+                for old_s, new_s in _TITLE_SYNONYM_REPLACEMENTS:
+                    nxt = nxt.replace(old_s, new_s)
+                if nxt != raw:
+                    ent.text = nxt
+                    reworded_count += 1
+
+    # 4. Save intermediate then optionally apply deterministic opaque layer scrub
+    if scrub_layers:
+        tmp_path = dst_path.with_suffix(".tmp_pre_scrub.dxf")
+        doc.saveas(str(tmp_path))
+        try:
+            obf_info = obfuscate_dxf_layers(tmp_path, dst_path, seed=seed, preserve_grid_layers=False)
+        finally:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        obf_count = int(obf_info.get("obfuscated_count", 0))
+    else:
+        doc.saveas(str(dst_path))
+        obf_count = 0
+
+    return {
+        "src_dxf": str(src_path),
+        "dst_dxf": str(dst_path),
+        "shift_xy_mm": [sx, sy],
+        "slot_permutation": slot_perm,
+        "reworded_count": reworded_count,
+        "obfuscated_layer_count": obf_count,
+    }

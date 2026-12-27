@@ -18,18 +18,35 @@ import numpy as np
 
 
 def _mesh_watertight_and_volume_m3(verts_m: np.ndarray, faces: np.ndarray) -> tuple[bool, float]:
-    """用纯 NumPy 校核三角网格边流形水密性并计算有符号四面体闭合体积（m³）。"""
+    """用纯 NumPy 校核三角网格边流形水密性并计算有符号四面体闭合体积（m³）。
+
+    注：OpenCASCADE 对 `IfcRelVoidsElement` 布尔扣洞离散化时可能在同一几何点（0.001 mm 内）
+    产生跨面重影顶点，先按 `1e-6 m`（0.001 mm）合并严格重合顶点再做严格边流形计数（绝不补真缝）。
+    """
     n_v = int(len(verts_m))
     if n_v < 4 or len(faces) < 4:
         return False, 0.0
 
-    edges = np.vstack([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]])
-    edges_sorted = np.sort(edges, axis=1)
-    if np.any(edges_sorted[:, 0] == edges_sorted[:, 1]):
+    # 合并严格重合顶点（0.001 mm = 1e-6 m），不修补任何真实开口或裂缝
+    q = np.ascontiguousarray(np.round(verts_m * 1e6).astype(np.int64))
+    q_view = q.view(np.dtype((np.void, q.dtype.itemsize * 3))).ravel()
+    _, inv = np.unique(q_view, return_inverse=True)
+    tri_q = inv[faces]
+    valid_tri = (
+        (tri_q[:, 0] != tri_q[:, 1])
+        & (tri_q[:, 1] != tri_q[:, 2])
+        & (tri_q[:, 2] != tri_q[:, 0])
+    )
+    tri_q = tri_q[valid_tri]
+    if len(tri_q) < 4:
         return False, 0.0
 
-    if n_v < (1 << 30):
-        keys = edges_sorted[:, 0].astype(np.int64) * n_v + edges_sorted[:, 1].astype(np.int64)
+    n_u = int(inv.max()) + 1
+    edges = np.vstack([tri_q[:, [0, 1]], tri_q[:, [1, 2]], tri_q[:, [2, 0]]])
+    edges_sorted = np.sort(edges, axis=1)
+
+    if n_u < (1 << 30):
+        keys = edges_sorted[:, 0].astype(np.int64) * n_u + edges_sorted[:, 1].astype(np.int64)
         _, counts = np.unique(keys, return_counts=True)
     else:
         _, counts = np.unique(edges_sorted, axis=0, return_counts=True)

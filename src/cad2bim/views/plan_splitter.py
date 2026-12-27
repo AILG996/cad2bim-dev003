@@ -637,6 +637,67 @@ def _detect_views_by_grid_clusters(
     return best_by_view
 
 
+def _filter_outer_wrapper_frames(
+    unique_frames: list[tuple[float, float, float, float, str]],
+    titles: list[dict],
+) -> list[tuple[float, float, float, float, str]]:
+    """
+    剔除包住多张独立带标题图框的“整套图纸外包大框”（如 0 图层整图总边界）。
+
+    判定准则：若某外框严格包含 ≥2 个互不重叠（重叠面积 / 较小框面积 < 0.10）、
+    且各自含至少一个已识别楼层平面图标题的较小候选图框，则视为套图外包框而非单张图框，
+    予以剔除，防止按标题切分时吞噬下游无标题图幅（立面/剖面/详图）。
+    嵌套的单一内边距框因重叠比 ≈ 1.0，不会被误计为两个独立图框；真正的多平面共框
+    若各子平面无各自独立带标题图框，同样不受影响。
+    """
+    if len(unique_frames) < 3 or not titles:
+        return unique_frames
+
+    def _area(f: tuple[float, float, float, float, str]) -> float:
+        return max(0.0, f[2] - f[0]) * max(0.0, f[3] - f[1])
+
+    def _overlap_ratio(a: tuple[float, float, float, float, str], b: tuple[float, float, float, float, str]) -> float:
+        ix = min(a[2], b[2]) - max(a[0], b[0])
+        iy = min(a[3], b[3]) - max(a[1], b[1])
+        if ix <= 0.0 or iy <= 0.0:
+            return 0.0
+        denom = min(_area(a), _area(b))
+        return (ix * iy / denom) if denom > 0.0 else 0.0
+
+    titled_flags = [
+        any(x0 <= t["x"] <= x1 and y0 <= t["y"] <= y1 for t in titles)
+        for x0, y0, x1, y1, _ in unique_frames
+    ]
+    areas = [_area(f) for f in unique_frames]
+    kept: list[tuple[float, float, float, float, str]] = []
+    tol = 100.0
+    for i, f in enumerate(unique_frames):
+        fx0, fy0, fx1, fy1, _ = f
+        f_area = areas[i]
+        enclosed = [
+            j
+            for j, g in enumerate(unique_frames)
+            if j != i
+            and titled_flags[j]
+            and areas[j] < 0.75 * f_area
+            and (fx0 - tol <= g[0] and g[2] <= fx1 + tol and fy0 - tol <= g[1] and g[3] <= fy1 + tol)
+        ]
+        if len(enclosed) >= 2:
+            # 贪心统计互不重叠（< 10%）的独立带标题子图框个数
+            enclosed.sort(key=lambda idx: areas[idx], reverse=True)
+            disjoint: list[tuple[float, float, float, float, str]] = []
+            for j in enclosed:
+                cand = unique_frames[j]
+                if all(_overlap_ratio(cand, picked) < 0.10 for picked in disjoint):
+                    disjoint.append(cand)
+                    if len(disjoint) >= 2:
+                        break
+            if len(disjoint) >= 2:
+                continue
+        kept.append(f)
+    return kept or unique_frames
+
+
 def detect_floor_plan_views(
     doc,
     discipline: str = "arch",
@@ -730,7 +791,8 @@ def detect_floor_plan_views(
                 p = ent.dxf.insert
                 grid_circles.append((float(p.x), float(p.y)))
 
-    # 4. 筛选并切分图框，每个 view_id 选轴网特征最丰富的子框
+    # 4. 剔除整套图纸外包大框，再筛选并切分图框，每个 view_id 选轴网特征最丰富的子框
+    unique_frames = _filter_outer_wrapper_frames(unique_frames, titles)
     best_by_view: dict[str, dict] = {}
     for x0, y0, x1, y1, layer in unique_frames:
         frame_excl = [h for h in excl_hits if x0 <= h["x"] <= x1 and y0 <= h["y"] <= y1] if excl_kws else []

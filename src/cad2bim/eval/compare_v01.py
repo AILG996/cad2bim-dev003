@@ -269,6 +269,8 @@ def _extract_ifc_eval_bundle(ifc_path: Path) -> dict:
         candidates.append(ent)
         cand_cats[eid] = cat
 
+    candidates.sort(key=lambda e: int(e.id()))
+
     extracted_geom: dict[int, tuple[np.ndarray, np.ndarray]] = {}
     if candidates:
         threads = 1 if len(candidates) <= 12 else max(1, min(os.cpu_count() or 4, 8))
@@ -821,9 +823,8 @@ def _compute_prf1(
     else:
         n_query_eff = n_query
 
-    np.random.seed(42)
-    pred_pts, _ = trimesh.sample.sample_surface(pred_mesh, n_query_eff)
-    ref_pts, _ = trimesh.sample.sample_surface(ref_mesh, n_query_eff)
+    pred_pts, _ = trimesh.sample.sample_surface(pred_mesh, n_query_eff, seed=42)
+    ref_pts, _ = trimesh.sample.sample_surface(ref_mesh, n_query_eff, seed=1042)
 
     d_p2r = _exact_p2mesh_dist(pred_pts, ref_mesh, ref_sample_n=ref_sample_n, tol_mm=tol_mm, mesh_index=ref_index)
     d_r2p = _exact_p2mesh_dist(ref_pts, pred_mesh, ref_sample_n=ref_sample_n, tol_mm=tol_mm, mesh_index=pred_index)
@@ -1319,6 +1320,9 @@ def _compute_coverage_categories(
                 "coverage_f1": None,
                 "mean_pred_cov": None,
                 "mean_ref_cov": None,
+                "area_weighted_pred_cov": None,
+                "area_weighted_ref_cov": None,
+                "area_weighted_coverage_f1": None,
             }
             continue
         if n_p == 0 or n_r == 0:
@@ -1333,6 +1337,9 @@ def _compute_coverage_categories(
                 "coverage_f1": 0.0,
                 "mean_pred_cov": 0.0,
                 "mean_ref_cov": 0.0,
+                "area_weighted_pred_cov": 0.0,
+                "area_weighted_ref_cov": 0.0,
+                "area_weighted_coverage_f1": 0.0,
             }
             cov_f1s.append(0.0)
             continue
@@ -1342,6 +1349,11 @@ def _compute_coverage_categories(
         p_rate = cov_p / n_p
         r_rate = cov_r / n_r
         f1_val = (2.0 * p_rate * r_rate / (p_rate + r_rate)) if (p_rate + r_rate) > 0.0 else 0.0
+        aw_f1_val = (
+            (2.0 * mean_p_cov * mean_r_cov / (mean_p_cov + mean_r_cov))
+            if (mean_p_cov > 0.0 and mean_r_cov > 0.0)
+            else 0.0
+        )
         cov_cats[cat] = {
             "involved": True,
             "pred_count": int(n_p),
@@ -1353,6 +1365,9 @@ def _compute_coverage_categories(
             "coverage_f1": round(f1_val, 4),
             "mean_pred_cov": round(mean_p_cov, 4),
             "mean_ref_cov": round(mean_r_cov, 4),
+            "area_weighted_pred_cov": round(mean_p_cov, 4),
+            "area_weighted_ref_cov": round(mean_r_cov, 4),
+            "area_weighted_coverage_f1": round(aw_f1_val, 4),
         }
         cov_f1s.append(f1_val)
 
@@ -1581,9 +1596,8 @@ def _compute_official_railing_prf1(
     if not has_p or not has_r:
         return {"involved": True, "precision": 0.0, "recall": 0.0, "f1": 0.0, "rule": "railing_continuous_100xy_50z"}
 
-    np.random.seed(342)
-    pred_pts, _ = trimesh.sample.sample_surface(pred_mesh, n_query)
-    ref_pts, _ = trimesh.sample.sample_surface(ref_mesh, n_query)
+    pred_pts, _ = trimesh.sample.sample_surface(pred_mesh, n_query, seed=342)
+    ref_pts, _ = trimesh.sample.sample_surface(ref_mesh, n_query, seed=1342)
     pred_pts = np.asarray(pred_pts, dtype=np.float64)
     ref_pts = np.asarray(ref_pts, dtype=np.float64)
 
@@ -2203,6 +2217,12 @@ def compare_v01(
         tol_mm=50.0,
         cov_thresh=0.70,
     )
+    aw_cov_f1s = [
+        float(v["area_weighted_coverage_f1"])
+        for v in coverage_categories.values()
+        if v.get("involved") and v.get("area_weighted_coverage_f1") is not None
+    ]
+    area_weighted_coverage_score_100 = round(100.0 * float(np.mean(aw_cov_f1s)), 2) if aw_cov_f1s else 0.0
     official_aligned = _compute_official_aligned(
         per_cat,
         pred_logical_meshes,
@@ -2240,6 +2260,7 @@ def compare_v01(
         "instance_approx_score_100": instance_approx_score,
         "instance_categories": instance_categories,
         "coverage_score_100": coverage_score_100,
+        "area_weighted_coverage_score_100": area_weighted_coverage_score_100,
         "coverage_categories": coverage_categories,
         "official_aligned": official_aligned,
         "bim_edit_3axis": bim_edit_3axis,

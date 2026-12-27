@@ -42,7 +42,8 @@ const TOTAL_ELEMENTS = (DATA.pred?.items?.length || 0) + (DATA.ref?.items?.lengt
 const LARGE_MODEL = TOTAL_ELEMENTS > 3500;
 const LARGE_EDGE_PRIORITY_CATS = new Set(['railing', 'window', 'stair']);
 const LARGE_EDGE_VISIBLE_CAP = 2500;
-const BASE_HINT_TEXT = '左键旋转 · 右键平移 · 滚轮缩放 · ←/→ 切换上下件 · I 独显 · R 重置';
+const BASE_HINT_TEXT = '左键旋转 · 右键平移 · 滚轮缩放 · C 或 Alt+单击选点评价 · ←/→ 切件 · I 独显 · R 重置';
+const REVIEW_HINT_TEXT = '📍 评价模式已开启：直接单击模型任意大概位置（含缺失空白处）即可插针评价 · Esc 退出 · 拖动仍可正常旋转';
 
 function escHtml(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => (
@@ -75,6 +76,10 @@ const state = {
   selectedKey: null, // "pred:idx" or "ref:idx"
   isolated: false,
   filteredRows: [],
+  reviewMode: false,
+  reviewNotes: [],
+  activeNoteId: null,
+  draftNote: null,
 };
 
 // ---------------- Base64 binary decode ----------------
@@ -391,10 +396,14 @@ const rootPred = new THREE.Group();
 const rootRef = new THREE.Group();
 const rootRefOverlay = new THREE.Group();
 const dimGroup = new THREE.Group();
+const pinGroupPred = new THREE.Group();
+const pinGroupRef = new THREE.Group();
 scenePred.add(rootPred);
 scenePred.add(rootRefOverlay);
 scenePred.add(dimGroup);
+scenePred.add(pinGroupPred);
 sceneRef.add(rootRef);
+sceneRef.add(pinGroupRef);
 
 // ---------------- Build element meshes ----------------
 const storeyIndex = Object.fromEntries(DATA.storeys.map((s, i) => [s.id, i]));
@@ -719,11 +728,15 @@ function updateScene() {
   applyList(refEntries, false, showRefSplit);
   applyList(refOverlayEntries, true, showRefOverlay);
 
-  if (LARGE_MODEL) {
+  if (state.reviewMode) {
+    $('hint').textContent = REVIEW_HINT_TEXT;
+  } else if (LARGE_MODEL) {
     const suffix = largeEdgeCapped
       ? ' · 大模型加速：当前全楼仅显示窗/栏/梯棱线（单选楼层可显示全量棱线）'
       : ` · 大模型按需棱线模式（${TOTAL_ELEMENTS.toLocaleString()} 件）`;
     $('hint').textContent = BASE_HINT_TEXT + suffix;
+  } else {
+    $('hint').textContent = BASE_HINT_TEXT;
   }
 
   if (state.gridDisassembly) {
@@ -742,6 +755,7 @@ function updateScene() {
 
   MAT_REF_GHOST.opacity = state.refOpacity;
   rebuildDimensions();
+  rebuildReviewPins();
 }
 
 // ---------------- 3D CAD dimension lines & labels ----------------
@@ -1330,12 +1344,794 @@ $('btn-restore').onclick = () => {
   resetCamera();
 };
 
-// 点击拾取构件（兼容并排双视口）
+// ---------------- 3D Spatial Review & Feedback Pin System ----------------
+const CASE_ID = String(DATA.provenance?.caseId || DATA.title?.match(/\b(\d{3})\b/)?.[1] || 'case');
+const RUN_ID = String(DATA.provenance?.runId || 'latest');
+const REVIEW_STORAGE_KEY = `cad2bim_review_notes_v1:${RUN_ID}:${CASE_ID}`;
+const reviewPinLabels = [];
+let toastTimer = null;
+
+function showReviewToast(msg) {
+  const el = $('review-toast');
+  if (!el) return;
+  el.textContent = msg;
+  el.classList.add('show');
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 2600);
+}
+
+function threeLocalToBimMm(pt) {
+  return [
+    Math.round(DATA.originMm[0] + pt.x * 1000),
+    Math.round(DATA.originMm[1] - pt.z * 1000),
+    Math.round(DATA.originMm[2] + pt.y * 1000),
+  ];
+}
+
+function bimMmToThreeLocal(mm) {
+  return new THREE.Vector3(
+    (mm[0] - DATA.originMm[0]) / 1000,
+    (mm[2] - DATA.originMm[2]) / 1000,
+    -(mm[1] - DATA.originMm[1]) / 1000
+  );
+}
+
+function inferStoreyForZ(zMm) {
+  if (!DATA.storeys || !DATA.storeys.length) return 'UNK';
+  let best = DATA.storeys[0].id;
+  let bestScore = Infinity;
+  for (const s of DATA.storeys) {
+    const z0 = typeof s.z_min_mm === 'number' ? s.z_min_mm : s.elev_mm;
+    const z1 = typeof s.z_max_mm === 'number' ? s.z_max_mm : (s.elev_mm + 3500);
+    if (zMm >= z0 - 150 && zMm <= z1 + 150) {
+      const mid = 0.5 * (z0 + z1);
+      const sc = Math.abs(zMm - mid);
+      if (sc < bestScore) { bestScore = sc; best = s.id; }
+    }
+  }
+  if (bestScore < Infinity) return best;
+  let nearest = DATA.storeys[0].id;
+  let nd = Infinity;
+  for (const s of DATA.storeys) {
+    const d = Math.abs(zMm - (s.elev_mm ?? 0));
+    if (d < nd) { nd = d; nearest = s.id; }
+  }
+  return nearest;
+}
+
+function pointToBboxDistMm(ptMm, minMm, maxMm) {
+  const dx = Math.max(0, minMm[0] - ptMm[0], ptMm[0] - maxMm[0]);
+  const dy = Math.max(0, minMm[1] - ptMm[1], ptMm[1] - maxMm[1]);
+  const dz = Math.max(0, minMm[2] - ptMm[2], ptMm[2] - maxMm[2]);
+  return Math.round(Math.sqrt(dx * dx + dy * dy + dz * dz));
+}
+
+function summarizeElementForFeedback(entry, distMm = 0) {
+  const r = entry.rec;
+  const m = r.match || {};
+  const info = {
+    key: entry.key,
+    role: entry.role,
+    id: r.id,
+    name: r.name,
+    cat: r.cat,
+    cat_cn: DATA.catLabels[r.cat] || r.cat,
+    cls: r.cls,
+    storey: r.storey,
+    dist_mm: distMm,
+    size_mm: [Math.round(r.dim_l), Math.round(r.dim_w), Math.round(r.dim_h)],
+    min_mm: r.min_mm.map((v) => Math.round(v)),
+    max_mm: r.max_mm.map((v) => Math.round(v)),
+    status: m.status || 'no_ref',
+  };
+  if (m.ref_name) info.ref_name = m.ref_name;
+  if (m.maxErr !== undefined) info.max_err_mm = m.maxErr;
+  if (m.dL !== undefined) info.delta_mm = { dL: m.dL, dW: m.dW, dH: m.dH, dZ0: m.dZ0, dZ1: m.dZ1 };
+  return info;
+}
+
+function findNearbyElements(ptMm, excludeKey = null, radiusMm = 1800) {
+  const collect = (entries, limit) => {
+    const hits = [];
+    for (const e of entries) {
+      if (e.key === excludeKey) continue;
+      const d = pointToBboxDistMm(ptMm, e.rec.min_mm, e.rec.max_mm);
+      if (d <= radiusMm) hits.push({ e, d });
+    }
+    hits.sort((a, b) => a.d - b.d);
+    return hits.slice(0, limit).map(({ e, d }) => summarizeElementForFeedback(e, d));
+  };
+  return {
+    pred: collect(predEntries, 5),
+    ref: DATA.hasRef ? collect(refEntries, 3) : [],
+  };
+}
+
+function loadReviewNotes() {
+  try {
+    const raw = window.localStorage.getItem(REVIEW_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        state.reviewNotes = parsed;
+      }
+    }
+  } catch (_) {}
+  if (state.reviewNotes.length > 0) {
+    notifyParentReviewSync();
+  }
+}
+
+function saveReviewNotes() {
+  try {
+    window.localStorage.setItem(REVIEW_STORAGE_KEY, JSON.stringify(state.reviewNotes));
+  } catch (_) {}
+  notifyParentReviewSync();
+}
+
+function notifyParentReviewSync() {
+  try {
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage({
+        type: 'CAD2BIM_REVIEW_UPDATE',
+        case_id: CASE_ID,
+        run_id: RUN_ID,
+        ifc_path: DATA.provenance?.ifcPath || '',
+        notes: state.reviewNotes,
+      }, '*');
+    }
+  } catch (_) {}
+}
+
+window.addEventListener('message', (ev) => {
+  const msg = ev.data;
+  if (!msg || typeof msg !== 'object') return;
+  if (msg.type === 'CAD2BIM_REVIEW_LOAD' && msg.case_id === CASE_ID && Array.isArray(msg.notes)) {
+    const existingIds = new Set(state.reviewNotes.map((x) => x.id));
+    let merged = false;
+    for (const n of msg.notes) {
+      if (n && n.point_mm && !existingIds.has(n.id)) {
+        state.reviewNotes.push(n);
+        existingIds.add(n.id);
+        merged = true;
+      }
+    }
+    if (merged) {
+      try {
+        window.localStorage.setItem(REVIEW_STORAGE_KEY, JSON.stringify(state.reviewNotes));
+      } catch (_) {}
+      renderReviewList();
+      rebuildReviewPins();
+    }
+  } else if (msg.type === 'CAD2BIM_REVIEW_FOCUS' && msg.case_id === CASE_ID && msg.note_id) {
+    focusReviewNote(msg.note_id);
+  }
+});
+
+function pinWorldPosForNote(note) {
+  const localPt = bimMmToThreeLocal(note.point_mm);
+  if (note.hit_element?.key) {
+    const [role, idxStr] = note.hit_element.key.split(':');
+    const entry = role === 'pred' ? predEntries[Number(idxStr)] : refEntries[Number(idxStr)];
+    if (entry) return localPt.add(entry.mesh.position);
+  }
+  if (!state.isolated && !state.gridDisassembly && state.floorExplode > 0) {
+    const fIdx = storeyIndex[note.storey] ?? 0;
+    localPt.y += fIdx * state.floorExplode * 3.8;
+  }
+  return localPt;
+}
+
+function clearPinGroup(grp) {
+  while (grp.children.length) {
+    const ch = grp.children.pop();
+    if (ch.geometry) ch.geometry.dispose();
+    if (ch.material) ch.material.dispose();
+  }
+}
+
+function addPinMeshToGroup(grp, pos, colorHex, isActive) {
+  const r = Math.min(0.32, Math.max(0.11, maxSpan * 0.008)) * (isActive ? 1.35 : 1.0);
+  const stemH = r * 3.6;
+  const mat = new THREE.MeshBasicMaterial({ color: colorHex, depthTest: false, transparent: true, opacity: 0.95 });
+
+  const sphere = new THREE.Mesh(new THREE.SphereGeometry(r, 14, 12), mat);
+  sphere.position.set(pos.x, pos.y + stemH, pos.z);
+  sphere.renderOrder = 30;
+  grp.add(sphere);
+
+  const stemGeo = new THREE.BufferGeometry().setFromPoints([
+    new THREE.Vector3(pos.x, pos.y, pos.z),
+    new THREE.Vector3(pos.x, pos.y + stemH, pos.z),
+  ]);
+  const stemMat = new THREE.LineBasicMaterial({ color: colorHex, depthTest: false, transparent: true, opacity: 0.95 });
+  const stem = new THREE.Line(stemGeo, stemMat);
+  stem.renderOrder = 29;
+  grp.add(stem);
+
+  const ringGeo = new THREE.RingGeometry(r * 0.75, r * 1.45, 24);
+  ringGeo.rotateX(-Math.PI / 2);
+  const ringMat = new THREE.MeshBasicMaterial({ color: colorHex, side: THREE.DoubleSide, depthTest: false, transparent: true, opacity: 0.78 });
+  const ring = new THREE.Mesh(ringGeo, ringMat);
+  ring.position.set(pos.x, pos.y + 0.02, pos.z);
+  ring.renderOrder = 28;
+  grp.add(ring);
+
+  return new THREE.Vector3(pos.x, pos.y + stemH + r * 1.4, pos.z);
+}
+
+function rebuildReviewPins() {
+  clearPinGroup(pinGroupPred);
+  clearPinGroup(pinGroupRef);
+  reviewPinLabels.length = 0;
+  const layer = $('review-pins-layer');
+  if (layer) layer.innerHTML = '';
+
+  const allPins = state.reviewNotes.slice();
+  if (state.draftNote) allPins.push({ ...state.draftNote, _isDraft: true });
+
+  allPins.forEach((note, idx) => {
+    const isDraft = Boolean(note._isDraft);
+    const isActive = isDraft || note.id === state.activeNoteId;
+    const sev = note.severity || 'medium';
+    const colorHex = note.resolved ? 0x138a52 : (sev === 'high' ? 0xdc2626 : (sev === 'low' ? 0x0284c7 : 0xea580c));
+    const worldPos = pinWorldPosForNote(note);
+
+    const tipPos = addPinMeshToGroup(pinGroupPred, worldPos, colorHex, isActive);
+    if (DATA.hasRef) {
+      addPinMeshToGroup(pinGroupRef, worldPos, colorHex, isActive);
+    }
+
+    if (!layer) return;
+    const tag = document.createElement('div');
+    const sevCls = note.resolved ? 'resolved' : `sev-${sev}`;
+    tag.className = `review-pin-tag ${sevCls}${isActive ? ' active-pin' : ''}`;
+    const numLabel = isDraft ? 'NEW' : `#${idx + 1}`;
+    const shortTxt = isDraft ? '编辑中...' : (note.issue_type || note.comment || '').slice(0, 14);
+    tag.innerHTML = `<span>${escHtml(numLabel)}</span>${shortTxt ? `<span class="pin-txt">${escHtml(shortTxt)}</span>` : ''}`;
+    tag.title = isDraft ? '当前正在编辑的新评价' : `#${idx + 1} [${note.storey}] ${note.comment}`;
+    if (!isDraft) {
+      tag.onclick = (ev) => {
+        ev.stopPropagation();
+        focusReviewNote(note.id);
+      };
+    }
+    layer.appendChild(tag);
+    reviewPinLabels.push({ pos: tipPos, el: tag, side: note.viewport_side || 'both' });
+  });
+
+  updateReviewButtonBadge();
+}
+
+function updateReviewPinProjection() {
+  if (!reviewPinLabels.length) return;
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  const viewW = state.mode === 'split' ? w * 0.5 : w;
+  const tmp = new THREE.Vector3();
+  for (const item of reviewPinLabels) {
+    tmp.copy(item.pos).project(camera);
+    if (tmp.z > 1 || tmp.z < -1 || tmp.x < -1 || tmp.x > 1 || tmp.y < -1 || tmp.y > 1) {
+      item.el.style.display = 'none';
+      continue;
+    }
+    const xOff = (state.mode === 'split' && item.side === 'ref') ? viewW : 0;
+    const sx = (tmp.x * 0.5 + 0.5) * viewW + xOff;
+    const sy = (-tmp.y * 0.5 + 0.5) * h;
+    item.el.style.display = 'inline-flex';
+    item.el.style.left = `${sx}px`;
+    item.el.style.top = `${sy}px`;
+  }
+}
+
+function updateReviewButtonBadge() {
+  const n = state.reviewNotes.length;
+  const btn = $('btn-review-mode');
+  if (btn) {
+    btn.textContent = n > 0 ? `📍 选点评价 (${n})` : '📍 选点评价';
+    btn.classList.toggle('active', state.reviewMode);
+  }
+  const cntEl = $('review-count');
+  if (cntEl) cntEl.textContent = `${n} 条`;
+}
+
+function setReviewMode(on) {
+  state.reviewMode = Boolean(on);
+  document.body.classList.toggle('review-mode', state.reviewMode);
+  updateReviewButtonBadge();
+  updateScene();
+  if (state.reviewMode) {
+    showReviewToast('已开启选点评价：直接点击模型任意大概位置即可反馈问题');
+  }
+}
+
+function positionPopoverNear(clientX, clientY) {
+  const pop = $('review-popover');
+  const pw = 330;
+  const ph = 310;
+  const left = Math.max(12, Math.min(window.innerWidth - pw - 12, clientX + 16));
+  const top = Math.max(66, Math.min(window.innerHeight - ph - 62, clientY - 40));
+  pop.style.left = `${left}px`;
+  pop.style.top = `${top}px`;
+}
+
+function openReviewPopover(draft, clientX, clientY, editingNoteId = null) {
+  state.draftNote = { ...draft, _editingId: editingNoteId };
+  const pop = $('review-popover');
+  $('rpop-title').textContent = editingNoteId ? '✏️ 编辑位置评价' : '📍 新增位置评价';
+  const [bx, by, bz] = draft.point_mm;
+  const hitTxt = draft.hit_element
+    ? `命中：${draft.hit_element.name}（${draft.hit_element.cat_cn} · ${STATUS_CN[draft.hit_element.status] || draft.hit_element.status}）`
+    : `空白/缺口位置（周围 1.8m 内发现我方 ${draft.nearby.pred.length} 件${DATA.hasRef ? ` / 答案 ${draft.nearby.ref.length} 件` : ''}）`;
+  $('rpop-loc').innerHTML = `题 <b>${escHtml(CASE_ID)}</b> · 楼层 <b>${escHtml(draft.storey)}</b> · 坐标 (${bx}, ${by}, ${bz}) mm<br>${escHtml(hitTxt)}`;
+
+  const selIssue = draft.issue_type || '';
+  for (const b of $('rpop-tags').querySelectorAll('.rtag-btn')) {
+    b.classList.toggle('on', b.dataset.issue === selIssue);
+  }
+  const sev = draft.severity || 'medium';
+  for (const rad of pop.querySelectorAll('input[name="rpop-sev"]')) {
+    rad.checked = rad.value === sev;
+  }
+  $('rpop-comment').value = draft.comment || '';
+  positionPopoverNear(clientX, clientY);
+  pop.classList.add('open');
+  rebuildReviewPins();
+  setTimeout(() => $('rpop-comment').focus(), 20);
+}
+
+function closeReviewPopover() {
+  state.draftNote = null;
+  $('review-popover').classList.remove('open');
+  rebuildReviewPins();
+}
+
+function commitReviewPopover() {
+  if (!state.draftNote) return;
+  const pop = $('review-popover');
+  const comment = $('rpop-comment').value.trim();
+  const activeTag = $('rpop-tags').querySelector('.rtag-btn.on');
+  const issueType = activeTag ? activeTag.dataset.issue : '';
+  const sevRadio = pop.querySelector('input[name="rpop-sev"]:checked');
+  const severity = sevRadio ? sevRadio.value : 'medium';
+
+  if (!comment && !issueType) {
+    showReviewToast('请至少填写一句问题描述或选择一个问题标签');
+    $('rpop-comment').focus();
+    return;
+  }
+
+  const finalComment = comment || `${issueType}（请核查此处几何与 CAD 对应关系）`;
+  const editingId = state.draftNote._editingId;
+  if (editingId) {
+    const target = state.reviewNotes.find((n) => n.id === editingId);
+    if (target) {
+      target.issue_type = issueType || '其他建议';
+      target.severity = severity;
+      target.comment = finalComment;
+      target.updated_at = new Date().toISOString();
+      state.activeNoteId = target.id;
+    }
+  } else {
+    const note = {
+      id: `FB-${CASE_ID}-${Date.now().toString(36).toUpperCase()}`,
+      case_id: CASE_ID,
+      run_id: RUN_ID,
+      created_at: new Date().toISOString(),
+      storey: state.draftNote.storey,
+      point_mm: state.draftNote.point_mm,
+      issue_type: issueType || '其他建议',
+      severity,
+      comment: finalComment,
+      resolved: false,
+      viewer_mode: state.mode,
+      viewport_side: state.draftNote.viewport_side || 'pred',
+      camera: {
+        pos: [Number(camera.position.x.toFixed(3)), Number(camera.position.y.toFixed(3)), Number(camera.position.z.toFixed(3))],
+        target: [Number(controls.target.x.toFixed(3)), Number(controls.target.y.toFixed(3)), Number(controls.target.z.toFixed(3))],
+      },
+      hit_element: state.draftNote.hit_element,
+      nearby: state.draftNote.nearby,
+    };
+    state.reviewNotes.push(note);
+    state.activeNoteId = note.id;
+  }
+
+  saveReviewNotes();
+  closeReviewPopover();
+  renderReviewList();
+  rebuildReviewPins();
+  // 自动展开右栏以便看到反馈记录
+  $('right-panel').classList.remove('collapsed-right');
+  showReviewToast(editingId ? '✅ 已更新评价' : `✅ 已记录第 #${state.reviewNotes.length} 条位置评价`);
+}
+
+function focusReviewNote(noteId) {
+  const note = state.reviewNotes.find((n) => n.id === noteId);
+  if (!note) return;
+  state.activeNoteId = note.id;
+  if (note.camera && Array.isArray(note.camera.pos) && Array.isArray(note.camera.target)) {
+    camera.position.set(note.camera.pos[0], note.camera.pos[1], note.camera.pos[2]);
+    controls.target.set(note.camera.target[0], note.camera.target[1], note.camera.target[2]);
+    controls.update();
+  } else {
+    const p = pinWorldPosForNote(note);
+    const box3 = new THREE.Box3(p.clone().addScalar(-2), p.clone().addScalar(2));
+    fitBox(box3, 1.5);
+  }
+  if (note.hit_element?.key) {
+    selectKey(note.hit_element.key, false);
+  } else {
+    rebuildReviewPins();
+  }
+  renderReviewList();
+}
+
+function renderReviewList() {
+  const wrap = $('review-list');
+  if (!wrap) return;
+  updateReviewButtonBadge();
+  if (!state.reviewNotes.length) {
+    wrap.innerHTML = `<div style="padding:8px;color:var(--muted);font-size:11px;line-height:1.5">
+      点击顶部 <b>「📍 选点评价」</b>（或按 <b>C</b> 键 / <b>Alt+单击</b>），直接点三维模型上任意大概位置即可留下问题反馈。
+    </div>`;
+    return;
+  }
+  const sevCn = { high: '高', medium: '中', low: '低' };
+  wrap.innerHTML = state.reviewNotes.map((n, idx) => {
+    const activeCls = n.id === state.activeNoteId ? ' active' : '';
+    const pillCls = n.resolved ? 'resolved' : `sev-${n.severity || 'medium'}`;
+    const hitLbl = n.hit_element ? `${n.hit_element.name} (${n.hit_element.cat_cn})` : '空白/缺口位置';
+    return `<div class="rev-card${activeCls}" data-nid="${escHtml(n.id)}">
+      <div class="rev-card-top">
+        <div>
+          <span class="rev-pill ${pillCls}">#${idx + 1} ${escHtml(sevCn[n.severity] || '中')}</span>
+          <span class="badge" style="margin-left:3px">${escHtml(n.issue_type || '建议')}</span>
+        </div>
+        <span class="rev-card-meta">${escHtml(n.storey)} · (${n.point_mm[0]},${n.point_mm[1]},${n.point_mm[2]})</span>
+      </div>
+      <div class="rev-card-text">${escHtml(n.comment)}</div>
+      <div class="rev-card-meta">${escHtml(hitLbl)}</div>
+      <div class="rev-card-acts">
+        <button type="button" data-act="edit" data-nid="${escHtml(n.id)}">编辑</button>
+        <button type="button" data-act="toggle" data-nid="${escHtml(n.id)}">${n.resolved ? '标为待修' : '已确认'}</button>
+        <button type="button" data-act="del" data-nid="${escHtml(n.id)}">删除</button>
+      </div>
+    </div>`;
+  }).join('');
+
+  for (const card of wrap.querySelectorAll('.rev-card')) {
+    card.onclick = (ev) => {
+      const btn = ev.target.closest('button[data-act]');
+      const nid = card.dataset.nid;
+      if (!btn) {
+        focusReviewNote(nid);
+        return;
+      }
+      ev.stopPropagation();
+      const act = btn.dataset.act;
+      const note = state.reviewNotes.find((x) => x.id === nid);
+      if (!note) return;
+      if (act === 'del') {
+        state.reviewNotes = state.reviewNotes.filter((x) => x.id !== nid);
+        if (state.activeNoteId === nid) state.activeNoteId = null;
+        saveReviewNotes(); renderReviewList(); rebuildReviewPins();
+        showReviewToast('已删除该条评价');
+      } else if (act === 'toggle') {
+        note.resolved = !note.resolved;
+        saveReviewNotes(); renderReviewList(); rebuildReviewPins();
+      } else if (act === 'edit') {
+        focusReviewNote(nid);
+        openReviewPopover(note, window.innerWidth * 0.5 - 160, window.innerHeight * 0.35, nid);
+      }
+    };
+  }
+}
+
+function buildFeedbackMarkdown(notes) {
+  const sevCn = { high: '高(必改)', medium: '中(优化)', low: '低(建议)' };
+  const lines = [
+    `## CAD2BIM 三维检验人工反馈（题 ${CASE_ID} · 批次 ${RUN_ID}）`,
+    `- 导出时间：${new Date().toLocaleString('zh-CN')}`,
+    `- 来源 IFC：\`${DATA.provenance?.ifcPath || ''}\``,
+    `- 问题总数：${notes.length} 条（请结合以下精确坐标、楼层及邻近构件溯源 CAD 图元并给出修改意见）`,
+    '',
+  ];
+  notes.forEach((n, idx) => {
+    const [x, y, z] = n.point_mm;
+    lines.push(`### #${idx + 1} [${n.issue_type || '问题'}]（严重度：${sevCn[n.severity] || n.severity} · 楼层：${n.storey}${n.resolved ? ' · 已确认' : ''}）`);
+    lines.push(`- **人工评价**：${n.comment}`);
+    lines.push(`- **点击空间坐标 (BIM 全局 mm)**：\`X=${x}, Y=${y}, Z=${z}\`（视口模式：\`${n.viewer_mode || 'pred'}\`）`);
+    if (n.hit_element) {
+      const h = n.hit_element;
+      const errStr = h.delta_mm
+        ? ` | 差值 dL=${h.delta_mm.dL}, dW=${h.delta_mm.dW}, dH=${h.delta_mm.dH}, dZ0=${h.delta_mm.dZ0}, dZ1=${h.delta_mm.dZ1}`
+        : '';
+      lines.push(`- **直接命中构件**：\`${h.name}\`（${h.role === 'pred' ? '我方' : '答案'} · ${h.cat_cn}/${h.cls} · ${h.storey} · 状态 \`${h.status}\` · 尺寸 ${h.size_mm.join('×')}mm · 范围 X[${h.min_mm[0]},${h.max_mm[0]}] Y[${h.min_mm[1]},${h.max_mm[1]}] Z[${h.min_mm[2]},${h.max_mm[2]}]${errStr}）`);
+    } else {
+      lines.push('- **直接命中构件**：无（点击在空白/缺口区域）');
+    }
+    if (n.nearby?.pred?.length) {
+      const nearP = n.nearby.pred.map((p) => `\`${p.name}\`(${p.cat_cn},${p.storey},${p.status},距${p.dist_mm}mm)`).join('、');
+      lines.push(`- **附近我方构件（≤1.8m）**：${nearP}`);
+    }
+    if (n.nearby?.ref?.length) {
+      const nearR = n.nearby.ref.map((r) => `\`${r.name}\`(${r.cat_cn},${r.storey},${r.status},距${r.dist_mm}mm)`).join('、');
+      lines.push(`- **附近参考构件（≤1.8m）**：${nearR}`);
+    }
+    lines.push('');
+  });
+  return lines.join('\n');
+}
+
+function copyTextReliably(text, successMsg) {
+  const showFallback = () => {
+    $('copy-fallback-text').value = text;
+    $('copy-fallback-modal').classList.add('open');
+    setTimeout(() => { $('copy-fallback-text').select(); }, 30);
+  };
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    navigator.clipboard.writeText(text).then(
+      () => showReviewToast(successMsg),
+      () => {
+        try {
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          const ok = document.execCommand('copy');
+          document.body.removeChild(ta);
+          if (ok) showReviewToast(successMsg);
+          else showFallback();
+        } catch (_) {
+          showFallback();
+        }
+      }
+    );
+  } else {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      if (ok) showReviewToast(successMsg);
+      else showFallback();
+    } catch (_) {
+      showFallback();
+    }
+  }
+}
+
+function exportReviewJson() {
+  if (!state.reviewNotes.length) {
+    showReviewToast('当前还没有评价记录，请先在模型上选点评价');
+    return;
+  }
+  const payload = {
+    schema_version: 1,
+    kind: 'cad2bim_3d_review_feedback',
+    exported_at: new Date().toISOString(),
+    run_id: RUN_ID,
+    cases: [{
+      case_id: CASE_ID,
+      ifc_path: DATA.provenance?.ifcPath || '',
+      notes: state.reviewNotes,
+    }],
+  };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `review_feedback_${CASE_ID}_${RUN_ID}.json`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+  showReviewToast(`💾 已导出 review_feedback_${CASE_ID}_${RUN_ID}.json（${state.reviewNotes.length} 条）`);
+}
+
+function pickReviewLocationAtEvent(ev) {
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  let nx, ny, targets, side = 'pred';
+  if (state.mode === 'split') {
+    const rightHalf = ev.clientX >= w * 0.5;
+    side = rightHalf ? 'ref' : 'pred';
+    nx = ((rightHalf ? ev.clientX - w * 0.5 : ev.clientX) / (w * 0.5)) * 2 - 1;
+    ny = -(ev.clientY / h) * 2 + 1;
+    targets = (rightHalf ? refEntries : predEntries).filter((e) => e.mesh.visible).map((e) => e.mesh);
+  } else {
+    side = state.mode === 'ref' ? 'ref' : 'pred';
+    nx = (ev.clientX / w) * 2 - 1;
+    ny = -(ev.clientY / h) * 2 + 1;
+    const pool = state.mode === 'ref' ? refEntries : predEntries.concat(state.mode === 'overlay' ? refOverlayEntries : []);
+    targets = pool.filter((e) => e.mesh.visible).map((e) => e.mesh);
+  }
+  raycaster.setFromCamera(new THREE.Vector2(nx, ny), camera);
+  const hits = raycaster.intersectObjects(targets, false);
+
+  let localPt = null;
+  let hitElement = null;
+  let storey = 'UNK';
+
+  if (hits.length) {
+    const topHit = hits[0];
+    const key = topHit.object.userData.key;
+    const [role, idxStr] = key.split(':');
+    const entry = role === 'pred' ? predEntries[Number(idxStr)] : refEntries[Number(idxStr)];
+    localPt = topHit.point.clone().sub(topHit.object.position);
+    if (entry) {
+      hitElement = summarizeElementForFeedback(entry, 0);
+      storey = entry.rec.storey || inferStoreyForZ(threeLocalToBimMm(localPt)[2]);
+      selectKey(key, false);
+    }
+  } else {
+    // 未点中实体时，投射到当前楼层水平面（考虑分层炸开偏移），允许直接在缺失空白处插针评价
+    let planeY = controls.target.y;
+    let explodeYOffset = 0;
+    if (state.activeStoreys.size === 1) {
+      const onlySid = Array.from(state.activeStoreys)[0];
+      const stObj = DATA.storeys.find((s) => s.id === onlySid);
+      if (stObj) {
+        explodeYOffset = (!state.isolated && !state.gridDisassembly && state.floorExplode > 0)
+          ? ((storeyIndex[onlySid] ?? 0) * state.floorExplode * 3.8)
+          : 0;
+        planeY = (stObj.elev_mm - DATA.originMm[2]) / 1000 + explodeYOffset;
+      }
+    }
+    const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -planeY);
+    const inter = new THREE.Vector3();
+    const maxRayDist = Math.max(20, maxSpan * 2.5);
+    if (raycaster.ray.intersectPlane(plane, inter) && inter.distanceTo(controls.target) <= maxRayDist) {
+      localPt = inter.clone();
+      localPt.y -= explodeYOffset;
+    } else {
+      const closest = new THREE.Vector3();
+      raycaster.ray.closestPointToPoint(controls.target, closest);
+      localPt = closest;
+      localPt.y -= explodeYOffset;
+    }
+  }
+
+  const pointMm = threeLocalToBimMm(localPt);
+  if (storey === 'UNK') storey = inferStoreyForZ(pointMm[2]);
+  const nearby = findNearbyElements(pointMm, hitElement?.key || null, 1800);
+  openReviewPopover({
+    point_mm: pointMm,
+    storey,
+    viewport_side: side,
+    hit_element: hitElement,
+    nearby,
+    issue_type: hitElement ? '' : '漏建/缺失',
+    severity: 'medium',
+    comment: '',
+  }, ev.clientX, ev.clientY, null);
+}
+
+// 绑定选点评价 UI 事件
+$('btn-review-mode').onclick = () => setReviewMode(!state.reviewMode);
+const btnRevSel = $('btn-review-selected');
+if (btnRevSel) {
+  btnRevSel.onclick = () => {
+    if (!state.selectedKey) {
+      setReviewMode(true);
+      showReviewToast('请先在 3D 视图中点击任意位置或构件进行评价');
+      return;
+    }
+    const [role, idxStr] = state.selectedKey.split(':');
+    const entry = role === 'pred' ? predEntries[Number(idxStr)] : refEntries[Number(idxStr)];
+    if (!entry) return;
+    const ptMm = entry.rec.ctr_mm.map((v) => Math.round(v));
+    const hitEl = summarizeElementForFeedback(entry, 0);
+    const nearby = findNearbyElements(ptMm, entry.key, 1800);
+    openReviewPopover({
+      point_mm: ptMm,
+      storey: entry.rec.storey || inferStoreyForZ(ptMm[2]),
+      viewport_side: role,
+      hit_element: hitEl,
+      nearby,
+      issue_type: '',
+      severity: 'medium',
+      comment: '',
+    }, window.innerWidth * 0.5 - 160, window.innerHeight * 0.32, null);
+  };
+}
+$('rpop-close').onclick = () => closeReviewPopover();
+$('rpop-cancel').onclick = () => closeReviewPopover();
+$('rpop-save').onclick = () => commitReviewPopover();
+for (const b of $('rpop-tags').querySelectorAll('.rtag-btn')) {
+  b.onclick = () => {
+    const wasOn = b.classList.contains('on');
+    for (const o of $('rpop-tags').querySelectorAll('.rtag-btn')) o.classList.remove('on');
+    if (!wasOn) b.classList.add('on');
+  };
+}
+$('rpop-comment').addEventListener('keydown', (ev) => {
+  if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
+    ev.preventDefault();
+    commitReviewPopover();
+  } else if (ev.key === 'Escape') {
+    ev.preventDefault();
+    closeReviewPopover();
+  }
+});
+$('btn-review-copy').onclick = () => {
+  if (!state.reviewNotes.length) {
+    showReviewToast('当前还没有评价记录，请先在模型上选点评价');
+    return;
+  }
+  const md = buildFeedbackMarkdown(state.reviewNotes);
+  copyTextReliably(md, `📋 已复制 ${state.reviewNotes.length} 条位置评价，直接粘贴发给 AI 即可定位修改！`);
+};
+$('btn-review-export').onclick = () => exportReviewJson();
+$('btn-review-import').onclick = () => $('review-import-file').click();
+$('review-import-file').onchange = (ev) => {
+  const file = ev.target.files?.[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    try {
+      const obj = JSON.parse(String(reader.result || '{}'));
+      let imported = [];
+      if (Array.isArray(obj.cases)) {
+        const match = obj.cases.find((c) => String(c.case_id) === CASE_ID);
+        if (match && Array.isArray(match.notes)) imported = match.notes;
+      } else if (Array.isArray(obj.notes)) {
+        imported = obj.notes;
+      }
+      if (!imported.length) {
+        showReviewToast(`该 JSON 中未找到题 ${CASE_ID} 的评价记录`);
+        return;
+      }
+      const existingIds = new Set(state.reviewNotes.map((x) => x.id));
+      let added = 0;
+      for (const n of imported) {
+        if (n && n.point_mm && !existingIds.has(n.id)) {
+          state.reviewNotes.push(n);
+          added++;
+        }
+      }
+      saveReviewNotes(); renderReviewList(); rebuildReviewPins();
+      showReviewToast(`📂 已导入 ${added} 条评价记录`);
+    } catch (_) {
+      showReviewToast('JSON 文件格式解析失败');
+    }
+  };
+  reader.readAsText(file, 'utf-8');
+  ev.target.value = '';
+};
+$('btn-review-clear').onclick = () => {
+  if (!state.reviewNotes.length) return;
+  if (!window.confirm(`确认清空题 ${CASE_ID} 的全部 ${state.reviewNotes.length} 条评价记录？`)) return;
+  state.reviewNotes = [];
+  state.activeNoteId = null;
+  saveReviewNotes(); renderReviewList(); rebuildReviewPins();
+  showReviewToast('已清空当前题评价记录');
+};
+$('copy-modal-close').onclick = () => $('copy-fallback-modal').classList.remove('open');
+$('copy-modal-btn').onclick = () => {
+  copyTextReliably($('copy-fallback-text').value, '📋 已复制到剪贴板');
+};
+
+// 点击拾取构件或选点评价（兼容并排双视口）
 const raycaster = new THREE.Raycaster();
 let downPos = null;
-canvas.addEventListener('pointerdown', (ev) => { downPos = { x: ev.clientX, y: ev.clientY }; });
+canvas.addEventListener('pointerdown', (ev) => {
+  if (ev.button !== 0) { downPos = null; return; }
+  downPos = { x: ev.clientX, y: ev.clientY };
+});
 canvas.addEventListener('pointerup', (ev) => {
-  if (!downPos || Math.hypot(ev.clientX - downPos.x, ev.clientY - downPos.y) > 5) return;
+  if (ev.button !== 0 || !downPos || Math.hypot(ev.clientX - downPos.x, ev.clientY - downPos.y) > 5) return;
+  if (state.reviewMode || ev.altKey) {
+    pickReviewLocationAtEvent(ev);
+    return;
+  }
   const w = window.innerWidth;
   const h = window.innerHeight;
   let nx, ny, targets;
@@ -1358,8 +2154,14 @@ canvas.addEventListener('pointerup', (ev) => {
 });
 
 window.addEventListener('keydown', (ev) => {
-  if (ev.target.tagName === 'INPUT' || ev.target.tagName === 'SELECT') return;
-  if (ev.key === 'ArrowRight') stepSelect(1);
+  const tag = ev.target?.tagName;
+  if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || ev.target?.isContentEditable) return;
+  if (ev.key === 'Escape') {
+    if ($('review-popover').classList.contains('open')) closeReviewPopover();
+    else if (state.reviewMode) setReviewMode(false);
+  } else if (ev.key === 'c' || ev.key === 'C') {
+    setReviewMode(!state.reviewMode);
+  } else if (ev.key === 'ArrowRight') stepSelect(1);
   else if (ev.key === 'ArrowLeft') stepSelect(-1);
   else if (ev.key === 'i' || ev.key === 'I') $('btn-isolate').click();
   else if (ev.key === 'r' || ev.key === 'R') resetCamera();
@@ -1375,13 +2177,25 @@ function resize() {
 window.addEventListener('resize', resize);
 resize();
 
+loadReviewNotes();
 buildChips();
 buildLegend();
 buildKpis();
 updateClipMaterials();
 rebuildPartList();
+renderReviewList();
 updateScene();
 resetCamera();
+try {
+  if (window.parent && window.parent !== window) {
+    window.parent.postMessage({
+      type: 'CAD2BIM_REVIEW_READY',
+      case_id: CASE_ID,
+      run_id: RUN_ID,
+      local_count: state.reviewNotes.length,
+    }, '*');
+  }
+} catch (_) {}
 
 function animate() {
   requestAnimationFrame(animate);
@@ -1408,5 +2222,6 @@ function animate() {
     renderer.render(state.mode === 'ref' ? sceneRef : scenePred, camera);
   }
   updateProjectedLabels();
+  updateReviewPinProjection();
 }
 animate();

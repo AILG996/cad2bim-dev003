@@ -23,6 +23,7 @@ import numpy as np
 
 from cad2bim.exceptions import InvalidGeometryError
 from cad2bim.views.dxf_utils import (
+    decode_layer_name,
     get_text_candidate_points,
     get_text_content,
     is_grid_bubble_layer,
@@ -879,6 +880,167 @@ def _extract_axes_and_raw_grid_in_view(
     return dict(v_candidates), dict(h_candidates), v_coords, h_coords
 
 
+def _is_bubble_anchored_skip_layer(layer_name: str) -> bool:
+    dec = decode_layer_name(layer_name)
+    u = dec.upper()
+    if any(k in u for k in ("COL", "BEAM", "REIN", "DIM", "PILE", "HATCH", "WINDOW", "DOOR", "TK", "TITLE", "FRAME", "TEXT")):
+        return True
+    if any(k in dec for k in ("柱", "梁", "筋", "标注", "桩", "填充", "门", "窗", "图框", "说明", "目录")):
+        return True
+    return False
+
+
+def _extract_bubble_anchored_axes_in_view(
+    doc,
+    bbox_mm: list[float],
+    min_bubbles: int = 6,
+    min_line_len_mm: float = 3000.0,
+) -> tuple[
+    dict[str, list[tuple[float, int, int]]],
+    dict[str, list[tuple[float, int, int]]],
+    list[float],
+    list[float],
+]:
+    """
+    通用气泡锚定轴网识别兜底（针对将轴线与轴号圆绘制在自定义数字图层上的图纸，零图层名硬编码）：
+    1. 在 `bbox_mm` 内按 `(layer, round(r/10))` 聚类 `120..1500 mm` 的圆；
+    2. 要求同组圆数量 >= `min_bubbles` 且 >=60%（至少 4 个）内部含有合法轴号文字；
+    3. 以已验证轴号圆所在图层及与圆心对齐（<= 25 mm）的长正交线段（>= 3000 mm）重构候选轴表。
+    """
+    x0, y0, x1, y1 = bbox_mm
+    msp = doc.modelspace()
+    circle_groups: dict[tuple[str, int], list[tuple[float, float, float]]] = defaultdict(list)
+    texts: list[tuple[str, list[tuple[float, float]]]] = []
+
+    for ent in msp.query("CIRCLE"):
+        ly = ent.dxf.layer
+        r = float(ent.dxf.radius)
+        if not (120.0 <= r <= 1500.0):
+            continue
+        c = ent.dxf.center
+        if x0 <= c.x <= x1 and y0 <= c.y <= y1:
+            dec = decode_layer_name(ly)
+            u = dec.upper()
+            # 气泡常与轴号文字同层（如 层702），仅排除明确的构件/标注/桩/门窗/图框层
+            if any(k in u for k in ("COL", "BEAM", "REIN", "DIM", "PILE", "HATCH", "WINDOW", "DOOR", "TK", "TITLE", "FRAME")):
+                continue
+            if any(k in dec for k in ("柱", "梁", "筋", "标注", "桩", "填充", "门", "窗", "图框", "说明", "目录")):
+                continue
+            circle_groups[(ly, int(round(r / 10.0)))].append((float(c.x), float(c.y), r))
+
+    if not circle_groups:
+        return {}, {}, [], []
+
+    for ent in msp.query("TEXT MTEXT"):
+        cand_pts = get_text_candidate_points(ent)
+        if not cand_pts or not any(x0 <= px <= x1 and y0 <= py <= y1 for px, py in cand_pts):
+            continue
+        txt = get_text_content(ent)
+        if VALID_AXIS_LABEL_RE.match(txt):
+            texts.append((txt, cand_pts))
+    if not texts:
+        return {}, {}, [], []
+
+    valid_bubbles: list[tuple[str, float, float]] = []
+    valid_layers: set[str] = set()
+    for (ly, _rk), clist in circle_groups.items():
+        if len(clist) < min_bubbles:
+            continue
+        matched_in_grp: list[tuple[str, float, float]] = []
+        for cx, cy, r in clist:
+            limit = r * 1.6
+            best_dist = limit + 1.0
+            best_lbl: str | None = None
+            for txt, cand_pts in texts:
+                d = min(math.hypot(px - cx, py - cy) for px, py in cand_pts)
+                if d <= limit and d < best_dist:
+                    best_dist = d
+                    best_lbl = txt
+            if best_lbl is not None:
+                matched_in_grp.append((best_lbl, cx, cy))
+        if len(matched_in_grp) >= max(4, int(0.6 * len(clist))):
+            valid_bubbles.extend(matched_in_grp)
+            valid_layers.add(ly)
+
+    if len(valid_bubbles) < 4:
+        return {}, {}, [], []
+
+    bx_vals = [bx for _, bx, _ in valid_bubbles]
+    by_vals = [by for _, _, by in valid_bubbles]
+    v_xs: list[float] = []
+    h_ys: list[float] = []
+
+    for ent in msp.query("LINE"):
+        ly = ent.dxf.layer
+        s, t = ent.dxf.start, ent.dxf.end
+        mx, my = (float(s.x) + float(t.x)) * 0.5, (float(s.y) + float(t.y)) * 0.5
+        if not (x0 <= mx <= x1 and y0 <= my <= y1):
+            continue
+        dx, dy = abs(float(t.x) - float(s.x)), abs(float(t.y) - float(s.y))
+        if max(dx, dy) < min_line_len_mm:
+            continue
+        if ly not in valid_layers and _is_bubble_anchored_skip_layer(ly):
+            continue
+        if dx < 10.0 and dy >= min_line_len_mm:
+            if ly in valid_layers or any(abs(mx - bx) <= 25.0 for bx in bx_vals):
+                v_xs.append(mx)
+        elif dy < 10.0 and dx >= min_line_len_mm:
+            if ly in valid_layers or any(abs(my - by) <= 25.0 for by in by_vals):
+                h_ys.append(my)
+
+    v_clusters = _cluster_coords_with_counts(v_xs, tol_mm=50.0)
+    h_clusters = _cluster_coords_with_counts(h_ys, tol_mm=50.0)
+    v_coords = [c for c, _ in v_clusters]
+    h_coords = [c for c, _ in h_clusters]
+    v_counts = [n for _, n in v_clusters]
+    h_counts = [n for _, n in h_clusters]
+
+    v_votes: dict[int, Counter] = defaultdict(Counter)
+    h_votes: dict[int, Counter] = defaultdict(Counter)
+    for lbl, bx, by in valid_bubbles:
+        dv = min((abs(c - bx) for c in v_coords), default=math.inf)
+        dh = min((abs(c - by) for c in h_coords), default=math.inf)
+        if dv <= 150.0 and dv < dh:
+            best_v = min(range(len(v_coords)), key=lambda i: abs(v_coords[i] - bx))
+            v_votes[best_v][lbl] += 1
+        elif dh <= 150.0 and dh < dv:
+            best_h = min(range(len(h_coords)), key=lambda i: abs(h_coords[i] - by))
+            h_votes[best_h][lbl] += 1
+
+    v_candidates: dict[str, list[tuple[float, int, int]]] = defaultdict(list)
+    for idx, votes in v_votes.items():
+        if votes:
+            lbl, top_cnt = votes.most_common(1)[0]
+            v_candidates[lbl].append((round(v_coords[idx], 3), int(top_cnt), int(v_counts[idx])))
+    h_candidates: dict[str, list[tuple[float, int, int]]] = defaultdict(list)
+    for idx, votes in h_votes.items():
+        if votes:
+            lbl, top_cnt = votes.most_common(1)[0]
+            h_candidates[lbl].append((round(h_coords[idx], 3), int(top_cnt), int(h_counts[idx])))
+
+    pts_by_lbl: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    for lbl, bx, by in valid_bubbles:
+        pts_by_lbl[lbl].append((bx, by))
+    for lbl, pts in pts_by_lbl.items():
+        if lbl in v_candidates or lbl in h_candidates:
+            continue
+        vc = _best_collinear_cluster(pts, axis="v", align_tol_mm=25.0, min_span_mm=4000.0)
+        hc = _best_collinear_cluster(pts, axis="h", align_tol_mm=25.0, min_span_mm=4000.0)
+        if vc is not None and hc is None:
+            v_candidates[lbl].append((round(vc, 3), len(pts), 0))
+        elif hc is not None and vc is None:
+            h_candidates[lbl].append((round(hc, 3), len(pts), 0))
+        elif vc is not None and hc is not None:
+            v_span = max(p[1] for p in pts) - min(p[1] for p in pts)
+            h_span = max(p[0] for p in pts) - min(p[0] for p in pts)
+            if v_span >= h_span:
+                v_candidates[lbl].append((round(vc, 3), len(pts), 0))
+            else:
+                h_candidates[lbl].append((round(hc, 3), len(pts), 0))
+
+    return dict(v_candidates), dict(h_candidates), v_coords, h_coords
+
+
 def _extract_axes_in_view(doc, bbox_mm: list[float]) -> tuple[dict[str, float], dict[str, float]]:
     """
     在视图边界内提取竖向与横向主轴线字典 {label: dxf_coord_mm}。
@@ -1028,6 +1190,187 @@ def _extract_column_centroids_in_view(doc, bbox_mm: list[float]) -> list[tuple[f
         for cx, cy in _extract_all_doc_column_centroids(doc)
         if x0 <= cx <= x1 and y0 <= cy <= y1
     ]
+
+
+def extract_footing_or_column_centroids_in_view(
+    doc,
+    bbox_mm: list[float],
+) -> list[tuple[float, float]]:
+    """
+    提取无轴号基础图或局部出屋面子图内可用于纯平移投票对齐的柱心/独立基础中心点（DXF 局部毫米坐标）。
+    优先复用柱截面质心；不足 4 个时补充闭合（含首尾重合 5 点多段线）的独立基础/承台矩形质心。
+    """
+    pts = _extract_column_centroids_in_view(doc, bbox_mm)
+    if len(pts) >= 4 or doc is None:
+        return pts
+    x0, y0, x1, y1 = bbox_mm
+    extra: list[tuple[float, float]] = list(pts)
+    for ent in doc.modelspace().query("LWPOLYLINE"):
+        if _is_bubble_anchored_skip_layer(ent.dxf.layer):
+            continue
+        raw = [(float(p[0]), float(p[1])) for p in ent.get_points()]
+        is_closed = bool(ent.closed) or (
+            len(raw) >= 4 and math.hypot(raw[0][0] - raw[-1][0], raw[0][1] - raw[-1][1]) <= 10.0
+        )
+        if not is_closed:
+            continue
+        ring = raw[:-1] if (len(raw) >= 4 and math.hypot(raw[0][0] - raw[-1][0], raw[0][1] - raw[-1][1]) <= 10.0) else raw
+        if len(ring) < 4:
+            continue
+        xs = [p[0] for p in ring]
+        ys = [p[1] for p in ring]
+        minx, maxx, miny, maxy = min(xs), max(xs), min(ys), max(ys)
+        cx, cy = 0.5 * (minx + maxx), 0.5 * (miny + maxy)
+        if not (x0 <= cx <= x1 and y0 <= cy <= y1):
+            continue
+        w, h = maxx - minx, maxy - miny
+        if min(w, h) < 400.0 or max(w, h) > 15000.0:
+            continue
+        area2 = 0.0
+        for i in range(len(ring)):
+            ax, ay = ring[i]
+            bx, by = ring[(i + 1) % len(ring)]
+            area2 += ax * by - bx * ay
+        area = abs(area2) * 0.5
+        if w * h <= 0.0 or (area / (w * h)) < 0.70:
+            continue
+        if not any(math.hypot(cx - ox, cy - oy) <= 80.0 for ox, oy in extra):
+            extra.append((round(cx, 3), round(cy, 3)))
+    return extra
+
+
+def align_by_point_centroids_translation(
+    view: dict,
+    local_pts: list[tuple[float, float]],
+    ref_pts_global: list[tuple[float, float]],
+    *,
+    tol_mm: float = 15.0,
+    min_inliers: int = 4,
+    min_inlier_ratio: float = 0.0,
+    reference_frame: dict | None = None,
+    alignment_mode: str = "point_centroid_translation",
+) -> dict | None:
+    """
+    无轴号平面图（如局部基础图/出屋面详图）的纯刚体平移投票对齐（s=1, R=I, det_r=1.0）：
+    - 仅允许二维平移 `(tx, ty)`，严禁旋转、缩放与镜像反射；
+    - 要求 1-to-1 唯一配对数 >= `min_inliers` 且最大残差 <= `tol_mm`；
+    - 含次优平移簇歧义拒收（若距最优平移 > 100 mm 的独立簇票数持平，则判为随机噪声/对称歧义并返回 None）。
+    """
+    if len(local_pts) < min_inliers or len(ref_pts_global) < min_inliers:
+        return None
+    l_arr = [(float(p[0]), float(p[1])) for p in local_pts]
+    r_arr = [(float(p[0]), float(p[1])) for p in ref_pts_global]
+
+    bin_mm = max(float(tol_mm), 5.0)
+    buckets: Counter = Counter()
+    bucket_seed: dict[tuple[int, int], tuple[float, float]] = {}
+    for lx, ly in l_arr:
+        for gx, gy in r_arr:
+            dx, dy = gx - lx, gy - ly
+            bk = (int(math.floor(dx / bin_mm)), int(math.floor(dy / bin_mm)))
+            buckets[bk] += 1
+            bucket_seed.setdefault(bk, (dx, dy))
+
+    scored_buckets: list[tuple[int, tuple[int, int]]] = []
+    for bk in buckets:
+        nbr_sum = sum(
+            buckets.get((bk[0] + ox, bk[1] + oy), 0)
+            for ox in (-1, 0, 1)
+            for oy in (-1, 0, 1)
+        )
+        if nbr_sum >= min_inliers:
+            scored_buckets.append((nbr_sum, bk))
+    if not scored_buckets:
+        return None
+    scored_buckets.sort(key=lambda it: -it[0])
+
+    def _match_shift(tx: float, ty: float) -> list[tuple[float, int, int, float, float]]:
+        edges: list[tuple[float, int, int, float, float]] = []
+        for i, (lx, ly) in enumerate(l_arr):
+            px, py = lx + tx, ly + ty
+            for j, (gx, gy) in enumerate(r_arr):
+                err = math.hypot(px - gx, py - gy)
+                if err <= tol_mm:
+                    edges.append((err, i, j, gx - lx, gy - ly))
+        edges.sort(key=lambda e: (e[0], e[1], e[2]))
+        used_i: set[int] = set()
+        used_j: set[int] = set()
+        matched: list[tuple[float, int, int, float, float]] = []
+        for e in edges:
+            if e[1] in used_i or e[2] in used_j:
+                continue
+            used_i.add(e[1])
+            used_j.add(e[2])
+            matched.append(e)
+        return matched
+
+    tested_centers: list[tuple[float, float]] = []
+    distinct_peaks: list[tuple[int, float, float, float, float]] = []  # (count, -max_err, -med_err, tx, ty)
+    for _, bk in scored_buckets[:48]:
+        sx, sy = bucket_seed[bk]
+        if any(math.hypot(sx - cx, sy - cy) <= max(2.0 * tol_mm, 40.0) for cx, cy in tested_centers):
+            continue
+        tested_centers.append((sx, sy))
+        init_m = _match_shift(sx, sy)
+        if len(init_m) < min_inliers:
+            continue
+        tx = float(np.median([e[3] for e in init_m]))
+        ty = float(np.median([e[4] for e in init_m]))
+        final_m = _match_shift(tx, ty)
+        if len(final_m) < min_inliers:
+            continue
+        tx = float(np.median([e[3] for e in final_m]))
+        ty = float(np.median([e[4] for e in final_m]))
+        errs = [math.hypot(l_arr[e[1]][0] + tx - r_arr[e[2]][0], l_arr[e[1]][1] + ty - r_arr[e[2]][1]) for e in final_m]
+        max_err = max(errs)
+        if max_err > tol_mm:
+            continue
+        med_err = float(np.median(errs))
+        if not any(math.hypot(tx - p[3], ty - p[4]) <= 100.0 for p in distinct_peaks):
+            distinct_peaks.append((len(final_m), -max_err, -med_err, tx, ty))
+        else:
+            for idx_p, p in enumerate(distinct_peaks):
+                if math.hypot(tx - p[3], ty - p[4]) <= 100.0 and (len(final_m), -max_err, -med_err) > p[:3]:
+                    distinct_peaks[idx_p] = (len(final_m), -max_err, -med_err, tx, ty)
+
+    if not distinct_peaks:
+        return None
+    distinct_peaks.sort(reverse=True)
+    best_cnt, neg_max_err, neg_med_err, best_tx, best_ty = distinct_peaks[0]
+    if min_inlier_ratio > 0.0:
+        denom = max(1, min(len(l_arr), len(r_arr)))
+        if (best_cnt / denom) < min_inlier_ratio:
+            return None
+    if len(distinct_peaks) >= 2:
+        second_cnt = distinct_peaks[1][0]
+        if second_cnt >= best_cnt or (best_cnt <= 5 and second_cnt >= best_cnt - 1):
+            return None
+
+    m_list = [[1.0, 0.0, best_tx], [0.0, 1.0, best_ty], [0.0, 0.0, 1.0]]
+    max_err_mm = -neg_max_err
+    med_err_mm = -neg_med_err
+    result = {
+        "view_id": view["view_id"],
+        "storey_name": view["storey_name"],
+        "discipline": view.get("discipline", "struct"),
+        "alignment_mode": alignment_mode,
+        "det_r": 1.0,
+        "shared_axis_max_err_mm": round(max_err_mm, 3),
+        "matched_centroid_count": int(best_cnt),
+        "centroid_med_err_mm": round(med_err_mm, 3),
+        "v_axes_dxf_mm": {},
+        "h_axes_dxf_mm": {},
+        "origin_dxf_mm": [round(-best_tx, 4), round(-best_ty, 4)],
+        "transform_2d": m_list,
+        "rotation_rad": 0.0,
+        "is_mirrored": False,
+        "spacing_checks": [],
+    }
+    qc = verify_frame_alignment_p07(result, reference_frame=reference_frame, max_residual_mm=tol_mm)
+    result["p07_qc"] = qc
+    if not qc["passed"]:
+        return None
+    return result
 
 
 def _transform_column_centroids(
@@ -1734,6 +2077,14 @@ def align_floor_view(doc, view: dict, spec: dict, reference_frame: dict | None =
         reference_frame: 可选的首层参考对齐帧（当本层缺部分基准轴时用于同名轴对齐）。
     """
     v_cands, h_cands, v_raw_coords, h_raw_coords = _extract_axes_and_raw_grid_in_view(doc, view["bbox_mm"])
+    if len(v_cands) < 2 or len(h_cands) < 2:
+        bv_cands, bh_cands, bv_raw, bh_raw = _extract_bubble_anchored_axes_in_view(doc, view["bbox_mm"])
+        if len(bv_cands) > len(v_cands):
+            v_cands = bv_cands
+            v_raw_coords = bv_raw
+        if len(bh_cands) > len(h_cands):
+            h_cands = bh_cands
+            h_raw_coords = bh_raw
     eff_spacings = _build_effective_spacings(spec, reference_frame)
     v_axes = filter_axes_by_span_sequence(v_cands, eff_spacings, scale_mm_per_unit=1.0, tol_mm=ALIGNMENT_MAX_RESIDUAL_MM)
     h_axes = filter_axes_by_span_sequence(h_cands, eff_spacings, scale_mm_per_unit=1.0, tol_mm=ALIGNMENT_MAX_RESIDUAL_MM)

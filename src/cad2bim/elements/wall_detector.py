@@ -18,6 +18,7 @@ import math
 import re
 
 from shapely.geometry import LineString, Polygon
+from shapely.ops import unary_union
 from shapely.strtree import STRtree
 
 from cad2bim.geo.grid_aligner import apply_transform_2d
@@ -183,6 +184,150 @@ def _extract_wall_segments_global(doc, view: dict, frame: dict) -> list[dict]:
     return segs
 
 
+def _merge_1d_intervals_cov(intervals: list[tuple[float, float]], a: float, b: float) -> float:
+    """计算一维区间 `[a, b]` 被若干已消费子区间覆盖的比例（0.0..1.0）。"""
+    span = b - a
+    if span <= 1e-6 or not intervals:
+        return 0.0
+    clipped: list[tuple[float, float]] = []
+    for s0, s1 in intervals:
+        c0 = max(a, s0)
+        c1 = min(b, s1)
+        if c1 > c0 + 1e-6:
+            clipped.append((c0, c1))
+    if not clipped:
+        return 0.0
+    clipped.sort()
+    merged_len = 0.0
+    cur0, cur1 = clipped[0]
+    for c0, c1 in clipped[1:]:
+        if c0 <= cur1:
+            cur1 = max(cur1, c1)
+        else:
+            merged_len += cur1 - cur0
+            cur0, cur1 = c0, c1
+    merged_len += cur1 - cur0
+    return min(1.0, merged_len / span)
+
+
+def _find_step_ladder_seg_indices(
+    segs: list[dict],
+    *,
+    min_lines: int = 4,
+    min_len_mm: float = 600.0,
+    max_len_mm: float = 4500.0,
+    min_pitch_mm: float = 220.0,
+    max_pitch_mm: float = 350.0,
+    pitch_tol_mm: float = 15.0,
+) -> set[int]:
+    """
+    通用识别误绘在 WALL 图层上的等距平行踏步/台阶线梯级（>= 4 根等长平行线，
+    法向间距均匀落在 220..350 mm 且沿线重叠 >= 80%），防止把室外台阶踏步配成连排实心墙。
+    """
+    cand_items: list[dict] = []
+    for idx, s in enumerate(segs):
+        (x1, y1), (x2, y2) = s["seg_mm"]
+        dx, dy = x2 - x1, y2 - y1
+        ln = math.hypot(dx, dy)
+        if not (min_len_mm <= ln <= max_len_mm):
+            continue
+        ux, uy = dx / ln, dy / ln
+        if ux < -1e-6 or (abs(ux) <= 1e-6 and uy < 0.0):
+            ux, uy = -ux, -uy
+        nx, ny = -uy, ux
+        s0 = min(x1 * ux + y1 * uy, x2 * ux + y2 * uy)
+        s1 = max(x1 * ux + y1 * uy, x2 * ux + y2 * uy)
+        off = 0.5 * ((x1 + x2) * nx + (y1 + y2) * ny)
+        cand_items.append({
+            "idx": idx, "ux": ux, "uy": uy, "s0": s0, "s1": s1, "len": ln, "off": off,
+        })
+
+    if len(cand_items) < min_lines:
+        return set()
+
+    # 按方向 + 沿线投影高度重合聚类
+    cos_tol = math.cos(math.radians(1.0))
+    clusters: list[list[dict]] = []
+    for it in cand_items:
+        placed = False
+        for cl in clusters:
+            rep = cl[0]
+            if abs(it["ux"] * rep["ux"] + it["uy"] * rep["uy"]) < cos_tol:
+                continue
+            ov = min(it["s1"], rep["s1"]) - max(it["s0"], rep["s0"])
+            if ov < 0.80 * min(it["len"], rep["len"]):
+                continue
+            if max(it["len"], rep["len"]) / max(min(it["len"], rep["len"]), 1.0) > 1.25:
+                continue
+            cl.append(it)
+            placed = True
+            break
+        if not placed:
+            clusters.append([it])
+
+    ladder_indices: set[int] = set()
+    for cl in clusters:
+        if len(cl) < min_lines:
+            continue
+        cl.sort(key=lambda x: x["off"])
+        # 合并近乎重合的重复线（< 10 mm）为同一法向位置桶
+        buckets: list[tuple[float, list[int]]] = []
+        for it in cl:
+            if buckets and abs(it["off"] - buckets[-1][0]) < 10.0:
+                buckets[-1][1].append(it["idx"])
+            else:
+                buckets.append((it["off"], [it["idx"]]))
+        if len(buckets) < min_lines:
+            continue
+        # 查找连续 >= min_lines 根且间距均匀落在 [min_pitch_mm, max_pitch_mm] 的序列
+        n_b = len(buckets)
+        k = 0
+        while k < n_b - 1:
+            gaps: list[float] = []
+            run_end = k
+            while run_end < n_b - 1:
+                g = buckets[run_end + 1][0] - buckets[run_end][0]
+                if not (min_pitch_mm <= g <= max_pitch_mm):
+                    break
+                if gaps and (max(max(gaps), g) - min(min(gaps), g)) > pitch_tol_mm:
+                    break
+                gaps.append(g)
+                run_end += 1
+            if (run_end - k + 1) >= min_lines:
+                for b_i in range(k, run_end + 1):
+                    ladder_indices.update(buckets[b_i][1])
+                k = run_end + 1
+            else:
+                k += 1
+    return ladder_indices
+
+
+def _segment_pair_side_and_span(
+    seg_a: tuple[tuple[float, float], tuple[float, float]],
+    seg_b: tuple[tuple[float, float], tuple[float, float]],
+) -> tuple[int, float, float, int, float, float]:
+    """计算线段对 `(seg_a, seg_b)` 各自朝向另一侧的法向符号 (+1/-1) 与重叠区间 `[t0, t1]`。"""
+    (ax1, ay1), (ax2, ay2) = seg_a
+    (bx1, by1), (bx2, by2) = seg_b
+    la = math.hypot(ax2 - ax1, ay2 - ay1)
+    lb = math.hypot(bx2 - bx1, by2 - by1)
+    uxa, uya = (ax2 - ax1) / max(la, 1e-9), (ay2 - ay1) / max(la, 1e-9)
+    uxb, uyb = (bx2 - bx1) / max(lb, 1e-9), (by2 - by1) / max(lb, 1e-9)
+    bmx, bmy = 0.5 * (bx1 + bx2), 0.5 * (by1 + by2)
+    amx, amy = 0.5 * (ax1 + ax2), 0.5 * (ay1 + ay2)
+    da = -(bmx - ax1) * uya + (bmy - ay1) * uxa
+    db = -(amx - bx1) * uyb + (amy - by1) * uxb
+    side_a = 1 if da >= 0.0 else -1
+    side_b = 1 if db >= 0.0 else -1
+    ta1 = (bx1 - ax1) * uxa + (by1 - ay1) * uya
+    ta2 = (bx2 - ax1) * uxa + (by2 - ay1) * uya
+    ta0, ta_end = max(0.0, min(ta1, ta2)), min(la, max(ta1, ta2))
+    tb1 = (ax1 - bx1) * uxb + (ay1 - by1) * uyb
+    tb2 = (ax2 - bx1) * uxb + (ay2 - by1) * uyb
+    tb0, tb_end = max(0.0, min(tb1, tb2)), min(lb, max(tb1, tb2))
+    return side_a, ta0, ta_end, side_b, tb0, tb_end
+
+
 def detect_walls_in_view(
     doc,
     view: dict,
@@ -203,6 +348,9 @@ def detect_walls_in_view(
     if len(segs) < 2:
         return [], segs
 
+    # 预过滤误绘在 WALL 图层上的 >=4 根等距平行台阶踏步梯级
+    ladder_indices = _find_step_ladder_seg_indices(segs)
+
     # 用 STRtree 空间索引召回邻近线段对
     geoms = [s["geom"] for s in segs]
     tree = STRtree(geoms)
@@ -210,10 +358,12 @@ def detect_walls_in_view(
     search_dist = max_thick_mm + 20.0
 
     for i, sa in enumerate(segs):
+        if i in ladder_indices:
+            continue
         nearby = tree.query(sa["geom"].buffer(search_dist))
         for j in nearby:
             j = int(j)
-            if j <= i:
+            if j <= i or j in ladder_indices:
                 continue
             sb = segs[j]
             res = pair_wall_edges(
@@ -229,7 +379,16 @@ def detect_walls_in_view(
             poly = Polygon(res["profile_mm"])
             if not poly.is_valid or poly.area < 1000.0:
                 continue
+            side_i, ta0, ta1, side_j, tb0, tb1 = _segment_pair_side_and_span(sa["seg_mm"], sb["seg_mm"])
             candidates.append({
+                "i": i,
+                "j": j,
+                "side_i": side_i,
+                "ta0": ta0,
+                "ta1": ta1,
+                "side_j": side_j,
+                "tb0": tb0,
+                "tb1": tb1,
                 "res": res,
                 "poly": poly,
                 "handles": [sa["handle"], sb["handle"]],
@@ -244,12 +403,21 @@ def detect_walls_in_view(
     pending_polys: list[Polygon] = []
     acc_tree = None
     rebuild_batch = 50
+    used_sides: dict[int, dict[int, list[tuple[float, float]]]] = defaultdict(lambda: {1: [], -1: []})
 
     for cand in candidates:
         poly: Polygon = cand["poly"]
         skip = False
 
-        if acc_tree is not None:
+        # 空腔反演拦截：若两侧线段在各自重叠区间均已被反侧已接受墙体消耗（>=60%），
+        # 说明两线夹持的空间必为管井/排气道/伸缩缝/凹槽等空气空腔，严禁填成实心假墙！
+        ci, cj = cand["i"], cand["j"]
+        opp_i = _merge_1d_intervals_cov(used_sides[ci][-cand["side_i"]], cand["ta0"], cand["ta1"])
+        opp_j = _merge_1d_intervals_cov(used_sides[cj][-cand["side_j"]], cand["tb0"], cand["tb1"])
+        if opp_i >= 0.60 and opp_j >= 0.60:
+            skip = True
+
+        if not skip and acc_tree is not None:
             for hi in acc_tree.query(poly):
                 other = indexed_polys[int(hi)]
                 if poly.intersects(other):
@@ -270,6 +438,9 @@ def detect_walls_in_view(
 
         if skip:
             continue
+
+        used_sides[ci][cand["side_i"]].append((cand["ta0"], cand["ta1"]))
+        used_sides[cj][cand["side_j"]].append((cand["tb0"], cand["tb1"]))
 
         pending_polys.append(poly)
         if len(pending_polys) >= rebuild_batch:
@@ -1045,3 +1216,770 @@ def fuse_arch_and_struct_walls(
             fused.append(supp)
 
     return fused
+
+
+def _wall_polygon_and_endpoints(wall: dict) -> tuple[Polygon | None, tuple[float, float] | None, tuple[float, float] | None, float]:
+    prof = wall.get("profile_mm") or []
+    poly: Polygon | None = None
+    if len(prof) >= 3:
+        try:
+            pg = Polygon(prof)
+            if not pg.is_valid:
+                pg = pg.buffer(0)
+            if pg.geom_type == "Polygon" and not pg.is_empty and pg.area > 1.0:
+                poly = pg
+        except Exception:
+            poly = None
+    cl = wall.get("centerline_mm")
+    p0: tuple[float, float] | None = None
+    p1: tuple[float, float] | None = None
+    length = float(wall.get("length_mm") or 0.0)
+    if cl and len(cl) >= 2:
+        p0 = (float(cl[0][0]), float(cl[0][1]))
+        p1 = (float(cl[1][0]), float(cl[1][1]))
+        if length <= 0.0:
+            length = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+    elif poly is not None:
+        mrr = poly.minimum_rotated_rectangle
+        cs = list(mrr.exterior.coords)
+        if len(cs) >= 5:
+            e1 = math.hypot(cs[1][0] - cs[0][0], cs[1][1] - cs[0][1])
+            e2 = math.hypot(cs[2][0] - cs[1][0], cs[2][1] - cs[1][1])
+            if e1 >= e2:
+                p0 = (0.5 * (cs[0][0] + cs[3][0]), 0.5 * (cs[0][1] + cs[3][1]))
+                p1 = (0.5 * (cs[1][0] + cs[2][0]), 0.5 * (cs[1][1] + cs[2][1]))
+                length = e1
+            else:
+                p0 = (0.5 * (cs[0][0] + cs[1][0]), 0.5 * (cs[0][1] + cs[1][1]))
+                p1 = (0.5 * (cs[2][0] + cs[3][0]), 0.5 * (cs[2][1] + cs[3][1]))
+                length = e2
+    return poly, p0, p1, length
+
+
+def split_rf_walls_parapet_vs_penthouse(
+    rf_walls: list[dict],
+    rf_z_mm: float,
+    *,
+    rf_openings: list[dict] | None = None,
+    rf_columns: list[dict] | None = None,
+    overhead_slabs: list[dict] | None = None,
+    overhead_beams: list[dict] | None = None,
+    parapet_h_mm: float = 1100.0,
+    default_penthouse_h_mm: float = 3000.0,
+    min_penthouse_clearance_mm: float = 1500.0,
+) -> tuple[list[dict], list[dict]]:
+    """
+    区分屋顶层（RF）女儿墙与出屋面楼梯间/机房/电梯机房通高墙（零题号硬编码）：
+    - 满足以下任一证据的墙判定为出屋面通高墙（penthouse）：
+      1. 位于高于 `rf_z + min_penthouse_clearance_mm` 的平顶/出屋面机房盖板或高标高梁簇下方（重叠比 ≥ 0.35）；
+      2. 自身挂载屋面门/窗洞口（按 `host_id` 或 2D 距离 ≤ 250 mm）；
+      3. 长度 ≤ 15 m 且邻近 ≥ 2 根高于净空阈值的屋顶柱（或同时存在高标高梁板）；
+      4. 长度 ≤ 12 m 且两端均与已判定通高墙端点/柱网贴合（≤ 500 mm）的围合补全短墙。
+    - 其余外圈暴露无盖板无洞口墙体保留为女儿墙（`rf_z .. rf_z + parapet_h_mm`，`source_type="roof_parapet_wall"`）。
+    - 返回 `(parapet_walls, penthouse_walls)`。
+    """
+    if not rf_walls:
+        return [], []
+
+    rf_z = float(rf_z_mm)
+    min_top_z = rf_z + float(min_penthouse_clearance_mm)
+
+    # 1. 收集高于净空阈值的出屋面盖板与高标高梁（跳过坡屋面三角片以免误抬女儿墙）
+    slab_zones: list[tuple[Polygon, float, str]] = []
+    for sl in overhead_slabs or ():
+        s_prov = sl.get("provenance") or {}
+        s_src = str(s_prov.get("source_type") or "")
+        if sl.get("ifc_class") == "IfcRoof" and s_src != "penthouse_high_beam_roof":
+            continue
+        zt = sl.get("z_top_mm")
+        zb = sl.get("z_bottom_mm")
+        if zt is None or float(zt) <= min_top_z:
+            continue
+        prof = sl.get("profile_mm") or []
+        if len(prof) < 3:
+            continue
+        try:
+            sp = Polygon(prof)
+            if not sp.is_valid:
+                sp = sp.buffer(0)
+            if sp.is_empty or sp.area <= 1.0:
+                continue
+            target_z = float(zb) if (zb is not None and float(zb) > min_top_z) else float(zt)
+            slab_zones.append((sp.buffer(600.0, join_style=2), target_z, str(sl.get("element_id") or "")))
+        except Exception:
+            continue
+
+    beam_zones: list[tuple[Polygon, float, str]] = []
+    for bm in overhead_beams or ():
+        zt = bm.get("z_top_mm")
+        if zt is None or float(zt) <= min_top_z:
+            continue
+        prof = bm.get("profile_mm") or []
+        if len(prof) < 3:
+            continue
+        try:
+            bp = Polygon(prof)
+            if not bp.is_valid:
+                bp = bp.buffer(0)
+            if bp.is_empty or bp.area <= 1.0:
+                continue
+            beam_zones.append((bp.buffer(600.0, join_style=2), float(zt), str(bm.get("element_id") or "")))
+        except Exception:
+            continue
+
+    # 2. 预处理门窗洞口与屋顶柱（仅高于净空阈值的柱可独立触发通高判定）
+    op_infos: list[tuple[dict, Polygon | None, float]] = []
+    for op in rf_openings or ():
+        op_prof = op.get("profile_mm") or []
+        op_pg = None
+        if len(op_prof) >= 3:
+            try:
+                pg = Polygon(op_prof)
+                if not pg.is_valid:
+                    pg = pg.buffer(0)
+                if not pg.is_empty:
+                    op_pg = pg
+            except Exception:
+                op_pg = None
+        op_zt = float(op.get("z_top_mm") if op.get("z_top_mm") is not None else (rf_z + 2100.0))
+        op_infos.append((op, op_pg, op_zt))
+
+    tall_col_polys: list[Polygon] = []
+    for col in rf_columns or ():
+        czt = col.get("z_top_mm")
+        if czt is None or float(czt) <= min_top_z:
+            continue
+        cprof = col.get("profile_mm") or []
+        if len(cprof) < 3:
+            continue
+        try:
+            cp = Polygon(cprof)
+            if not cp.is_valid:
+                cp = cp.buffer(0)
+            if not cp.is_empty:
+                tall_col_polys.append(cp)
+        except Exception:
+            continue
+
+    wall_infos: list[dict] = []
+    for raw_w in rf_walls:
+        w = copy.deepcopy(raw_w)
+        poly, p0, p1, length = _wall_polygon_and_endpoints(w)
+        wall_infos.append({
+            "wall": w,
+            "eid": str(w.get("element_id") or ""),
+            "poly": poly,
+            "p0": p0,
+            "p1": p1,
+            "length": length,
+            "is_penthouse": False,
+            "target_z": None,
+            "z_source": None,
+            "max_op_head_z": None,
+            "reasons": [],
+        })
+
+    # 3. 初始判定：高标高盖板/梁、门窗宿主、高柱簇
+    for info in wall_infos:
+        poly = info["poly"]
+        if poly is None or poly.area <= 1.0:
+            continue
+        # 3a. 盖板匹配（按最大重叠面积选主盖板）
+        best_slab: tuple[float, float, str] | None = None
+        for sp_buf, sz, sid_ref in slab_zones:
+            if poly.intersects(sp_buf):
+                inter_a = poly.intersection(sp_buf).area
+                if inter_a / poly.area >= 0.35:
+                    if best_slab is None or inter_a > best_slab[0]:
+                        best_slab = (inter_a, sz, sid_ref)
+        if best_slab is not None:
+            info["is_penthouse"] = True
+            info["target_z"] = best_slab[1]
+            info["z_source"] = f"overhead_slab:{best_slab[2]}" if best_slab[2] else "overhead_slab"
+            info["reasons"].append("overhead_slab")
+
+        # 3b. 高标高梁簇匹配（仅当无盖板匹配或梁顶更匹配时提供标高）
+        if beam_zones:
+            hit_beams: list[tuple[float, float]] = []
+            tot_inter_area = 0.0
+            for bp_buf, bz, _bid in beam_zones:
+                if poly.intersects(bp_buf):
+                    ia = poly.intersection(bp_buf).area
+                    if ia > 100.0:
+                        hit_beams.append((ia, bz))
+                        tot_inter_area += ia
+            if tot_inter_area / poly.area >= 0.35:
+                info["is_penthouse"] = True
+                if info["target_z"] is None:
+                    best_bz = max(bz for _, bz in hit_beams)
+                    info["target_z"] = best_bz
+                    info["z_source"] = "overhead_high_beam"
+                info["reasons"].append("overhead_beam")
+
+        # 3c. 门窗洞口宿主检查
+        eid = info["eid"]
+        max_head = None
+        for op, op_pg, op_zt in op_infos:
+            hosted = (eid and str(op.get("host_id") or "") == eid)
+            if not hosted and op_pg is not None:
+                hosted = poly.distance(op_pg) <= 250.0
+            if hosted:
+                max_head = op_zt if max_head is None else max(max_head, op_zt)
+        if max_head is not None:
+            info["is_penthouse"] = True
+            info["max_op_head_z"] = max_head
+            info["reasons"].append("hosted_opening")
+
+        # 3d. 高标高屋顶柱簇支撑检查（限短墙 <= 15m，防长女儿墙误判）
+        if not info["is_penthouse"] and info["length"] <= 15000.0 and len(tall_col_polys) >= 2:
+            near_cols = sum(1 for cp in tall_col_polys if poly.distance(cp) <= 500.0)
+            if near_cols >= 2:
+                info["is_penthouse"] = True
+                info["reasons"].append("penthouse_column_cluster")
+
+    # 4. 短围合补全（最多 3 轮：两端均贴合已判定通高墙且长度 <= 12m 的墙体并入机房围合）
+    for _ in range(3):
+        ph_polys = [it["poly"] for it in wall_infos if it["is_penthouse"] and it["poly"] is not None]
+        if not ph_polys:
+            break
+        changed = False
+        for info in wall_infos:
+            if info["is_penthouse"] or info["length"] > 12000.0:
+                continue
+            p0, p1 = info["p0"], info["p1"]
+            if p0 is None or p1 is None:
+                continue
+            pt0, pt1 = Polygon([(p0[0] - 5, p0[1] - 5), (p0[0] + 5, p0[1] - 5), (p0[0] + 5, p0[1] + 5), (p0[0] - 5, p0[1] + 5)]), Polygon([(p1[0] - 5, p1[1] - 5), (p1[0] + 5, p1[1] - 5), (p1[0] + 5, p1[1] + 5), (p1[0] - 5, p1[1] + 5)])
+            near0 = any(pp.distance(pt0) <= 500.0 for pp in ph_polys)
+            near1 = any(pp.distance(pt1) <= 500.0 for pp in ph_polys)
+            if near0 and near1:
+                info["is_penthouse"] = True
+                info["reasons"].append("penthouse_enclosure_completion")
+                # 继承最近已判定有标高通高墙的顶标高
+                ref_zs = [
+                    (it["poly"].distance(info["poly"]), it["target_z"], it["z_source"])
+                    for it in wall_infos
+                    if it["is_penthouse"] and it["target_z"] is not None and it["poly"] is not None and info["poly"] is not None
+                ]
+                if ref_zs:
+                    ref_zs.sort(key=lambda x: x[0])
+                    if ref_zs[0][0] <= 1000.0:
+                        info["target_z"] = ref_zs[0][1]
+                        info["z_source"] = ref_zs[0][2]
+                changed = True
+        if not changed:
+            break
+
+    # 5. 输出两类墙体并设定精确标高与诚实溯源
+    parapet_walls: list[dict] = []
+    penthouse_walls: list[dict] = []
+    for info in wall_infos:
+        w = info["wall"]
+        prov = w.setdefault("provenance", {})
+        w["z_bottom_mm"] = round(rf_z, 2)
+        if info["is_penthouse"]:
+            if info["target_z"] is not None:
+                zt_final = max(rf_z + float(parapet_h_mm) + 100.0, float(info["target_z"]))
+                if info["max_op_head_z"] is not None and zt_final < info["max_op_head_z"] + 100.0:
+                    zt_final = max(zt_final, float(info["max_op_head_z"]) + 100.0)
+                prov["penthouse_z_source"] = info["z_source"]
+            else:
+                base_top = rf_z + float(default_penthouse_h_mm)
+                if info["max_op_head_z"] is not None:
+                    base_top = max(base_top, float(info["max_op_head_z"]) + 300.0)
+                zt_final = base_top
+                fb = list(w.get("fallback_reasons") or [])
+                if "penthouse_height_default_fallback" not in fb:
+                    fb.append("penthouse_height_default_fallback")
+                w["fallback_reasons"] = fb
+                prov["fallback_reasons"] = list(fb)
+            w["z_top_mm"] = round(zt_final, 2)
+            prov["source_type"] = "computed_double_line"
+            prov["rf_wall_role"] = "penthouse"
+            prov["penthouse_reasons"] = list(dict.fromkeys(info["reasons"]))
+            penthouse_walls.append(w)
+        else:
+            w["z_top_mm"] = round(rf_z + float(parapet_h_mm), 2)
+            prov["source_type"] = "roof_parapet_wall"
+            prov["rf_wall_role"] = "parapet"
+            parapet_walls.append(w)
+
+    return parapet_walls, penthouse_walls
+
+
+_RF_NON_PARAPET_LAYER_TOKENS = (
+    "DIM", "AXIS", "GRID", "TITLE", "TEXT", "SYMB", "HATCH", "HATH", "PATT",
+    "STAIR", "STRS", "ANNO", "LEAD", "REVS", "CLUD", "DRNG", "PRHT",
+    "图框", "尺寸", "面积", "绿化", "分水", "扶手", "标注", "文字", "排水", "坡度",
+)
+
+
+def _is_rf_parapet_candidate_layer(layer_name: str) -> bool:
+    decoded = decode_dxf_escapes(layer_name or "")
+    u = decoded.upper()
+    if any(tok in u or tok in decoded for tok in _RF_NON_PARAPET_LAYER_TOKENS):
+        return False
+    return True
+
+
+def refine_and_recover_rf_parapet_walls(
+    doc,
+    rf_view: dict,
+    rf_frame: dict,
+    rf_walls: list[dict],
+    below_walls: list[dict],
+    z_bottom_mm: float,
+    z_top_mm: float,
+    *,
+    storey_name: str = "屋顶层",
+    below_openings: list[dict] | None = None,
+    below_curtains: list[dict] | None = None,
+    below_columns: list[dict] | None = None,
+    roof_slabs: list[dict] | None = None,
+) -> list[dict]:
+    """
+    图层无关的屋面女儿墙纠偏与外圈恢复（零题号硬编码）：
+    1. 过滤悬挑在顶层主体墙外侧的薄挑檐/滴水双线（thickness <= 105 mm 且距下层墙体 > 200 mm）；
+    2. 跨非标注图层（含 WALL / 0 / W-屋顶 / ROOF / WINDOW 等）沿顶层下层建筑外围护（墙+外窗/幕墙+边柱）
+       外边界同轴投影恢复被遗漏的外圈女儿墙（严禁恢复建筑内部隔墙/变形缝线），并对 260..330 mm
+       屋面压顶双线按长度加权主墙厚同轴归正至正下方外墙真实墙厚；
+    3. 剔除无下层厚墙支撑、且紧贴新旧 160..260 mm 女儿墙内侧平行排列的 350..420 mm 假天沟墙。
+    """
+    if not below_walls:
+        return list(rf_walls)
+
+    # 1. 构建下层墙体与外立面洞口/幕墙几何及外边界带
+    below_frames: list[dict] = []
+    below_polys: list[Polygon] = []
+    below_enc_polys: list[Polygon] = []
+    for bw in below_walls:
+        poly, p0, p1, ln = _wall_polygon_and_endpoints(bw)
+        th = float(bw.get("thickness_mm") or 0.0)
+        if poly is None or p0 is None or p1 is None or ln < 200.0 or th < 100.0:
+            continue
+        ux, uy = (p1[0] - p0[0]) / max(ln, 1e-9), (p1[1] - p0[1]) / max(ln, 1e-9)
+        if ux < -1e-6 or (abs(ux) <= 1e-6 and uy < 0.0):
+            ux, uy = -ux, -uy
+        nx, ny = -uy, ux
+        s0 = min(p0[0] * ux + p0[1] * uy, p1[0] * ux + p1[1] * uy)
+        s1 = max(p0[0] * ux + p0[1] * uy, p1[0] * ux + p1[1] * uy)
+        off = 0.5 * ((p0[0] + p1[0]) * nx + (p0[1] + p1[1]) * ny)
+        below_frames.append({
+            "ux": ux, "uy": uy, "nx": nx, "ny": ny, "off": off,
+            "s0": s0, "s1": s1, "len": s1 - s0, "thick": th, "poly": poly, "is_wall": True,
+        })
+        below_polys.append(poly)
+        below_enc_polys.append(poly)
+
+    if not below_frames:
+        return list(rf_walls)
+
+    for el in list(below_openings or ()) + list(below_curtains or ()):
+        prof = el.get("void_profile_mm") or el.get("profile_mm")
+        ep: Polygon | None = None
+        if prof and len(prof) >= 3:
+            try:
+                cand_p = Polygon(prof)
+                if not cand_p.is_valid:
+                    cand_p = cand_p.buffer(0)
+                if not cand_p.is_empty and cand_p.area > 0.0:
+                    ep = cand_p
+            except Exception:
+                ep = None
+        c_xy = el.get("center_mm")
+        w_mm = float(el.get("width_mm") or 0.0)
+        ang = el.get("angle_rad")
+        if c_xy and len(c_xy) == 2 and w_mm >= 300.0 and ang is not None:
+            ux, uy = math.cos(float(ang)), math.sin(float(ang))
+            if ux < -1e-6 or (abs(ux) <= 1e-6 and uy < 0.0):
+                ux, uy = -ux, -uy
+            nx, ny = -uy, ux
+            sc = float(c_xy[0]) * ux + float(c_xy[1]) * uy
+            off = float(c_xy[0]) * nx + float(c_xy[1]) * ny
+            ht = float(el.get("host_thickness_mm") or el.get("thickness_mm") or 0.0)
+            below_frames.append({
+                "ux": ux, "uy": uy, "nx": nx, "ny": ny, "off": off,
+                "s0": sc - 0.5 * w_mm, "s1": sc + 0.5 * w_mm, "len": w_mm,
+                "thick": ht, "poly": ep, "is_wall": False,
+            })
+        elif ep is not None:
+            poly, p0, p1, ln = _wall_polygon_and_endpoints(el)
+            if p0 is not None and p1 is not None and ln >= 300.0:
+                ux, uy = (p1[0] - p0[0]) / max(ln, 1e-9), (p1[1] - p0[1]) / max(ln, 1e-9)
+                if ux < -1e-6 or (abs(ux) <= 1e-6 and uy < 0.0):
+                    ux, uy = -ux, -uy
+                nx, ny = -uy, ux
+                s0 = min(p0[0] * ux + p0[1] * uy, p1[0] * ux + p1[1] * uy)
+                s1 = max(p0[0] * ux + p0[1] * uy, p1[0] * ux + p1[1] * uy)
+                off = 0.5 * ((p0[0] + p1[0]) * nx + (p0[1] + p1[1]) * ny)
+                below_frames.append({
+                    "ux": ux, "uy": uy, "nx": nx, "ny": ny, "off": off,
+                    "s0": s0, "s1": s1, "len": s1 - s0, "thick": 0.0, "poly": ep, "is_wall": False,
+                })
+        if ep is not None:
+            below_enc_polys.append(ep)
+
+    for col in below_columns or ():
+        prof = col.get("profile_mm")
+        if prof and len(prof) >= 3:
+            try:
+                cp = Polygon(prof)
+                if not cp.is_valid:
+                    cp = cp.buffer(0)
+                if not cp.is_empty and cp.area > 0.0:
+                    below_enc_polys.append(cp)
+            except Exception:
+                continue
+
+    below_wall_union_buf = unary_union(below_polys).buffer(200.0)
+
+    # 提取主屋面板（z_top >= z_bottom_mm - 350 且面积 >= 80 m²）的外轮廓边，覆盖外廊式屋面边沿及退台高低屋面交界边
+    roof_slab_perim_bands: list[Polygon] = []
+    for rsl in roof_slabs or ():
+        if rsl.get("ifc_class") in ("IfcRoof", "IfcFooting"):
+            continue
+        rzt = rsl.get("z_top_mm")
+        rprof = rsl.get("profile_mm")
+        if rzt is None or float(rzt) < float(z_bottom_mm) - 350.0 or not rprof or len(rprof) < 3:
+            continue
+        try:
+            rsp = Polygon(rprof)
+            if not rsp.is_valid:
+                rsp = rsp.buffer(0)
+            if rsp.is_empty or rsp.area < 80_000_000.0:
+                continue
+        except Exception:
+            continue
+        roof_slab_perim_bands.append(rsp.exterior.buffer(550.0))
+        rcoords = list(rsp.exterior.coords)
+        for k in range(len(rcoords) - 1):
+            ax, ay = float(rcoords[k][0]), float(rcoords[k][1])
+            bx, by = float(rcoords[k + 1][0]), float(rcoords[k + 1][1])
+            rln = math.hypot(bx - ax, by - ay)
+            if rln < 800.0:
+                continue
+            rux, ruy = (bx - ax) / rln, (by - ay) / rln
+            if rux < -1e-6 or (abs(rux) <= 1e-6 and ruy < 0.0):
+                rux, ruy = -rux, -ruy
+            rnx, rny = -ruy, rux
+            rs0 = min(ax * rux + ay * ruy, bx * rux + by * ruy)
+            rs1 = max(ax * rux + ay * ruy, bx * rux + by * ruy)
+            roff = 0.5 * ((ax + bx) * rnx + (ay + by) * rny)
+            below_frames.append({
+                "ux": rux, "uy": ruy, "nx": rnx, "ny": rny, "off": roff,
+                "s0": rs0, "s1": rs1, "len": rs1 - rs0, "thick": 0.0,
+                "poly": None, "is_wall": False, "is_slab_edge": True,
+            })
+
+    # 构造下层主体外围护外轮廓边界带（±550 mm），确保女儿墙仅在外围护或退台屋面轮廓恢复，绝不把建筑内部隔墙/变形缝线误建为女儿墙
+    below_perimeter_band = None
+    try:
+        enc_closed = unary_union([p.buffer(1500.0, join_style=2) for p in below_enc_polys])
+        if not enc_closed.is_empty:
+            enc_parts = list(enc_closed.geoms) if enc_closed.geom_type == "MultiPolygon" else [enc_closed]
+            filled_parts = []
+            for g in enc_parts:
+                if g.geom_type != "Polygon" or g.is_empty:
+                    continue
+                fg = Polygon(g.exterior).buffer(-1500.0, join_style=2)
+                if not fg.is_empty and fg.area >= 5_000_000.0:
+                    filled_parts.append(fg)
+            if filled_parts:
+                below_env = unary_union(filled_parts)
+                if not below_env.is_empty:
+                    band_parts = [below_env.boundary.buffer(550.0)] + roof_slab_perim_bands
+                    below_perimeter_band = unary_union(band_parts)
+    except Exception:
+        below_perimeter_band = unary_union(roof_slab_perim_bands) if roof_slab_perim_bands else None
+
+    # 统计下层外边界主墙厚（供纯通长带形窗立面下方无足够实体墙段时的压顶归正兜底）
+    perim_wall_th_bins: dict[int, float] = defaultdict(float)
+    for bf in below_frames:
+        if not bf["is_wall"] or not (160.0 <= bf["thick"] <= 255.0):
+            continue
+        if below_perimeter_band is not None and bf["poly"] is not None:
+            if bf["poly"].intersection(below_perimeter_band).area / max(bf["poly"].area, 1.0) < 0.50:
+                continue
+        bkey = int(round(bf["thick"] / 10.0)) * 10
+        perim_wall_th_bins[bkey] += float(bf["len"])
+    dominant_perim_thick: float | None = None
+    if perim_wall_th_bins:
+        tot_pw = sum(perim_wall_th_bins.values())
+        best_bk, best_bl = max(perim_wall_th_bins.items(), key=lambda kv: kv[1])
+        if tot_pw > 0.0 and (best_bl / tot_pw) >= 0.65:
+            dominant_perim_thick = float(best_bk)
+
+    # 2. Part 3A: 剔除明显脱离下层墙体悬挑在外的 <= 105 mm 薄挑檐/泛水双线
+    kept_rf: list[dict] = []
+    kept_polys: list[Polygon] = []
+    for w in rf_walls:
+        th = float(w.get("thickness_mm") or 0.0)
+        poly, _, _, _ = _wall_polygon_and_endpoints(w)
+        if th <= 105.0 and poly is not None and not poly.intersects(below_wall_union_buf):
+            continue
+        kept_rf.append(w)
+        if poly is not None:
+            kept_polys.append(poly)
+
+    # 3. Part 3B: 在 RF 视图内抽取全部非标注图层长线段，按“同轴坐落于下层外围护顶”严门禁恢复漏检女儿墙
+    x0, y0, x1, y1 = rf_view["bbox_mm"]
+    mat = rf_frame["transform_2d"]
+    msp = doc.modelspace()
+    if rf_view.get("wrapper_block"):
+        src_ents = list(iter_filtered_entities(doc, _is_rf_parapet_candidate_layer, max_depth=3))
+    else:
+        src_ents = [ent for ent in msp if _is_rf_parapet_candidate_layer(ent.dxf.layer)]
+
+    rf_segs: list[dict] = []
+    for ent in src_ents:
+        et = ent.dxftype()
+        raw_pairs = []
+        if et == "LINE":
+            s, t = ent.dxf.start, ent.dxf.end
+            raw_pairs.append(((float(s.x), float(s.y)), (float(t.x), float(t.y))))
+        elif et == "LWPOLYLINE":
+            pts = [(float(p[0]), float(p[1])) for p in ent.get_points()]
+            for k in range(len(pts) - 1):
+                raw_pairs.append((pts[k], pts[k + 1]))
+            if ent.closed and len(pts) >= 3:
+                raw_pairs.append((pts[-1], pts[0]))
+        for pa, pb in raw_pairs:
+            mx, my = 0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])
+            if not (x0 <= mx <= x1 and y0 <= my <= y1):
+                continue
+            ga = apply_transform_2d(pa, mat)
+            gb = apply_transform_2d(pb, mat)
+            if math.hypot(gb[0] - ga[0], gb[1] - ga[1]) < 800.0:
+                continue
+            rf_segs.append({
+                "handle": get_effective_handle(ent),
+                "layer": ent.dxf.layer,
+                "seg_mm": (ga, gb),
+                "geom": LineString([ga, gb]),
+            })
+
+    recovered: list[dict] = []
+    if len(rf_segs) >= 2:
+        r_tree = STRtree([s["geom"] for s in rf_segs])
+        cand_pairs: list[dict] = []
+        for i, sa in enumerate(rf_segs):
+            for j in r_tree.query(sa["geom"].buffer(350.0)):
+                j = int(j)
+                if j <= i:
+                    continue
+                sb = rf_segs[j]
+                res = pair_wall_edges(
+                    sa["seg_mm"],
+                    sb["seg_mm"],
+                    angle_tol_deg=1.5,
+                    min_thick_mm=150.0,
+                    max_thick_mm=330.0,
+                    min_overlap_mm=1500.0,
+                )
+                if res is None:
+                    continue
+                pg = Polygon(res["profile_mm"])
+                if not pg.is_valid or pg.area < 1000.0:
+                    continue
+                side_i, ta0, ta1, side_j, tb0, tb1 = _segment_pair_side_and_span(sa["seg_mm"], sb["seg_mm"])
+                # 优先选择标准墙厚（180..250 mm），再选更长段
+                th_v = float(res["thickness_mm"])
+                th_rank = 0 if (175.0 <= th_v <= 255.0) else 1
+                cand_pairs.append({
+                    "i": i, "j": j,
+                    "side_i": side_i, "ta0": ta0, "ta1": ta1,
+                    "side_j": side_j, "tb0": tb0, "tb1": tb1,
+                    "res": res, "poly": pg, "th_rank": th_rank,
+                    "handles": [sa["handle"], sb["handle"]],
+                    "layers": sorted({sa["layer"], sb["layer"]}),
+                })
+
+        cand_pairs.sort(key=lambda c: (c["th_rank"], round(c["res"]["thickness_mm"] / 10.0), -c["res"]["overlap_length_mm"]))
+        rf_used_sides: dict[int, dict[int, list[tuple[float, float]]]] = defaultdict(lambda: {1: [], -1: []})
+        rec_polys: list[Polygon] = list(kept_polys)
+
+        for cand in cand_pairs:
+            ci, cj = cand["i"], cand["j"]
+            if (
+                _merge_1d_intervals_cov(rf_used_sides[ci][-cand["side_i"]], cand["ta0"], cand["ta1"]) >= 0.60
+                and _merge_1d_intervals_cov(rf_used_sides[cj][-cand["side_j"]], cand["tb0"], cand["tb1"]) >= 0.60
+            ):
+                continue
+
+            res = cand["res"]
+            (c0x, c0y), (c1x, c1y) = res["centerline_mm"]
+            clen = math.hypot(c1x - c0x, c1y - c0y)
+            if clen < 1500.0:
+                continue
+
+            # 外围护门禁：女儿墙必须坐落于下层外围护轮廓边界带（>=60%），严禁恢复建筑内部隔墙/变形缝线
+            if below_perimeter_band is not None:
+                cl_line = LineString([(c0x, c0y), (c1x, c1y)])
+                perim_cov = cl_line.intersection(below_perimeter_band).length / max(clen, 1.0)
+                if perim_cov < 0.60:
+                    continue
+
+            ux, uy = (c1x - c0x) / clen, (c1y - c0y) / clen
+            if ux < -1e-6 or (abs(ux) <= 1e-6 and uy < 0.0):
+                ux, uy = -ux, -uy
+            nx, ny = -uy, ux
+            cs0 = min(c0x * ux + c0y * uy, c1x * ux + c1y * uy)
+            cs1 = max(c0x * ux + c0y * uy, c1x * ux + c1y * uy)
+            coff = 0.5 * ((c0x + c1x) * nx + (c0y + c1y) * ny)
+            cth = float(res["thickness_mm"])
+
+            # 严门禁：必须与下层同轴外围护（墙+外窗/幕墙+主屋面板外边）对齐（法向偏移 <= 240 mm，沿线覆盖 >= 50%）
+            aligned_below: list[tuple[float, float, float, float, float, bool]] = []
+            for bf in below_frames:
+                if abs(ux * bf["ux"] + uy * bf["uy"]) < 0.98:
+                    continue
+                b_off = bf["off"] if (ux * bf["ux"] + uy * bf["uy"]) >= 0 else -bf["off"]
+                off_lim = 240.0 if bf.get("is_slab_edge") else 180.0
+                if abs(b_off - coff) > off_lim:
+                    continue
+                b_s0 = bf["s0"] if (ux * bf["ux"] + uy * bf["uy"]) >= 0 else -bf["s1"]
+                b_s1 = bf["s1"] if (ux * bf["ux"] + uy * bf["uy"]) >= 0 else -bf["s0"]
+                if b_s1 < cs0 - 600.0 or b_s0 > cs1 + 600.0:
+                    continue
+                ov_len = max(1.0, min(b_s1, cs1) - max(b_s0, cs0))
+                aligned_below.append((b_s0 - 600.0, b_s1 + 600.0, b_off, bf["thick"], ov_len, bool(bf["is_wall"])))
+
+            if not aligned_below:
+                continue
+            cov_below = _merge_1d_intervals_cov([(a[0], a[1]) for a in aligned_below], cs0, cs1)
+            if cov_below < 0.50:
+                continue
+
+            # 对 260..330 mm 屋面压顶双线（如 300 mm 女儿墙压顶），按下方外墙长度加权主墙厚（160..255 mm）同轴归正
+            final_cl = res["centerline_mm"]
+            final_prof = res["profile_mm"]
+            final_th = cth
+            if cth > 260.0:
+                w_bins: dict[int, list[tuple[float, float, float]]] = defaultdict(list)
+                tot_wl = 0.0
+                for _, _, boff, bth, ovl, is_w in aligned_below:
+                    if is_w and 160.0 <= bth <= 255.0:
+                        bk = int(round(bth / 10.0)) * 10
+                        w_bins[bk].append((bth, boff, ovl))
+                        tot_wl += ovl
+                snap_bt: float | None = None
+                snap_off: float | None = None
+                if w_bins and tot_wl > 0.0:
+                    best_bk, best_items = max(w_bins.items(), key=lambda kv: sum(x[2] for x in kv[1]))
+                    best_len = sum(x[2] for x in best_items)
+                    if (best_len / tot_wl) >= 0.60:
+                        snap_bt = round(sum(x[0] * x[2] for x in best_items) / best_len, 2)
+                        snap_off = sum(x[1] * x[2] for x in best_items) / best_len
+                if snap_bt is None and dominant_perim_thick is not None:
+                    # 外廊/通长窗立面无足够同轴实墙时，采用外边界主墙厚并居中或贴齐对齐轴线定位
+                    ref_offs = [(a[2], a[4]) for a in aligned_below if abs(a[2] - coff) <= 120.0]
+                    snap_bt = dominant_perim_thick
+                    snap_off = (sum(o * w for o, w in ref_offs) / sum(w for _, w in ref_offs)) if ref_offs else coff
+                if snap_bt is not None and snap_off is not None and (cth - snap_bt) >= 40.0:
+                    p0_new = [round(cs0 * ux + snap_off * nx, 2), round(cs0 * uy + snap_off * ny, 2)]
+                    p1_new = [round(cs1 * ux + snap_off * nx, 2), round(cs1 * uy + snap_off * ny, 2)]
+                    rebuilt_p = _rebuild_wall_profile_for_thickness([p0_new, p1_new], snap_bt)
+                    if rebuilt_p:
+                        final_cl = [p0_new, p1_new]
+                        final_prof = rebuilt_p
+                        final_th = snap_bt
+
+            pg_final = Polygon(final_prof)
+            if not pg_final.is_valid or pg_final.area < 1000.0:
+                continue
+
+            # 不与已有墙体（含本轮已恢复女儿墙）重迭
+            dup = False
+            for ep in rec_polys:
+                if pg_final.intersects(ep):
+                    ia = pg_final.intersection(ep).area
+                    if ia / max(min(pg_final.area, ep.area), 1.0) > 0.35:
+                        dup = True
+                        break
+            if dup:
+                continue
+
+            rf_used_sides[ci][cand["side_i"]].append((cand["ta0"], cand["ta1"]))
+            rf_used_sides[cj][cand["side_j"]].append((cand["tb0"], cand["tb1"]))
+            rec_polys.append(pg_final)
+            recovered.append({
+                "element_id": f"W-RF-REC-{len(recovered) + 1:03d}",
+                "category": "wall",
+                "ifc_class": "IfcWall",
+                "predefined_type": None,
+                "storey_id": "RF",
+                "storey_name": storey_name,
+                "geometry_type": "vertical_extrusion",
+                "profile_mm": final_prof,
+                "centerline_mm": final_cl,
+                "thickness_mm": round(final_th, 2),
+                "length_mm": round(cs1 - cs0, 2),
+                "z_bottom_mm": round(float(z_bottom_mm), 2),
+                "z_top_mm": round(float(z_top_mm), 2),
+                "host_id": None,
+                "parent_id": None,
+                "provenance": {
+                    "file": "architecture.dxf",
+                    "view_id": rf_view["view_id"],
+                    "handles": list(cand["handles"]),
+                    "layers": list(cand["layers"]),
+                    "source_type": "computed_double_line",
+                    "source_detail": "rf_perimeter_parapet_recovery",
+                },
+                "confidence": 0.75,
+                "warnings": [],
+            })
+
+    combined = kept_rf + recovered
+
+    # 4. Part 3C: 剔除屋面内侧假天沟厚墙（thickness >= 350 mm，无同厚下层墙支撑，
+    #    且紧贴已确认的 160..260 mm 屋面女儿墙平行内侧 <= 650 mm）
+    normal_rf_frames: list[tuple[float, float, float, float, float, float]] = []
+    for w in combined:
+        th = float(w.get("thickness_mm") or 0.0)
+        if not (150.0 <= th <= 265.0):
+            continue
+        _, p0, p1, ln = _wall_polygon_and_endpoints(w)
+        if p0 is None or p1 is None or ln < 1000.0:
+            continue
+        ux, uy = (p1[0] - p0[0]) / ln, (p1[1] - p0[1]) / ln
+        if ux < -1e-6 or (abs(ux) <= 1e-6 and uy < 0.0):
+            ux, uy = -ux, -uy
+        nx, ny = -uy, ux
+        s0 = min(p0[0] * ux + p0[1] * uy, p1[0] * ux + p1[1] * uy)
+        s1 = max(p0[0] * ux + p0[1] * uy, p1[0] * ux + p1[1] * uy)
+        off = 0.5 * ((p0[0] + p1[0]) * nx + (p0[1] + p1[1]) * ny)
+        normal_rf_frames.append((ux, uy, off, s0, s1, th))
+
+    final_out: list[dict] = []
+    for w in combined:
+        th = float(w.get("thickness_mm") or 0.0)
+        if th >= 350.0 and normal_rf_frames:
+            _, p0, p1, ln = _wall_polygon_and_endpoints(w)
+            if p0 is not None and p1 is not None and ln >= 1500.0:
+                ux, uy = (p1[0] - p0[0]) / ln, (p1[1] - p0[1]) / ln
+                if ux < -1e-6 or (abs(ux) <= 1e-6 and uy < 0.0):
+                    ux, uy = -ux, -uy
+                nx, ny = -uy, ux
+                s0 = min(p0[0] * ux + p0[1] * uy, p1[0] * ux + p1[1] * uy)
+                s1 = max(p0[0] * ux + p0[1] * uy, p1[0] * ux + p1[1] * uy)
+                off = 0.5 * ((p0[0] + p1[0]) * nx + (p0[1] + p1[1]) * ny)
+                # 是否下方存在同厚墙体（>= 320 mm）
+                has_thick_below = any(
+                    abs(ux * bf["ux"] + uy * bf["uy"]) >= 0.98
+                    and bf["thick"] >= 320.0
+                    and abs((bf["off"] if (ux * bf["ux"] + uy * bf["uy"]) >= 0 else -bf["off"]) - off) <= 200.0
+                    for bf in below_frames
+                )
+                if not has_thick_below:
+                    adj_parapet_spans = [
+                        (ns0, ns1)
+                        for nux, nuy, noff, ns0, ns1, _ in normal_rf_frames
+                        if abs(ux * nux + uy * nuy) >= 0.98
+                        and 100.0 <= abs((noff if (ux * nux + uy * nuy) >= 0 else -noff) - off) <= 650.0
+                    ]
+                    if _merge_1d_intervals_cov(adj_parapet_spans, s0, s1) >= 0.50:
+                        continue
+        final_out.append(w)
+
+    return final_out

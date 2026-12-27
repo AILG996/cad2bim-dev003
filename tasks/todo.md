@@ -1,6 +1,6 @@
 # 开发003（CAD2BIM）BIM 结构准确性提升 · 任务执行与验收清单（Todo Ledger）
 
-> 关联主计划：[tasks/plan.md](plan.md) ｜ 理论与文献依据：`cad2bim_dev003_literature_audit_and_structural_accuracy_plan.md`
+> 关联主计划：[tasks/plan.md](plan.md) ｜ **滚动工作记录线与完成汇报看板**：[tasks/work_log/README.md](work_log/README.md)（最新期号：[R01 · 2026-12-27](work_log/R01_20261227_建筑语义与空间约束评审及首轮落地汇报.md)） ｜ 理论与文献依据：`cad2bim_dev003_literature_audit_and_structural_accuracy_plan.md`
 > 调度铁律：**每波次最多并行 2 个子智能体**；严禁触碰 `reference.ifc`（仅 `eval` 例外）与 Codex 专属文件；每任务必过 `cad2bim-task-reviewer` 双门禁。
 
 ---

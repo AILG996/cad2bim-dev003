@@ -1613,6 +1613,46 @@ PORTAL_HTML_TEMPLATE = r"""<!doctype html>
   }
   .active-meta .path { color: var(--muted); word-break: break-all; }
 
+  .portal-review-bar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 8px; padding: 8px 12px; margin-bottom: 10px;
+    background: #fff7ed; border: 1px solid #fdba74; border-radius: 9px;
+    font-size: 12px; color: #9a3412;
+  }
+  .portal-review-bar .pr-left { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .portal-review-bar .pr-right { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .portal-review-bar .pr-chip {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700;
+    background: #fff; border: 1px solid #fb923c; color: #c2410c; cursor: pointer;
+    font-family: var(--mono);
+  }
+  .portal-review-bar .pr-chip:hover { background: #ea580c; color: #fff; }
+  .portal-review-bar .btn-orange {
+    background: #ea580c; border-color: #ea580c; color: #fff; font-weight: 700;
+  }
+  .portal-review-bar .btn-orange:hover { background: #c2410c; border-color: #c2410c; }
+  .portal-copy-modal {
+    display: none; position: fixed; inset: 0; z-index: 1000;
+    background: rgba(15, 23, 42, 0.72); align-items: center; justify-content: center; padding: 18px;
+  }
+  .portal-copy-modal.open { display: flex; }
+  .portal-copy-box {
+    width: min(760px, 95vw); background: #fff; border-radius: 12px; padding: 14px 16px;
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.35); display: flex; flex-direction: column; gap: 8px;
+  }
+  .portal-copy-box textarea {
+    width: 100%; height: 340px; font-family: var(--mono); font-size: 11px;
+    padding: 8px; border: 1px solid var(--border); border-radius: 8px; resize: vertical;
+  }
+  #portalToast {
+    display: none; position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+    z-index: 1001; background: #0f172a; color: #fff; padding: 8px 16px;
+    border-radius: 999px; font-size: 12px; font-weight: 600;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
+  }
+  #portalToast.show { display: block; }
+
   #inspector-frame {
     width: 100%; height: 780px; border: 1px solid #cbd5e1; border-radius: 10px;
     background: #0f172a; display: block;
@@ -1688,6 +1728,16 @@ PORTAL_HTML_TEMPLATE = r"""<!doctype html>
       </div>
     </div>
     <div class="case-tabs" id="caseTabs"></div>
+    <div class="portal-review-bar" id="portalReviewBar">
+      <div class="pr-left" id="portalReviewSummary">
+        <b>📍 3D 选点评价与反馈：</b>
+        <span>在下方三维窗口点「📍 选点评价」（或按 C / Alt+单击）即可在任意大概位置插针留言，这里自动汇总全部题目。</span>
+      </div>
+      <div class="pr-right">
+        <button id="btnPortalCopyAll" class="btn btn-orange" type="button">📋 一键复制全部反馈发给AI</button>
+        <button id="btnPortalExportAll" class="btn" type="button">💾 导出全部 JSON</button>
+      </div>
+    </div>
     <div class="active-meta" id="activeMeta"></div>
     <iframe id="inspector-frame" title="Three.js r180 离线三维检视器"></iframe>
   </section>
@@ -1721,6 +1771,16 @@ PORTAL_HTML_TEMPLATE = r"""<!doctype html>
 <div class="modal" id="imgModal" onclick="this.classList.remove('open')">
   <img id="modalImg" src="" alt="放大预览" />
 </div>
+<div class="portal-copy-modal" id="portalCopyModal">
+  <div class="portal-copy-box">
+    <div style="display:flex;justify-content:space-between;align-items:center">
+      <b style="font-size:14px">📋 全部题目三维反馈汇总（直接全选复制发给 AI 即可定位修改）</b>
+      <button id="btnPortalCopyClose" class="btn" type="button">关闭</button>
+    </div>
+    <textarea id="portalCopyText" readonly></textarea>
+  </div>
+</div>
+<div id="portalToast"></div>
 
 <script>
 const PORTAL = /*PORTAL_DATA*/;
@@ -1729,6 +1789,124 @@ const EVAL_CN = { wall: "墙", slab: "板/基/屋", column: "柱", beam: "梁", 
 
 let activeCaseId = PORTAL.cases[0] ? PORTAL.cases[0].case_id : null;
 let tableMode = "dual";
+const PORTAL_REVIEW_KEY = `cad2bim_portal_review_v1:${PORTAL.run_id || "latest"}`;
+const portalNotesByCase = Object.create(null);
+let portalToastTimer = null;
+
+function showPortalToast(msg) {
+  const el = document.getElementById("portalToast");
+  if (!el) return;
+  el.textContent = msg;
+  el.classList.add("show");
+  if (portalToastTimer) clearTimeout(portalToastTimer);
+  portalToastTimer = setTimeout(() => el.classList.remove("show"), 2800);
+}
+
+function loadPortalReviews() {
+  try {
+    const raw = window.localStorage.getItem(PORTAL_REVIEW_KEY);
+    if (raw) {
+      const obj = JSON.parse(raw);
+      if (obj && typeof obj === "object") {
+        for (const [cid, arr] of Object.entries(obj)) {
+          if (Array.isArray(arr)) portalNotesByCase[cid] = arr;
+        }
+      }
+    }
+    for (const c of PORTAL.cases) {
+      const k = `cad2bim_review_notes_v1:${PORTAL.run_id || "latest"}:${c.case_id}`;
+      const sub = window.localStorage.getItem(k);
+      if (sub) {
+        const arr = JSON.parse(sub);
+        if (Array.isArray(arr) && arr.length) portalNotesByCase[c.case_id] = arr;
+      }
+    }
+  } catch (_) {}
+}
+
+function persistPortalReviews() {
+  try {
+    window.localStorage.setItem(PORTAL_REVIEW_KEY, JSON.stringify(portalNotesByCase));
+  } catch (_) {}
+}
+
+function renderPortalReviewBar() {
+  const wrap = document.getElementById("portalReviewSummary");
+  if (!wrap) return;
+  let total = 0;
+  const chips = [];
+  for (const c of PORTAL.cases) {
+    const arr = portalNotesByCase[c.case_id] || [];
+    if (arr.length) {
+      total += arr.length;
+      chips.push(`<span class="pr-chip" data-cid="${esc(c.case_id)}" title="点击切到题 ${esc(c.case_id)}">题${esc(c.case_id)} (${arr.length})</span>`);
+    }
+  }
+  if (total === 0) {
+    wrap.innerHTML = `<b>📍 3D 选点评价与反馈：</b><span>在下方三维窗口点「📍 选点评价」（或按 C / Alt+单击）即可在任意大概位置插针留言，这里自动汇总全部题目。</span>`;
+  } else {
+    wrap.innerHTML = `<b>📍 已汇总 ${total} 条位置反馈：</b>${chips.join("")}`;
+    for (const ch of wrap.querySelectorAll(".pr-chip")) {
+      ch.onclick = () => selectCase(ch.dataset.cid);
+    }
+  }
+}
+
+function buildPortalMarkdownAll() {
+  const sevCn = { high: "高(必改)", medium: "中(优化)", low: "低(建议)" };
+  const lines = [
+    `# CAD2BIM 离线三维检验人工反馈汇总（批次 ${PORTAL.run_id}）`,
+    `- 导出时间：${new Date().toLocaleString("zh-CN")}`,
+    `- 批次目录：\`${PORTAL.resolved_out_root || ""}\``,
+    "",
+  ];
+  let total = 0;
+  for (const c of PORTAL.cases) {
+    const notes = portalNotesByCase[c.case_id] || [];
+    if (!notes.length) continue;
+    total += notes.length;
+    lines.push(`## 题 ${c.case_id}（${notes.length} 条 · IFC：\`${c.ifc_path}\`）`);
+    notes.forEach((n, idx) => {
+      const [x, y, z] = n.point_mm || [0, 0, 0];
+      lines.push(`### 题${c.case_id}-#${idx + 1} [${n.issue_type || "问题"}]（严重度：${sevCn[n.severity] || n.severity} · 楼层：${n.storey}${n.resolved ? " · 已确认" : ""}）`);
+      lines.push(`- **人工评价**：${n.comment}`);
+      lines.push(`- **点击空间坐标 (BIM 全局 mm)**：\`X=${x}, Y=${y}, Z=${z}\`（视口：\`${n.viewer_mode || "pred"}\`）`);
+      if (n.hit_element) {
+        const h = n.hit_element;
+        const errStr = h.delta_mm ? ` | 差值 dL=${h.delta_mm.dL}, dW=${h.delta_mm.dW}, dH=${h.delta_mm.dH}, dZ0=${h.delta_mm.dZ0}, dZ1=${h.delta_mm.dZ1}` : "";
+        lines.push(`- **直接命中构件**：\`${h.name}\`（${h.role === "pred" ? "我方" : "答案"} · ${h.cat_cn}/${h.cls} · ${h.storey} · 状态 \`${h.status}\` · 尺寸 ${(h.size_mm || []).join("×")}mm${errStr}）`);
+      } else {
+        lines.push("- **直接命中构件**：无（点击在空白/缺口区域）");
+      }
+      if (n.nearby?.pred?.length) {
+        lines.push(`- **附近我方构件（≤1.8m）**：${n.nearby.pred.map((p) => `\`${p.name}\`(${p.cat_cn},${p.storey},${p.status},距${p.dist_mm}mm)`).join("、")}`);
+      }
+      if (n.nearby?.ref?.length) {
+        lines.push(`- **附近参考构件（≤1.8m）**：${n.nearby.ref.map((r) => `\`${r.name}\`(${r.cat_cn},${r.storey},${r.status},距${r.dist_mm}mm)`).join("、")}`);
+      }
+      lines.push("");
+    });
+  }
+  return { total, text: lines.join("\n") };
+}
+
+window.addEventListener("message", (ev) => {
+  const msg = ev.data;
+  if (!msg || typeof msg !== "object") return;
+  if (msg.type === "CAD2BIM_REVIEW_UPDATE" && msg.case_id && Array.isArray(msg.notes)) {
+    portalNotesByCase[String(msg.case_id)] = msg.notes;
+    persistPortalReviews();
+    renderPortalReviewBar();
+  } else if (msg.type === "CAD2BIM_REVIEW_READY" && msg.case_id) {
+    const saved = portalNotesByCase[String(msg.case_id)];
+    const frame = document.getElementById("inspector-frame");
+    if (saved && saved.length && frame && frame.contentWindow) {
+      try {
+        frame.contentWindow.postMessage({ type: "CAD2BIM_REVIEW_LOAD", case_id: String(msg.case_id), notes: saved }, "*");
+      } catch (_) {}
+    }
+  }
+});
 
 function esc(s) {
   return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -1994,6 +2172,82 @@ document.getElementById("btnReload").onclick = () => {
   if (cur) frame.setAttribute("src", cur);
 };
 
+document.getElementById("btnPortalCopyClose").onclick = () => {
+  document.getElementById("portalCopyModal").classList.remove("open");
+};
+document.getElementById("btnPortalCopyAll").onclick = () => {
+  const { total, text } = buildPortalMarkdownAll();
+  if (!total) {
+    showPortalToast("目前还没有任何位置评价，请先在下方 3D 画面中点「📍 选点评价」");
+    return;
+  }
+  const openModal = () => {
+    const ta = document.getElementById("portalCopyText");
+    ta.value = text;
+    document.getElementById("portalCopyModal").classList.add("open");
+    setTimeout(() => ta.select(), 30);
+  };
+  const fallbackExecCopy = () => {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      if (ok) showPortalToast(`📋 已复制全部 ${total} 条位置反馈，直接粘贴发给 AI 即可定位修改！`);
+      else openModal();
+    } catch (_) {
+      openModal();
+    }
+  };
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    navigator.clipboard.writeText(text).then(
+      () => showPortalToast(`📋 已复制全部 ${total} 条位置反馈，直接粘贴发给 AI 即可定位修改！`),
+      fallbackExecCopy
+    );
+  } else {
+    fallbackExecCopy();
+  }
+};
+document.getElementById("btnPortalExportAll").onclick = () => {
+  const casesOut = [];
+  let total = 0;
+  for (const c of PORTAL.cases) {
+    const arr = portalNotesByCase[c.case_id] || [];
+    if (arr.length) {
+      total += arr.length;
+      casesOut.push({ case_id: c.case_id, ifc_path: c.ifc_path, notes: arr });
+    }
+  }
+  if (!total) {
+    showPortalToast("目前还没有任何位置评价可导出");
+    return;
+  }
+  const payload = {
+    schema_version: 1,
+    kind: "cad2bim_3d_review_feedback",
+    exported_at: new Date().toISOString(),
+    run_id: PORTAL.run_id,
+    resolved_out_root: PORTAL.resolved_out_root || "",
+    cases: casesOut,
+  };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `review_feedback_all_${PORTAL.run_id || "latest"}.json`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+  showPortalToast(`💾 已导出 review_feedback_all_${PORTAL.run_id || "latest"}.json（共 ${total} 条）`);
+};
+
+loadPortalReviews();
+renderPortalReviewBar();
 renderTopMeta();
 renderKPIs();
 if (activeCaseId) {

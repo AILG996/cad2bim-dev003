@@ -45,6 +45,8 @@ EVIDENCE_POLICIES = ("balanced", "strict")
 
 _T1_SOURCE_DETAILS = {
     "computed_double_line",
+    "consolidated_whole_wall",
+    "rf_perimeter_parapet_recovery",
     "struct_double_line_beam",
     "struct_shear_wall",
     "struct_shear_wall_supplemented",
@@ -60,6 +62,7 @@ _T1_SOURCE_DETAILS = {
 
 _T2_DERIVATION_BASIS: dict[str, str] = {
     "opening_infill_wall": "host_wall_span + opening_sill_head_z_constraints",
+    "opening_infill_band": "host_wall_span + multi_opening_sill_head_z_constraints",
     "stair_stepped_waist_flight": "parallel_tread_lines + storey_elevation_delta",
     "stair_step_flight": "parallel_tread_lines + storey_elevation_delta",
     "stair_mid_landing": "paired_stair_flights + mid_storey_elevation",
@@ -72,6 +75,12 @@ _T2_DERIVATION_BASIS: dict[str, str] = {
     "struct_raft_foundation": "lowest_storey_footprint + explicit_raft_elevation_and_thickness",
     "wall_col_beam_envelope_slab": "walls_columns_beams_envelope + stairwell_void_deduction",
     "wall_col_beam_envelope_roof": "top_storey_envelope + upper_elevation_constraint",
+    "struct_beam_grid_roof_cap": "upper_storey_beam_grid_closure + explicit_roof_elevation",
+    "struct_beam_grid_roof_cap_with_eaves": "upper_storey_beam_grid_closure + cantilevered_eave_envelope",
+    "struct_legend_drop_slab": "struct_legend_swatch_hatch_match + explicit_relative_drop_rule",
+    "struct_legend_local_thickness": "struct_legend_swatch_hatch_match + explicit_local_thickness_rule",
+    "verified_tier2_roof_parapet": "verified_cad_elevation_column + upper_roof_slab_perimeter_boundary",
+    "struct_shaded_drop_slab": "struct_shaded_note_hatch_match + explicit_drop_offset_rule",
     "setback_podium_roof": "lower_vs_upper_storey_envelope_diff + beam_elevation_check",
     "penthouse_high_beam_roof": "elevated_beam_cluster_envelope + explicit_beam_z_top",
     "beam_col_polygonize_slab": "aligned_beam_column_edge_polygonize + stairwell_void_single_deduction",
@@ -1174,6 +1183,7 @@ def merge_collinear_wall_runs_via_codex(
     *,
     corner_gap_tol_mm: float = 400.0,
     collinear_gap_tol_mm: float = 80.0,
+    preserve_tee_breakpoints: bool = True,
 ) -> list[dict]:
     """
     只读复用 Codex `geo/wall_topology.py`（P15 轴向参数化 `unit()` / `point()` 与墙跑归并原则），
@@ -1242,6 +1252,11 @@ def merge_collinear_wall_runs_via_codex(
         start, end = min(ta, tb), max(ta, tb)
         if end - start <= _p15_wall_topo.TOL_MM:
             return None
+        wprov = w.get("provenance") if isinstance(w.get("provenance"), dict) else {}
+        is_infill = (
+            str(wprov.get("source_detail") or "") in ("opening_infill_wall", "opening_infill_band")
+            or str(wprov.get("source_type") or "") in ("opening_infill_wall", "opening_infill_band")
+        )
         return {
             "wall": copy.deepcopy(w),
             "ux": ux,
@@ -1254,6 +1269,7 @@ def merge_collinear_wall_runs_via_codex(
             "zt": float(zt),
             "predefined_type": w.get("predefined_type"),
             "material": w.get("material"),
+            "is_infill": is_infill,
             "trimmed": False,
         }
 
@@ -1287,8 +1303,8 @@ def merge_collinear_wall_runs_via_codex(
         prof_out = [[round(pt[0], 2), round(pt[1], 2)] for pt in prof]
         return cl_out, prof_out
 
-    # 按楼层准备洞口（门 / 窗 / 幕墙）空间索引
-    openings_by_storey: dict[str, list[tuple[Polygon, float | None, float | None]]] = defaultdict(list)
+    # 按楼层准备洞口（门 / 窗 / 幕墙）空间索引，附带方向单位向量以区分平行洞口与垂直支墙洞口
+    openings_by_storey: dict[str, list[tuple[Polygon, float | None, float | None, tuple[float, float] | None]]] = defaultdict(list)
     for op in openings or []:
         sid = str(op.get("storey_id") or "")
         prof = op.get("profile_mm") or []
@@ -1306,23 +1322,51 @@ def merge_collinear_wall_runs_via_codex(
         if pg is not None:
             o_zb = float(op["z_bottom_mm"]) if op.get("z_bottom_mm") is not None else None
             o_zt = float(op["z_top_mm"]) if op.get("z_top_mm") is not None else None
-            openings_by_storey[sid].append((pg, o_zb, o_zt))
+            o_axis: tuple[float, float] | None = None
+            if op.get("angle_rad") is not None:
+                ang = float(op["angle_rad"])
+                o_axis = (math.cos(ang), math.sin(ang))
+            else:
+                mrr_o = pg.minimum_rotated_rectangle
+                cs_o = list(mrr_o.exterior.coords)
+                if len(cs_o) >= 5:
+                    e1 = (cs_o[1][0] - cs_o[0][0], cs_o[1][1] - cs_o[0][1])
+                    e2 = (cs_o[2][0] - cs_o[1][0], cs_o[2][1] - cs_o[1][1])
+                    l1, l2 = math.hypot(*e1), math.hypot(*e2)
+                    if l1 >= 1.8 * max(l2, 1.0):
+                        o_axis = (e1[0] / l1, e1[1] / l1)
+                    elif l2 >= 1.8 * max(l1, 1.0):
+                        o_axis = (e2[0] / l2, e2[1] / l2)
+            openings_by_storey[sid].append((pg, o_zb, o_zt, o_axis))
 
     def _opening_blocks(
         region: Polygon | None,
         zb: float,
         zt: float,
         op_tree: STRtree | None,
-        op_items: list[tuple[Polygon, float | None, float | None]],
+        op_items: list[tuple[Polygon, float | None, float | None, tuple[float, float] | None]],
+        *,
+        wall_axis: tuple[float, float] | None = None,
+        gap_mm: float | None = None,
     ) -> bool:
         if region is None or op_tree is None or not op_items:
             return False
-        probe = region.buffer(15.0)
+        buf_r = 5.0 if (gap_mm is not None and gap_mm <= 1.0) else 15.0
+        probe = region.buffer(buf_r)
         for oi in op_tree.query(probe):
-            op_poly, o_zb, o_zt = op_items[int(oi)]
+            op_poly, o_zb, o_zt, o_axis = op_items[int(oi)]
             if o_zb is not None and o_zt is not None:
                 if min(o_zt, zt) <= max(o_zb, zb) + 1.0:
                     continue
+            # 垂直支墙上的门窗紧贴纵墙交点时，不得阻断零间隙/极小间隙共线纵墙的合并（修复 004 270 对误阻断）
+            if (
+                wall_axis is not None
+                and o_axis is not None
+                and gap_mm is not None
+                and gap_mm <= 5.0
+                and abs(wall_axis[0] * o_axis[0] + wall_axis[1] * o_axis[1]) < 0.35
+            ):
+                continue
             if probe.intersects(op_poly):
                 inter = probe.intersection(op_poly)
                 if inter.area > 10.0 or region.intersects(op_poly):
@@ -1386,6 +1430,8 @@ def merge_collinear_wall_runs_via_codex(
             if wall_tree is not None:
                 for pos_a, ia in enumerate(valid_idx):
                     sa = segs[ia]
+                    if sa["is_infill"]:
+                        continue
                     pa = seg_polys[ia]
                     assert pa is not None
                     for ti_b in wall_tree.query(pa.buffer(corner_gap_tol_mm + 50.0)):
@@ -1393,6 +1439,8 @@ def merge_collinear_wall_runs_via_codex(
                         if ib <= ia:
                             continue
                         sb = segs[ib]
+                        if sb["is_infill"]:
+                            continue
                         if abs(sa["zb"] - sb["zb"]) > 5.0 or abs(sa["zt"] - sb["zt"]) > 5.0:
                             continue
                         dot = sa["ux"] * sb["ux"] + sa["uy"] * sb["uy"]
@@ -1535,7 +1583,47 @@ def merge_collinear_wall_runs_via_codex(
                 locked_ends.add((ip, slot_p))
                 locked_ends.add((iq, slot_q))
 
-        # ---- Step 2: 共线墙跑归并（洞口阻断 + 严格句柄并集保留）----
+        # ---- Step 2: 共线墙跑归并（洞口阻断 + 成对 T 口建筑分界保护 + 严格句柄并集保留）----
+        full_transverse_cache: list[tuple[dict, Polygon]] = []
+        if preserve_tee_breakpoints:
+            for sg_t in segs:
+                if sg_t["is_infill"] or (sg_t["end"] - sg_t["start"]) < 1000.0:
+                    continue
+                pg_t = _seg_poly(sg_t)
+                if pg_t is not None:
+                    full_transverse_cache.append((sg_t, pg_t))
+        transverse_tree = STRtree([pg_t for _, pg_t in full_transverse_cache]) if full_transverse_cache else None
+
+        def _has_transverse_tee_at(
+            s_cut: float,
+            ux_r: float,
+            uy_r: float,
+            off_r: float,
+            thick_r: float,
+            zb_r: float,
+            zt_r: float,
+            skip_ids: set[int],
+        ) -> bool:
+            if transverse_tree is None:
+                return False
+            jx = s_cut * ux_r + off_r * (-uy_r)
+            jy = s_cut * uy_r + off_r * ux_r
+            pad = thick_r + 80.0
+            probe = Polygon([(jx - pad, jy - pad), (jx + pad, jy - pad), (jx + pad, jy + pad), (jx - pad, jy + pad)])
+            for ti in transverse_tree.query(probe):
+                sg_t, pg_t = full_transverse_cache[int(ti)]
+                if id(sg_t) in skip_ids:
+                    continue
+                if min(sg_t["zt"], zt_r) <= max(sg_t["zb"], zb_r) + 100.0:
+                    continue
+                if abs(ux_r * sg_t["ux"] + uy_r * sg_t["uy"]) > 0.20:
+                    continue
+                if pg_t.intersects(probe):
+                    dist_ax = abs(jx * (-sg_t["uy"]) + jy * sg_t["ux"] - sg_t["off"])
+                    if dist_ax <= 0.5 * sg_t["thickness"] + 60.0:
+                        return True
+            return False
+
         clusters: list[list[dict]] = []
         for sg in segs:
             placed = False
@@ -1586,19 +1674,50 @@ def merge_collinear_wall_runs_via_codex(
                     and abs(cur["zt"] - prev_last["zt"]) <= 5.0
                     and abs(cur["_r_off"] - prev_last["_r_off"]) <= 15.0
                 )
+                if (
+                    can_merge
+                    and preserve_tee_breakpoints
+                    and (not prev_last["is_infill"])
+                    and (not cur["is_infill"])
+                ):
+                    prev_run_len = run_end - prev_group[0]["_r_start"]
+                    cur_len = cur["_r_end"] - cur["_r_start"]
+                    if prev_run_len >= 1500.0 and cur_len >= 1500.0:
+                        s_cut = 0.5 * (run_end + cur["_r_start"])
+                        if _has_transverse_tee_at(
+                            s_cut,
+                            rep["ux"],
+                            rep["uy"],
+                            0.5 * (prev_last["_r_off"] + cur["_r_off"]),
+                            max(prev_last["thickness"], cur["thickness"]),
+                            prev_last["zb"],
+                            prev_last["zt"],
+                            {id(prev_last), id(cur)},
+                        ):
+                            can_merge = False
                 if can_merge:
-                    j_lo = min(run_end, cur["_r_start"]) - 20.0
-                    j_hi = max(run_end, cur["_r_start"]) + 20.0
+                    j_pad = 5.0 if gap <= 1.0 else 20.0
+                    j_th_pad = 0.0 if gap <= 1.0 else 20.0
+                    j_lo = min(run_end, cur["_r_start"]) - j_pad
+                    j_hi = max(run_end, cur["_r_start"]) + j_pad
                     j_seg = {
                         "ux": rep["ux"],
                         "uy": rep["uy"],
                         "off": 0.5 * (prev_last["_r_off"] + cur["_r_off"]),
                         "start": j_lo,
                         "end": j_hi,
-                        "thickness": max(prev_last["thickness"], cur["thickness"]) + 20.0,
+                        "thickness": max(prev_last["thickness"], cur["thickness"]) + j_th_pad,
                     }
                     j_poly = _seg_poly(j_seg)
-                    if _opening_blocks(j_poly, prev_last["zb"], prev_last["zt"], op_tree, op_items):
+                    if _opening_blocks(
+                        j_poly,
+                        prev_last["zb"],
+                        prev_last["zt"],
+                        op_tree,
+                        op_items,
+                        wall_axis=(rep["ux"], rep["uy"]),
+                        gap_mm=gap,
+                    ):
                         can_merge = False
                 if can_merge:
                     prev_group.append(cur)
@@ -1647,11 +1766,23 @@ def merge_collinear_wall_runs_via_codex(
                 merged_layers: list[str] = []
                 seen_ly: set[str] = set()
                 merged_ids: list[str] = []
+                merged_opening_ids: list[str] = []
+                seen_op: set[str] = set()
+                has_infill_member = False
                 for m in members:
                     mw = m["wall"]
                     if mw.get("element_id"):
                         merged_ids.append(str(mw["element_id"]))
                     mprov = mw.get("provenance") if isinstance(mw.get("provenance"), dict) else {}
+                    if mprov.get("source_detail") in ("opening_infill_wall", "opening_infill_band"):
+                        has_infill_member = True
+                    for raw_oid in (
+                        [mprov.get("opening_id")]
+                        + list(mprov.get("opening_ids") or [])
+                    ):
+                        if isinstance(raw_oid, str) and raw_oid.strip() and raw_oid.strip() not in seen_op:
+                            seen_op.add(raw_oid.strip())
+                            merged_opening_ids.append(raw_oid.strip())
                     for h in clean_handles(mprov):
                         if h not in seen_h:
                             seen_h.add(h)
@@ -1674,6 +1805,13 @@ def merge_collinear_wall_runs_via_codex(
                     bprov["layers"] = merged_layers
                 bprov["merged_from_ids"] = merged_ids
                 bprov["p15_merged_count"] = len(members)
+                if has_infill_member:
+                    bprov["source_detail"] = "opening_infill_band"
+                    if bprov.get("source_type") == "opening_infill_wall":
+                        bprov["source_type"] = "computed"
+                    bprov.pop("opening_id", None)
+                    if merged_opening_ids:
+                        bprov["opening_ids"] = merged_opening_ids
                 if any(m["trimmed"] for m in members):
                     bprov["p15_corner_trimmed"] = True
                 base["provenance"] = bprov

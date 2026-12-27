@@ -15,8 +15,10 @@ from shapely.geometry import LineString, Point, Polygon
 from shapely.geometry.polygon import orient
 from shapely.ops import nearest_points, polygonize, unary_union
 
+from cad2bim.agent.slab_elevation_resolver import SurfaceRole, resolve_slab_zone_z
 from cad2bim.geo.grid_aligner import apply_transform_2d
 from cad2bim.views.dxf_utils import (
+    decode_dxf_escapes,
     decode_layer_name,
     get_text_anchor_xy,
     get_text_content,
@@ -26,18 +28,24 @@ from cad2bim.views.dxf_utils import (
 from cad2bim.views.plan_splitter import _FLOOR_TOKEN_EXT, _parse_floor_num_ext
 
 _FOOTING_BLOCK_NAME_RE = re.compile(r"^(?:CT|DJ|J-|JC|ZJ|独基|承台)", re.IGNORECASE)
-_FOOTING_MARK_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])((?:CT|DJ|JC|ZJ|J-)\d+[A-Za-z]?)(?![A-Za-z0-9])", re.IGNORECASE)
+_FOOTING_MARK_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])((?:CT|DJ|JC|ZJ|J)-?\d+[A-Za-z]?)(?![A-Za-z0-9])", re.IGNORECASE)
 _FOOTING_INLINE_THK_RE = re.compile(
-    r"(?<![A-Za-z0-9])((?:CT|DJ|JC|ZJ|J-)\d+[A-Za-z]?)\s*[,，\s]\s*(?:[hH]\s*=\s*)?(\d{3,4})(?:\s*(?:mm|MM))?(?!\s*[xX×\*]|\d)",
+    r"(?<![A-Za-z0-9])((?:CT|DJ|JC|ZJ|J)-?\d+[A-Za-z]?)\s*[,，\s]\s*(?:[hH]\s*=\s*)?(\d{3,4})(?:\s*(?:mm|MM))?(?!\s*[xX×\*]|\d)",
     re.IGNORECASE,
 )
 _FOOTING_DIM_RE = re.compile(r"(?<!\d)(\d{3,5})\s*[xX×\*]\s*(\d{3,5})(?!\d)")
 _FOOTING_H_RE = re.compile(r"(?:[hH]\s*=\s*|厚(?:度)?(?:为)?\s*)(\d{3,4})\s*(?:mm|MM)?\b")
 _FOOTING_DEFAULT_MARK_RE = re.compile(
-    r"未注明(?:的)?(?:承台|独基|独立基础)均为\s*((?:CT|DJ|JC|ZJ|J-)\d+[A-Za-z]?)",
+    r"未注明(?:的)?(?:承台|独基|独立基础)均为\s*((?:CT|DJ|JC|ZJ|J)-?\d+[A-Za-z]?)",
     re.IGNORECASE,
 )
 _FOOTING_SCHED_HEADER_RE = re.compile(r"(?:承台|独立基础|桩承台|基础)(?:尺寸|配筋|大样)?表")
+_DETAIL_SCALE_RE = re.compile(r"^1\s*[:：]\s*(?:10|15|20|25|30|40|50|60|75|100)$")
+_STANDALONE_FOOTING_MARK_RE = re.compile(r"^\s*((?:CT|DJ|JC|ZJ|J)-?\d+[A-Za-z]?)\s*$", re.IGNORECASE)
+_STANDALONE_NEG_ELEV_M_RE = re.compile(r"^\s*[−\-]\s*(\d+\.\d{2,3})\s*[mM米]?\s*$")
+_TOP_NEG_ELEV_M_RE = re.compile(
+    r"^\s*(?:(?:承台|独基|基础)?顶(?:面)?(?:标高)?\s*[=:：]?\s*)[−\-]\s*(\d+\.\d{2,3})\s*[mM米]?\s*$"
+)
 _DROP_EXPLICIT_REL_ELEV_RE = re.compile(r"(?:[hH]\s*-\s*|[\(（]\s*-\s*)(0\.\d{2,3})\s*[mM米]?[\)）]?")
 _DROP_BARE_NEG_ELEV_RE = re.compile(r"(?<![\dA-Za-z\(（])-\s*(0\.\d{2,3})\s*[mM米]?")
 _DROP_MM_RE = re.compile(r"(?:降板|板面降|标高降)\s*(\d{2,3})\s*(?:mm|MM)?")
@@ -122,12 +130,24 @@ def _hatch_to_polygons(hatch_ent) -> list[Polygon]:
 
 
 def _normalize_footing_mark(mark: str) -> str:
-    """将 CT01 / CT1 规范化为统一大写键，兼容前导零差异。"""
-    s = re.sub(r"\s+", "", str(mark or "")).upper()
-    m = re.match(r"^([A-Z\-]+?)0*(\d+[A-Z]?)$", s)
+    """将 CT01 / CT-1 / CT1 或 DJ-01 / DJ1 规范化为统一大写键，兼容连字符与前导零差异。"""
+    s = re.sub(r"[\s\-]+", "", str(mark or "")).upper()
+    m = re.match(r"^([A-Z]+?)0*(\d+[A-Z]?)$", s)
     if m:
         return f"{m.group(1)}{m.group(2)}"
     return s
+
+
+def _is_non_footing_contour_layer(layer_name: str) -> bool:
+    dec = decode_layer_name(layer_name)
+    u = dec.upper().strip()
+    if u in ("0", "DEFPOINTS"):
+        return True
+    if any(k in u for k in ("TK", "FRAME", "TITLE", "AXIS", "GRID", "DIM", "REIN", "TEXT", "COL", "WALL", "WINDOW", "DOOR", "HATCH", "BEAM", "SLAB", "STAIR")):
+        return True
+    if any(k in dec for k in ("图框", "轴", "标注", "文字", "钢筋", "柱", "墙", "门", "窗", "说明", "垫层", "填充", "梁", "楼板", "楼梯")):
+        return True
+    return False
 
 
 def _parse_foundation_schedule(doc_struct) -> tuple[dict[str, dict], str | None]:
@@ -313,6 +333,250 @@ def _parse_foundation_schedule(doc_struct) -> tuple[dict[str, dict], str | None]
     return schedule, default_mark
 
 
+def _parse_footing_section_details(doc_struct) -> dict[str, dict]:
+    """
+    通用解析基础详图剖面中的竖向负标高对 `(z_bottom_mm, z_top_mm, thickness_mm)`：
+    仅当独立基础编号文本（如 `DJ-1`、`CT-2`）右侧同行紧跟详图比例（`1:30`/`1:50` 等）
+    或正下方紧跟比例构成剖面标题锚点，且其正上方对应详图单元内存在唯一的同列负标高对
+    （`dx <= 400 mm`, `200 <= dy <= 5000 mm`, `250 <= dz <= 3000 mm`）时采纳；
+    同单元冲突或同编号跨详图冲突时标记 `conflicted_marks` 并丢弃以防猜错。
+    模型空间缺失详图时，继续扫描被引用非匿名 `INSERT` 包装图块（深度 <= 3，防环）。
+    """
+    if doc_struct is None:
+        return {}
+    marks: list[tuple[float, float, str, str, str | None]] = []
+    scales: list[tuple[float, float, int]] = []
+    neg_elevs: list[tuple[float, float, float, str | None]] = []
+    blk_text_cache: dict[str, bool] = {}
+
+    def _blk_has_detail_text(bname: str, visiting: frozenset[str] = frozenset(), depth: int = 0) -> bool:
+        if bname in blk_text_cache:
+            return blk_text_cache[bname]
+        if not bname or bname.startswith("*") or bname in visiting or depth > 3:
+            return False
+        try:
+            blk = doc_struct.blocks.get(bname)
+        except Exception:
+            blk_text_cache[bname] = False
+            return False
+        if blk is None:
+            blk_text_cache[bname] = False
+            return False
+        next_v = visiting | {bname}
+        found = False
+        hit_cycle = False
+        for bent in blk:
+            bet = bent.dxftype()
+            if bet in ("TEXT", "MTEXT"):
+                bt = (get_text_content(bent) or "").strip()
+                if bt and len(bt) <= 24 and (
+                    _STANDALONE_FOOTING_MARK_RE.match(bt)
+                    or _DETAIL_SCALE_RE.match(bt)
+                    or _STANDALONE_NEG_ELEV_M_RE.match(bt)
+                ):
+                    found = True
+                    break
+            elif bet == "INSERT":
+                sub_name = str(bent.dxf.get("name", "") or "")
+                if not sub_name or sub_name.startswith("*"):
+                    continue
+                if sub_name in next_v or depth >= 3:
+                    hit_cycle = True
+                    continue
+                if _blk_has_detail_text(sub_name, next_v, depth + 1):
+                    found = True
+                    break
+        if found or not hit_cycle:
+            blk_text_cache[bname] = found
+        return found
+
+    def _collect_tokens(
+        container,
+        *,
+        include_inserts: bool,
+        cur_path: tuple[str, ...] = (),
+        depth: int = 0,
+        active_blocks: frozenset[str] = frozenset(),
+    ) -> None:
+        for ent in container:
+            et = ent.dxftype()
+            if et in ("TEXT", "MTEXT"):
+                t = get_text_content(ent)
+                if not t or len(t) > 24:
+                    continue
+                tx, ty = get_text_anchor_xy(ent)
+                s = t.strip()
+                m_mk = _STANDALONE_FOOTING_MARK_RE.match(s)
+                if m_mk:
+                    raw_mk = m_mk.group(1).upper()
+                    h, _ = resolve_entity_handle_and_path(ent, cur_path)
+                    marks.append((tx, ty, _normalize_footing_mark(raw_mk), raw_mk, h))
+                    continue
+                if _DETAIL_SCALE_RE.match(s):
+                    m_sc = re.search(r"(\d+)$", s)
+                    scales.append((tx, ty, int(m_sc.group(1)) if m_sc else 50))
+                    continue
+                m_el = _STANDALONE_NEG_ELEV_M_RE.match(s)
+                if m_el:
+                    z_mm = -float(m_el.group(1)) * 1000.0
+                    if -30000.0 <= z_mm <= -100.0:
+                        h, _ = resolve_entity_handle_and_path(ent, cur_path)
+                        neg_elevs.append((tx, ty, z_mm, h))
+            elif include_inserts and et == "INSERT" and depth < 3:
+                bname = str(ent.dxf.get("name", "") or "")
+                if not bname or bname.startswith("*") or bname in active_blocks:
+                    continue
+                if not _blk_has_detail_text(bname):
+                    continue
+                ih, ipath = resolve_entity_handle_and_path(ent, cur_path)
+                next_path = tuple(ipath) if ipath else ((*cur_path, ih) if ih else cur_path)
+                try:
+                    sub_ents = list(ent.virtual_entities())
+                except Exception:
+                    continue
+                _collect_tokens(
+                    sub_ents,
+                    include_inserts=True,
+                    cur_path=next_path,
+                    depth=depth + 1,
+                    active_blocks=active_blocks | {bname},
+                )
+
+    def _resolve_from_collected() -> dict[str, dict]:
+        if not marks or not scales or len(neg_elevs) < 2:
+            return {}
+
+        # 仅保留右侧同行或正下方紧邻比例标注的详图标题锚点（排除平面编号）
+        anchors: list[tuple[float, float, str, str, str | None, int]] = []
+        for mx, my, mk_norm, raw_mk, mh in marks:
+            best_sc: int | None = None
+            best_d = math.inf
+            for sx, sy, s_val in scales:
+                is_right = 0.0 < (sx - mx) <= 6000.0 and abs(sy - my) <= 1000.0
+                is_below = abs(sx - mx) <= 1500.0 and 0.0 < (my - sy) <= 2500.0
+                if is_right or is_below:
+                    d = math.hypot(sx - mx, sy - my)
+                    if d < best_d:
+                        best_d = d
+                        best_sc = s_val
+            if best_sc is not None:
+                anchors.append((mx, my, mk_norm, raw_mk, mh, best_sc))
+        if not anchors:
+            return {}
+
+        # 构造同列竖向标高对（每个底标高仅绑定其正上方最近的有效顶标高）
+        elev_pairs: list[tuple[float, float, float, float, float, list[str]]] = []
+        for i, (x1, y1, z1, h1) in enumerate(neg_elevs):
+            best_j = None
+            best_dy = math.inf
+            for j, (x2, y2, z2, _h2) in enumerate(neg_elevs):
+                if i == j or z2 <= z1:
+                    continue
+                dy = y2 - y1
+                dz = z2 - z1
+                if abs(x1 - x2) <= 400.0 and 200.0 <= dy <= 5000.0 and 250.0 <= dz <= 3000.0:
+                    if dy < best_dy:
+                        best_dy = dy
+                        best_j = j
+            if best_j is not None:
+                x2, y2, z2, h2 = neg_elevs[best_j]
+                hs = _clean_handles_list([h1, h2])
+                elev_pairs.append((0.5 * (x1 + x2), y1, y2, z1, z2, hs))
+        if not elev_pairs:
+            return {}
+
+        # 按行分组详图标题锚点（同列 X 间距 >= 8000 mm 且 Y 差 <= 15000 mm 归为同一行），划分互不重叠的上方剖面单元格
+        anchors.sort(key=lambda a: (a[1], a[0]))
+        rows: list[list[tuple[float, float, str, str, str | None, int]]] = []
+        for anc in anchors:
+            if (
+                rows
+                and abs(anc[1] - rows[-1][0][1]) <= 15000.0
+                and all(abs(anc[0] - prev[0]) >= 8000.0 for prev in rows[-1])
+            ):
+                rows[-1].append(anc)
+            else:
+                rows.append([anc])
+        for row in rows:
+            row.sort(key=lambda a: a[0])
+
+        row_ys = [sum(a[1] for a in r) / len(r) for r in rows]
+        row_steps = [row_ys[k + 1] - row_ys[k] for k in range(len(row_ys) - 1) if row_ys[k + 1] > row_ys[k]]
+        med_row_step = float(np.median(row_steps)) if row_steps else 0.0
+
+        resolved_by_mark: dict[str, dict] = {}
+        conflicted_marks: set[str] = set()
+        for r_idx, row in enumerate(rows):
+            row_max_y = max(a[1] for a in row)
+            if r_idx + 1 < len(rows):
+                next_row_min_y = min(a[1] for a in rows[r_idx + 1])
+                y_hi_row = min(next_row_min_y - 1000.0, row_max_y + 30000.0)
+            elif len(rows) >= 2 and med_row_step > 0.0:
+                y_hi_row = row_max_y + min(max(12000.0, med_row_step - 1000.0), 30000.0)
+            else:
+                y_hi_row = None
+
+            for c_idx, (ax, ay, mk_norm, raw_mk, mh, sc_val) in enumerate(row):
+                if mk_norm in conflicted_marks:
+                    continue
+                y_lo = ay + 2000.0
+                y_cap = max(12000.0, min(28000.0, 850.0 * float(sc_val)))
+                y_hi = y_hi_row if y_hi_row is not None else (row_max_y + y_cap)
+                if y_hi <= y_lo:
+                    continue
+                x_cap = max(8000.0, min(18000.0, 400.0 * float(sc_val)))
+                x_lo = (
+                    max(ax - 3000.0, 0.5 * (row[c_idx - 1][0] + ax))
+                    if c_idx > 0
+                    else (ax - 3000.0)
+                )
+                x_hi = (
+                    min(row[c_idx + 1][0] - 3500.0, ax + x_cap)
+                    if (c_idx + 1 < len(row))
+                    else (ax + x_cap)
+                )
+                if x_hi <= x_lo:
+                    continue
+                hits = [p for p in elev_pairs if x_lo <= p[0] <= x_hi and y_lo <= p[1] <= y_hi]
+                if not hits:
+                    continue
+                # 同一详图单元内多组标高对必须一致（容差 5 mm）；冲突时毒化 mark 防其他单元绕过
+                z_sigs = {(round(p[3] / 5.0) * 5.0, round(p[4] / 5.0) * 5.0) for p in hits}
+                if len(z_sigs) != 1:
+                    resolved_by_mark.pop(mk_norm, None)
+                    conflicted_marks.add(mk_norm)
+                    continue
+                zb_mm, zt_mm = float(hits[0][3]), float(hits[0][4])
+                thk_mm = round(zt_mm - zb_mm, 2)
+                det_hs = _clean_handles_list([mh] + hits[0][5])
+                if mk_norm in resolved_by_mark:
+                    prev = resolved_by_mark[mk_norm]
+                    if abs(prev["z_bottom_mm"] - zb_mm) > 5.0 or abs(prev["z_top_mm"] - zt_mm) > 5.0:
+                        del resolved_by_mark[mk_norm]
+                        conflicted_marks.add(mk_norm)
+                    continue
+                resolved_by_mark[mk_norm] = {
+                    "mark": raw_mk,
+                    "z_bottom_mm": round(zb_mm, 2),
+                    "z_top_mm": round(zt_mm, 2),
+                    "thickness_mm": thk_mm,
+                    "handles": det_hs,
+                }
+        return resolved_by_mark
+
+    _collect_tokens(doc_struct.modelspace(), include_inserts=False)
+    resolved = _resolve_from_collected()
+    if resolved:
+        return resolved
+
+    # 模型空间未命中有效详图时，展开被引用非匿名 INSERT（深度 <= 3，防环）补扫包装图纸
+    marks.clear()
+    scales.clear()
+    neg_elevs.clear()
+    _collect_tokens(doc_struct.modelspace(), include_inserts=True)
+    return _resolve_from_collected()
+
+
 def _footing_in_bbox(poly: Polygon, bbox: list[float]) -> bool:
     x0, y0, x1, y1 = bbox
     c = poly.centroid
@@ -335,6 +599,97 @@ def _is_valid_footing_poly(poly: Polygon) -> bool:
     except Exception:
         pass
     return True
+
+
+_RAFT_OUTLINE_LAYER_KWS = ("筏板", "RAFT", "基础", "FDN", "JCB", "BASESLAB", "DIBAN")
+_RAFT_EXCLUDED_LAYER_KWS = ("ZS-FR", "FRAME", "TK", "图框", "DIM", "AXIS", "GRID", "TEXT", "REIN", "大样", "标注", "轴", "DETAIL", "LINK")
+
+
+def _extract_raft_outline_from_struct(
+    doc_struct,
+    struct_info: dict | None,
+    ref_footprint_geom: Polygon | None,
+) -> tuple[Polygon | None, list[str]]:
+    """
+    从已对齐的结构基础平面图提取真实闭合筏板外轮廓（Tier-1 显式几何）：
+    - 优先采纳明确位于筏板/基础图层（如 `筏板`、`RAFT`、`JCB`、`FDN`）的闭合多段线；
+    - 严禁误取图框线（如 `ZS-FR-LINE`）或局部承台/详图小框，强制要求面积在底层参考包络的
+      `0.60x..2.20x` 之间且与参考包络双向重叠合理（覆盖参考 `>= 0.70` 且自身重叠 `>= 0.55`）。
+    """
+    if doc_struct is None or not struct_info or ref_footprint_geom is None or ref_footprint_geom.is_empty:
+        return None, []
+    f_plans = struct_info.get("foundation_plans") or []
+    if not f_plans:
+        return None, []
+    ref_area = float(ref_footprint_geom.area)
+    if ref_area < 1_000_000.0:
+        return None, []
+    ref_buf = ref_footprint_geom.buffer(600.0, join_style=2)
+
+    candidates: list[tuple[int, float, Polygon, list[str]]] = []
+    msp = doc_struct.modelspace()
+
+    for fp in f_plans:
+        mat = (fp.get("frame") or {}).get("transform_2d")
+        bbox = fp.get("bbox_mm")
+        if not mat or not bbox or len(bbox) < 4:
+            continue
+        bx0, by0, bx1, by1 = (float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
+
+        for ent in msp:
+            et = ent.dxftype()
+            if et not in ("LWPOLYLINE", "POLYLINE"):
+                continue
+            raw_ly = str(ent.dxf.get("layer", "") or "")
+            dly = decode_layer_name(raw_ly)
+            u_ly = dly.upper()
+            if any(ek in u_ly or ek in dly for ek in _RAFT_EXCLUDED_LAYER_KWS):
+                continue
+            try:
+                pts_raw = (
+                    [(float(p[0]), float(p[1])) for p in ent.get_points("xy")]
+                    if et == "LWPOLYLINE"
+                    else [(float(p.x), float(p.y)) for p in ent.points()]
+                )
+            except Exception:
+                continue
+            if len(pts_raw) < 4:
+                continue
+            is_closed = bool(getattr(ent, "closed", False)) or (
+                math.hypot(pts_raw[0][0] - pts_raw[-1][0], pts_raw[0][1] - pts_raw[-1][1]) <= 50.0
+            )
+            if not is_closed:
+                continue
+            if not any(bx0 <= px <= bx1 and by0 <= py <= by1 for px, py in pts_raw):
+                continue
+            gpts = [apply_transform_2d(p, mat) for p in pts_raw]
+            try:
+                poly = Polygon(gpts).buffer(0)
+            except Exception:
+                continue
+            polys = [p for p in _extract_polys(poly) if p.area >= 0.60 * ref_area]
+            if not polys:
+                continue
+            cand = max(polys, key=lambda p: p.area)
+            if cand.area > 2.20 * ref_area:
+                continue
+            ov_ref = cand.intersection(ref_footprint_geom).area / ref_area
+            ov_self = cand.intersection(ref_buf).area / cand.area
+            if ov_ref < 0.70 or ov_self < 0.55:
+                continue
+            is_raft_layer = 1 if any(rk in u_ly or rk in dly for rk in _RAFT_OUTLINE_LAYER_KWS) else 0
+            # 非显式基础/筏板图层时要求与参考包络 IoU 更高，避免误取普通辅助框
+            iou_buf = cand.intersection(ref_buf).area / max(1.0, cand.union(ref_buf).area)
+            if not is_raft_layer and iou_buf < 0.65:
+                continue
+            hdl, _ = resolve_entity_handle_and_path(ent)
+            candidates.append((is_raft_layer, iou_buf, cand, _clean_handles_list([hdl])))
+
+    if not candidates:
+        return None, []
+    candidates.sort(key=lambda it: (it[0], it[1]), reverse=True)
+    _, _, best_poly, best_hs = candidates[0]
+    return best_poly, best_hs
 
 
 def _extract_footings_from_struct(
@@ -374,12 +729,27 @@ def _extract_footings_from_struct(
         return []
 
     schedule_by_mark, default_sched_mark = _parse_foundation_schedule(doc_struct)
+    section_details_by_mark = _parse_footing_section_details(doc_struct)
 
-    # 收集模型空间基础编号/厚度标注（供与候选基础按近邻匹配）
+    # 收集模型空间基础编号/厚度标注与独立/顶面负标高标注（供与候选基础按近邻匹配）
     plan_labels: list[tuple[float, float, str, float | None, str | None]] = []
+    plan_elevs: list[tuple[float, float, float, bool, str | None]] = []
     for ent in doc_struct.modelspace().query("TEXT MTEXT"):
         t = get_text_content(ent)
         if not t or len(t) > 48:
+            continue
+        t_s = t.strip()
+        m_el = _STANDALONE_NEG_ELEV_M_RE.match(t_s)
+        is_top_elev = False
+        if not m_el:
+            m_el = _TOP_NEG_ELEV_M_RE.match(t_s)
+            is_top_elev = m_el is not None
+        if m_el:
+            z_mm = -float(m_el.group(1)) * 1000.0
+            if -30000.0 <= z_mm <= -100.0:
+                tx, ty = get_text_anchor_xy(ent)
+                th, _ = resolve_entity_handle_and_path(ent)
+                plan_elevs.append((tx, ty, z_mm, is_top_elev, th))
             continue
         m_mk = _FOOTING_MARK_TOKEN_RE.search(t)
         if not m_mk:
@@ -611,6 +981,65 @@ def _extract_footings_from_struct(
                         "block_mark": None,
                     })
 
+        # 通道 5：通用标注锚定基础轮廓发现（兼容数字层/审计层且含首尾重合未闭合 5 点矩形的真实独立基础图）
+        if sum(1 for c in cands if c.get("view_id") == vid) < 4:
+            view_labels = [
+                (lx, ly, mk_norm)
+                for lx, ly, mk_norm, _, _ in plan_labels
+                if bbox[0] <= lx <= bbox[2] and bbox[1] <= ly <= bbox[3]
+            ]
+            if len(view_labels) >= 2:
+                raw_by_layer: dict[str, list[tuple[object, list[tuple[float, float]], Polygon, float, float]]] = {}
+                matched_poly_count_by_layer: dict[str, int] = {}
+                for ent in doc_struct.modelspace().query("LWPOLYLINE"):
+                    ly = ent.dxf.layer
+                    if _is_non_footing_contour_layer(ly):
+                        continue
+                    pts = [(float(p[0]), float(p[1])) for p in ent.get_points()]
+                    is_closed_loop = (ent.closed and len(pts) >= 4) or (
+                        len(pts) >= 4 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) <= 10.0
+                    )
+                    if not is_closed_loop:
+                        continue
+                    mx = sum(p[0] for p in pts) / len(pts)
+                    my = sum(p[1] for p in pts) / len(pts)
+                    if not (bbox[0] <= mx <= bbox[2] and bbox[1] <= my <= bbox[3]):
+                        continue
+                    try:
+                        pg_dxf = Polygon(pts).buffer(0)
+                    except Exception:
+                        continue
+                    valid_dxf = [g for g in _extract_polys(pg_dxf) if _is_valid_footing_poly(g)]
+                    if not valid_dxf:
+                        continue
+                    g_dxf = valid_dxf[0]
+                    raw_by_layer.setdefault(ly, []).append((ent, pts, g_dxf, mx, my))
+                    hit_buf = g_dxf.buffer(500.0)
+                    # 要求同一图层至少有 2 个独立多边形各自命中基础标注，防单个大外框框住多标签误确认整层
+                    if any(hit_buf.covers(Point(lx, ly_p)) for lx, ly_p, _mk in view_labels):
+                        matched_poly_count_by_layer[ly] = matched_poly_count_by_layer.get(ly, 0) + 1
+                confirmed_layers = [ly for ly, pcnt in matched_poly_count_by_layer.items() if pcnt >= 2]
+                for ly in confirmed_layers:
+                    for ent, pts, _g_dxf, mx, my in raw_by_layer.get(ly, ()):
+                        try:
+                            pg_g = Polygon([apply_transform_2d(p, mat) for p in pts]).buffer(0)
+                        except Exception:
+                            continue
+                        for pg in _extract_polys(pg_g):
+                            if not _is_valid_footing_poly(pg):
+                                continue
+                            h, ipath = resolve_entity_handle_and_path(ent)
+                            cands.append({
+                                "poly": pg,
+                                "dxf_center": (mx, my),
+                                "handles": [h] if h else [],
+                                "handle": h,
+                                "view_id": vid,
+                                "insert_path": ipath,
+                                "channel": "label_anchored_layer",
+                                "block_mark": None,
+                            })
+
     # 通道优先级：insert_block 带块编号时优先保留元信息，同时按面积降序做去重与分阶包含校验
     cands.sort(key=lambda c: (-c["poly"].area, 0 if c.get("block_mark") else 1))
     kept: list[dict] = []
@@ -680,19 +1109,41 @@ def _extract_footings_from_struct(
         else:
             z_top_all = float(lowest_z_mm) - float(slab_thickness_mm)
 
-        # 通道 4 厚度反查：块名编号 -> 近邻平面标注 -> 表内尺寸唯一匹配 -> 未注明默认承台编号
+        # 通道 4 厚度反查：块名编号 -> 近邻平面标注 -> 基础详图剖面负标高对 -> 表内尺寸唯一匹配 -> 未注明默认承台编号
+        rcx, rcy = root_cand["dxf_center"]
+        rminx, rminy, rmaxx, rmaxy = root_poly.bounds
+        half_diag = 0.5 * math.hypot(rmaxx - rminx, rmaxy - rminy)
+        elev_radius = max(2200.0, half_diag + 800.0)
+        near_bot_elevs = {
+            round(ez, 0)
+            for ex, ey, ez, is_top, _ in plan_elevs
+            if not is_top and math.hypot(ex - rcx, ey - rcy) <= elev_radius
+        }
+        near_top_elevs = {
+            round(ez, 0)
+            for ex, ey, ez, is_top, _ in plan_elevs
+            if is_top and math.hypot(ex - rcx, ey - rcy) <= elev_radius
+        }
+        elev_conflict = len(near_bot_elevs) > 1 or len(near_top_elevs) > 1
+        plan_bot_elev_mm: float | None = (
+            float(next(iter(near_bot_elevs))) if len(near_bot_elevs) == 1 else None
+        )
+        plan_top_elev_mm: float | None = (
+            float(next(iter(near_top_elevs))) if len(near_top_elevs) == 1 else None
+        )
         resolved_mark: str | None = next((c["block_mark"] for c in grp if c.get("block_mark")), None)
         resolved_thk: float | None = None
         thk_source: str | None = None
+        section_detail_handles: list[str] = []
+        exact_z_override: tuple[float, float] | None = None
         if resolved_mark and resolved_mark in schedule_by_mark and schedule_by_mark[resolved_mark].get("thickness_mm"):
             resolved_thk = float(schedule_by_mark[resolved_mark]["thickness_mm"])
             thk_source = "foundation_schedule"
         if resolved_thk is None:
-            rcx, rcy = root_cand["dxf_center"]
             near_lbls = [
                 (math.hypot(lx - rcx, ly - rcy), mk, inl_t)
                 for lx, ly, mk, inl_t, _ in plan_labels
-                if math.hypot(lx - rcx, ly - rcy) <= 2200.0
+                if math.hypot(lx - rcx, ly - rcy) <= elev_radius
             ]
             near_lbls.sort(key=lambda it: it[0])
             for _, mk, inl_t in near_lbls:
@@ -706,8 +1157,40 @@ def _extract_footings_from_struct(
                     resolved_thk = float(schedule_by_mark[mk]["thickness_mm"])
                     thk_source = "foundation_schedule"
                     break
+        if resolved_thk is None and resolved_mark and resolved_mark in section_details_by_mark:
+            det = section_details_by_mark[resolved_mark]
+            det_zb = float(det["z_bottom_mm"])
+            det_zt = float(det["z_top_mm"])
+            det_thk = float(det["thickness_mm"])
+            # 多区保护：近邻标高冲突（fail-closed）或平面底标高与详图底标高冲突时（避免裙房底标高误撞主楼顶标高），不串区覆盖厚度或标高
+            if elev_conflict:
+                contradicts_plan = True
+            elif plan_top_elev_mm is not None and abs(plan_top_elev_mm - det_zt) > 20.0:
+                contradicts_plan = True
+            elif plan_bot_elev_mm is not None:
+                matches_zb = abs(plan_bot_elev_mm - det_zb) <= 20.0
+                matches_zt_with_spec = (
+                    abs(plan_bot_elev_mm - det_zt) <= 20.0
+                    and found_top_z_spec is not None
+                    and plan_bot_elev_mm > float(found_top_z_spec) + 20.0
+                    and abs((plan_bot_elev_mm - det_thk) - float(found_top_z_spec)) <= 20.0
+                )
+                contradicts_plan = not (matches_zb or matches_zt_with_spec)
+            else:
+                contradicts_plan = False
+            if not contradicts_plan:
+                resolved_thk = det_thk
+                thk_source = "foundation_section_elev_pair"
+                section_detail_handles = list(det.get("handles") or [])
+                if det_zt < float(lowest_z_mm) - 100.0 and (
+                    found_top_z_spec is None
+                    or abs(det_zb - float(found_top_z_spec)) <= 20.0
+                    or abs(det_zt - float(found_top_z_spec)) <= 20.0
+                    or (plan_bot_elev_mm is not None and abs(plan_bot_elev_mm - det_zb) <= 20.0)
+                    or (plan_top_elev_mm is not None and abs(plan_top_elev_mm - det_zt) <= 20.0)
+                ):
+                    exact_z_override = (det_zb, det_zt)
         if resolved_thk is None and schedule_by_mark:
-            rminx, rminy, rmaxx, rmaxy = root_poly.bounds
             rw, rh = sorted([rmaxx - rminx, rmaxy - rminy])
             dim_matches = [
                 (mk, rec)
@@ -726,8 +1209,12 @@ def _extract_footings_from_struct(
                 resolved_thk = float(schedule_by_mark[default_sched_mark]["thickness_mm"])
                 thk_source = "foundation_schedule_default_mark"
 
-        total_thk = float(resolved_thk) if resolved_thk is not None else 600.0
-        z_base = z_top_all - total_thk
+        if exact_z_override is not None:
+            z_base, z_top_all = exact_z_override
+            total_thk = float(z_top_all - z_base)
+        else:
+            total_thk = float(resolved_thk) if resolved_thk is not None else 600.0
+            z_base = z_top_all - total_thk
         sorted_grp = sorted(grp, key=lambda g: g["level"])
         n_levels = max(int(c["level"]) for c in sorted_grp) + 1
         step_thk = total_thk / n_levels
@@ -763,6 +1250,8 @@ def _extract_footings_from_struct(
                         prov["footing_mark"] = resolved_mark
                     if thk_source:
                         prov["footing_thickness_source"] = thk_source
+                    if section_detail_handles:
+                        prov["section_detail_handles"] = list(section_detail_handles)
                     if c.get("insert_path"):
                         prov["insert_path"] = list(c["insert_path"])
                     footings.append({
@@ -814,6 +1303,8 @@ def _extract_footings_from_struct(
                 prov["footing_mark"] = resolved_mark
             if thk_source:
                 prov["footing_thickness_source"] = thk_source
+            if section_detail_handles:
+                prov["section_detail_handles"] = list(section_detail_handles)
             if n_levels > 1:
                 prov["step_level"] = lvl
                 prov["step_count"] = n_levels
@@ -1460,6 +1951,49 @@ def build_pitched_roof_from_spots(
     }
 
 
+def _build_beam_grid_footprint(
+    beams: list[dict],
+    cols: list[dict] | None = None,
+    walls: list[dict] | None = None,
+    *,
+    join_buffer_mm: float = 400.0,
+    min_area_mm2: float = 4_000_000.0,
+) -> Polygon | object | None:
+    """
+    基于结构梁网（辅以同层柱/墙）闭合真实板/屋面外廓：
+    结构梁在柱边收口常留 300–400 mm 端距，用 `join_buffer_mm=400 mm` 方角闭合并填充外环后
+    等距回缩 `400 mm`，可精确还原梁外皮边界，不依赖下层轮廓复制，也不把 9 m×8.8 m 开敞梁格误拆成碎片。
+    """
+    parts: list[Polygon] = []
+    for src in (beams, cols or (), walls or ()):
+        for el in src:
+            prof = el.get("profile_mm") or []
+            if len(prof) < 3:
+                continue
+            try:
+                pg = Polygon(prof)
+                if not pg.is_valid:
+                    pg = pg.buffer(0)
+                if not pg.is_empty and pg.area > 0.0:
+                    parts.append(pg.buffer(float(join_buffer_mm), join_style=2))
+            except Exception:
+                continue
+    if not parts:
+        return None
+    merged = unary_union(parts)
+    comps = _extract_polys(merged)
+    if not comps:
+        return None
+    filled_parts = [Polygon(c.exterior) for c in comps if c.is_valid and c.area > 0.0]
+    if not filled_parts:
+        return None
+    restored = unary_union(filled_parts).buffer(-float(join_buffer_mm), join_style=2)
+    kept = [g for g in _extract_polys(restored) if g.area >= float(min_area_mm2)]
+    if not kept:
+        return None
+    return unary_union(kept)
+
+
 def _polygonize_slab_region(
     walls: list[dict],
     cols: list[dict],
@@ -1471,10 +2005,12 @@ def _polygonize_slab_region(
 ) -> tuple[object | None, dict]:
     """
     基于已对齐结构梁边 + 柱廓 + 墙廓 `polygonize` 生成紧凑真实板区（P1 反幻觉 + WP3 正证据留洞）：
-    - 仅当内环命中明确洞口/中庭文字（`void_texts`）或为超大跨室外天井（面积 >= 120 m² 且内接半径 > 4.5 m 且无普通房间冲突）时保留内环洞口；
+    - 先以 75 mm 贴合闭合常规内墙+梁格；若含 >= 8 根结构梁但 75 mm 下碎片化严重（组件 > 2 且 400 mm 梁柱端距闭合能显著提升完整度），
+      自动切换至 400 mm 梁柱端距闭合（解决无内墙开敞屋面/机房层梁网在柱边断开成孤岛的问题）；
+    - 仅当内环命中明确洞口/中庭文字（`void_texts`）或为超大跨室外天井（面积 >= 300 m² 且内接半径 > 7.5 m）时保留内环洞口；
     - 正常 9m×8.8m 框架柱网房间格室绝不误挖。
     """
-    parts: list[Polygon] = []
+    raw_polys: list[Polygon] = []
     for src in (walls, cols, beams):
         for e in src:
             prof = e.get("profile_mm") or []
@@ -1482,34 +2018,51 @@ def _polygonize_slab_region(
                 continue
             pg = Polygon(prof)
             if pg.is_valid and pg.area > 0:
-                parts.append(pg.buffer(75.0, join_style=2))
-    if not parts:
+                raw_polys.append(pg)
+    if not raw_polys:
         return None, {"closure_ratio": 0.0}
-    merged = unary_union(parts)
-    comps = [merged] if merged.geom_type == "Polygon" else list(getattr(merged, "geoms", []))
-    vt_pts = [(Point(x, y), txt) for x, y, txt in (void_texts or [])]
-    kept_voids: list[Polygon] = []
-    outer_polys: list[Polygon] = []
-    for c in comps:
-        if c.geom_type != "Polygon":
-            continue
-        outer_polys.append(Polygon(c.exterior))
-        for interior in c.interiors:
-            hp = Polygon(interior)
-            if not hp.is_valid or hp.area < 500_000.0:
-                continue
-            has_void_text = any(hp.contains(pt) for pt, _ in vt_pts)
-            is_huge_courtyard = hp.area >= 150_000_000.0 and not hp.buffer(-5500.0).is_empty
-            if has_void_text or is_huge_courtyard:
-                kept_voids.append(hp.buffer(75.0, join_style=2))
 
-    filled = unary_union(outer_polys).buffer(-75.0, join_style=2)
+    vt_pts = [(Point(x, y), txt) for x, y, txt in (void_texts or [])]
+
+    def _close_with_buf(buf_mm: float):
+        merged = unary_union([p.buffer(buf_mm, join_style=2) for p in raw_polys])
+        comps = [merged] if merged.geom_type == "Polygon" else list(getattr(merged, "geoms", []))
+        kept_voids: list[Polygon] = []
+        outer_polys: list[Polygon] = []
+        for c in comps:
+            if c.geom_type != "Polygon":
+                continue
+            outer_polys.append(Polygon(c.exterior))
+            for interior in c.interiors:
+                hp = Polygon(interior)
+                if not hp.is_valid or hp.area < 500_000.0:
+                    continue
+                has_void_text = any(hp.contains(pt) for pt, _ in vt_pts)
+                is_huge_courtyard = hp.area >= 300_000_000.0 and not hp.buffer(-7500.0).is_empty
+                if has_void_text or is_huge_courtyard:
+                    kept_voids.append(hp.buffer(buf_mm, join_style=2))
+        filled = unary_union(outer_polys).buffer(-buf_mm, join_style=2)
+        if not filled.is_empty and kept_voids:
+            diff_v = filled.difference(unary_union(kept_voids))
+            if not diff_v.is_empty and diff_v.area > filled.area * 0.25:
+                filled = diff_v
+        return filled, len(comps), len(kept_voids)
+
+    filled, raw_comp_cnt, kept_void_cnt = _close_with_buf(75.0)
+    used_buf = 75.0
+    if len(beams) >= 8 and (filled.is_empty or raw_comp_cnt > 2):
+        filled_400, comp_cnt_400, voids_400 = _close_with_buf(400.0)
+        if (
+            not filled_400.is_empty
+            and (filled.is_empty or (comp_cnt_400 < raw_comp_cnt and filled_400.area >= filled.area * 1.15))
+        ):
+            filled = filled_400
+            raw_comp_cnt = comp_cnt_400
+            kept_void_cnt = voids_400
+            used_buf = 400.0
+
     if filled.is_empty:
         return None, {"closure_ratio": 0.0}
-    if kept_voids:
-        diff_v = filled.difference(unary_union(kept_voids))
-        if not diff_v.is_empty and diff_v.area > filled.area * 0.25:
-            filled = diff_v
     env_area = float(envelope.area) if envelope is not None and not envelope.is_empty else 0.0
     ratio = (float(filled.area) / env_area) if env_area > 0 else 0.0
     gs = [filled] if filled.geom_type == "Polygon" else [g for g in getattr(filled, "geoms", []) if g.geom_type == "Polygon"]
@@ -1525,7 +2078,8 @@ def _polygonize_slab_region(
         "beam_count": len(beams),
         "column_count": len(cols),
         "wall_count": len(walls),
-        "preserved_voids": len(kept_voids),
+        "preserved_voids": kept_void_cnt,
+        "join_buffer_mm": used_buf,
     }
     if ratio < min_ratio:
         return None, info
@@ -1533,9 +2087,12 @@ def _polygonize_slab_region(
 
 
 def _dedupe_overlapping_slabs(slabs: list[dict]) -> list[dict]:
-    """去除同标高高度重叠的重复楼板/屋面板（面积重叠 > 80% 且顶标高差 <= 50 mm，保留内洞语义）。"""
+    """去除同标高高度重叠的重复楼板/屋面板（面积重叠 > 80% 且顶标高差 <= 50 mm，保留内洞与筏板语义）。"""
+    def _is_found(rec: dict) -> bool:
+        return rec.get("ifc_class") == "IfcFooting" or rec.get("predefined_type") == "BASESLAB"
+
     kept: list[dict] = []
-    kept_polys: list[tuple[Polygon, float, float]] = []
+    kept_polys: list[tuple[Polygon, float, float, int]] = []
     for sl in slabs:
         if sl.get("geometry_type", "vertical_extrusion") != "vertical_extrusion":
             kept.append(sl)
@@ -1552,18 +2109,36 @@ def _dedupe_overlapping_slabs(slabs: list[dict]) -> list[dict]:
             kept.append(sl)
             continue
         zt = float(sl.get("z_top_mm", 0.0))
+        sl_is_found = _is_found(sl)
         is_dup = False
-        for kp, kzt, karea in kept_polys:
+        replaced_idx: int | None = None
+        for k_idx, (kp, kzt, karea, kept_pos) in enumerate(kept_polys):
             if abs(zt - kzt) > 50.0:
                 continue
-            if pg.intersects(kp):
-                inter_a = pg.intersection(kp).area
-                if inter_a / min(pg.area, karea) > 0.80:
-                    is_dup = True
-                    break
-        if not is_dup:
+            if not pg.intersects(kp):
+                continue
+            inter_a = pg.intersection(kp).area
+            if inter_a / min(pg.area, karea) <= 0.80:
+                continue
+            kept_rec = kept[kept_pos]
+            kept_is_found = _is_found(kept_rec)
+            if sl_is_found and not kept_is_found:
+                # 筏板 BASESLAB 与同标高薄楼板重合时，保留结构筏板替代冗余楼板，绝不丢弃基础
+                if sl.get("predefined_type") == "BASESLAB" and kept_rec.get("predefined_type") == "FLOOR":
+                    replaced_idx = k_idx
+                continue
+            if (not sl_is_found) and kept_is_found:
+                continue
+            is_dup = True
+            break
+        if replaced_idx is not None:
+            kept_pos = kept_polys[replaced_idx][3]
+            kept[kept_pos] = sl
+            kept_polys[replaced_idx] = (pg, zt, pg.area, kept_pos)
+        elif not is_dup:
+            kept_pos = len(kept)
             kept.append(sl)
-            kept_polys.append((pg, zt, pg.area))
+            kept_polys.append((pg, zt, pg.area, kept_pos))
     return kept
 
 
@@ -1715,8 +2290,10 @@ def apply_area_conserving_drop_slabs(
     prof = main_slab.get("profile_mm") or []
     if len(prof) < 3:
         return [main_slab], []
+    from shapely import set_precision as _set_precision
+
     try:
-        main_poly = Polygon(prof, main_slab.get("holes_mm") or []).buffer(0)
+        main_poly = _set_precision(Polygon(prof, main_slab.get("holes_mm") or []).buffer(0), 0.01).buffer(0)
     except Exception:
         return [main_slab], []
     if main_poly.is_empty or main_poly.area < 1000.0:
@@ -1744,7 +2321,9 @@ def apply_area_conserving_drop_slabs(
             continue
         try:
             avail = main_poly if claimed_geom is None else main_poly.difference(claimed_geom)
-            clipped = raw_geom.buffer(0).intersection(avail)
+            snapped_raw = _set_precision(raw_geom.buffer(0), 0.01).buffer(0)
+            # 若降板边界与主板外边仅差 < 2 mm（如 CAD 轴网配准亚毫米残差），轻微外扩贴齐主板外边消除针状碎边
+            clipped = _set_precision(snapped_raw.intersection(avail), 0.01).buffer(0)
         except Exception:
             continue
         dz_polys = [p for p in _extract_polys(clipped) if p.area >= 1000.0]
@@ -1752,17 +2331,19 @@ def apply_area_conserving_drop_slabs(
             continue
         clipped_zones.append((dz, dz_polys))
         all_drop_polys.extend(dz_polys)
-        claimed_geom = unary_union(all_drop_polys)
+        claimed_geom = _set_precision(unary_union(all_drop_polys), 0.01).buffer(0)
 
     if not all_drop_polys or claimed_geom is None:
         return [main_slab], []
 
-    rem_geom = main_poly.difference(claimed_geom)
+    rem_geom = _set_precision(main_poly.difference(claimed_geom), 0.01).buffer(0)
+    # 清除边界亚毫米针状毛刺（< 0.5 mm 宽），同时保持大面积精确守恒
     main_polys = [p for p in _extract_polys(rem_geom) if p.area >= 100.0]
 
-    # 严格面积守恒校验 + 零重叠校验
+    # 严格面积守恒校验 + 零重叠校验（容许亚毫米网格吸附误差 <= 50 mm² = 0.00005 m²）
+    area_tol_mm2 = max(1.0, min(50.0, area_before * 1e-6))
     area_after = sum(p.area for p in main_polys) + sum(p.area for p in all_drop_polys)
-    if abs(area_after - area_before) >= 1.0:
+    if abs(area_after - area_before) >= area_tol_mm2:
         return [main_slab], []
     for mp in main_polys:
         if mp.intersection(claimed_geom).area >= 1.0:
@@ -1777,6 +2358,12 @@ def apply_area_conserving_drop_slabs(
     updated_main: list[dict] = []
     for idx, mp in enumerate(main_polys):
         converted = _poly_to_exact_profile_and_holes(mp)
+        if converted is None:
+            # 清除因亚毫米边界贴合产生的微米级针状回折（buffer(-0.05).buffer(+0.05) 等价于微米开运算）
+            mp_clean = mp.buffer(-0.05, join_style=2).buffer(0.05, join_style=2)
+            clean_parts = [p for p in _extract_polys(mp_clean) if p.area >= 100.0]
+            if len(clean_parts) == 1:
+                converted = _poly_to_exact_profile_and_holes(clean_parts[0])
         if converted is None:
             return [main_slab], []
         outer_c, holes_c = converted
@@ -1860,7 +2447,7 @@ def apply_area_conserving_drop_slabs(
         Polygon(r["profile_mm"], r.get("holes_mm") or []).area
         for r in (updated_main + drop_records)
     )
-    if abs(final_area - area_before) >= 1.0:
+    if abs(final_area - area_before) >= area_tol_mm2:
         return [main_slab], []
     return updated_main, drop_records
 
@@ -2009,21 +2596,36 @@ def _extract_struct_slab_holes(
     return hole_polys, _clean_handles_list(hole_handles)
 
 
+def _get_storey_slab_plans(
+    struct_info: dict | None,
+    storey_id: str,
+) -> list[dict]:
+    """返回指定楼层全部已对齐结构板图（用于跨配筋图/布置图合并读取图例、阴影与默认板厚）。"""
+    if not struct_info:
+        return []
+    return [
+        p for p in (struct_info.get("slab_plans") or [])
+        if storey_id in (p.get("target_storey_ids") or [])
+    ]
+
+
 def _resolve_storey_slab_thickness_and_plan(
     struct_info: dict | None,
     storey_id: str,
     default_slab_thickness_mm: float,
 ) -> tuple[float, float | None, dict | None]:
     """
-    解析指定楼层的有效板厚、可选空心板阴影区板厚及匹配的板图视图：
-    返回 `(effective_thk_mm, hollow_shaded_thk_mm, matched_slab_plan)`。
+    解析指定楼层的有效板厚、可选空心板阴影区板厚及首选板图视图：
+    优先级：
+    1. 空心板结构施工图；
+    2. 屋面/闷顶层显式 `roof_default_thickness_mm`；
+    3. 显式全局主默认板厚 `primary_default_thickness_mm`（`未注明板厚均为` / `楼板厚度均为`），
+       严禁同层另一张板配筋图的局部 `h=140/150` 盖过主默认板厚；
+    4. 兜底 `default_thickness_mm` -> 全局 `default_slab_thickness_mm`。
     """
     if not struct_info:
         return float(default_slab_thickness_mm), None, None
-    slab_plans = [
-        p for p in (struct_info.get("slab_plans") or [])
-        if storey_id in (p.get("target_storey_ids") or [])
-    ]
+    slab_plans = _get_storey_slab_plans(struct_info, storey_id)
     # 优先匹配空心板结构施工图
     hollow_plans = [
         p for p in slab_plans
@@ -2043,16 +2645,345 @@ def _resolve_storey_slab_thickness_and_plan(
         eff = float(h_def) if h_def is not None else float(default_slab_thickness_mm)
         return eff, (float(h_sh) if h_sh is not None else None), hp
 
-    # 次优：本层普通板图的显式默认板厚（区分普通楼板与屋面板）
+    # 屋面/闷顶层优先匹配显式屋面板默认厚
+    if storey_id in ("RF", "ATTIC"):
+        for sp in slab_plans:
+            sspecs = sp.get("slab_thickness_specs") or {}
+            if sspecs.get("roof_default_thickness_mm") is not None:
+                return float(sspecs["roof_default_thickness_mm"]), None, sp
+
+    # 次优：本层板图的显式主默认板厚（未注明板厚均为 / 楼板厚度均为），防止局部 h=140/150 污染整层
     for sp in slab_plans:
         sspecs = sp.get("slab_thickness_specs") or {}
-        if storey_id in ("RF", "ATTIC") and sspecs.get("roof_default_thickness_mm") is not None:
-            return float(sspecs["roof_default_thickness_mm"]), None, sp
+        if sspecs.get("primary_default_thickness_mm") is not None:
+            return float(sspecs["primary_default_thickness_mm"]), None, sp
+
+    for sp in slab_plans:
+        sspecs = sp.get("slab_thickness_specs") or {}
         if sspecs.get("default_thickness_mm") is not None:
             return float(sspecs["default_thickness_mm"]), None, sp
     if slab_plans:
         return float(default_slab_thickness_mm), None, slab_plans[0]
     return float(default_slab_thickness_mm), None, None
+
+
+def _norm_hatch_pattern_name(raw: str | None) -> str:
+    return decode_dxf_escapes(str(raw or "")).strip().upper()
+
+
+def _is_excluded_slab_hatch_layer(layer_name: str) -> bool:
+    dly = decode_layer_name(layer_name)
+    u = dly.upper()
+    if any(sk in u for sk in ("COL", "WALL", "REIN", "DIM", "AXIS", "GRID", "TK", "FRAME", "HOLE", "CW-HATCH")):
+        return True
+    if any(sk in dly for sk in ("柱", "墙", "钢筋", "详图", "标注", "轴", "图框", "洞口")):
+        return True
+    return False
+
+
+def _get_doc_slab_hatch_cache(doc_struct) -> list[dict]:
+    """按文档缓存结构图全部候选 HATCH（避免跨标准层重复遍历 modelspace）。"""
+    cache_attr = "_cad2bim_slab_hatch_cache"
+    cached = getattr(doc_struct, cache_attr, None)
+    if cached is not None:
+        return cached
+    out: list[dict] = []
+    if doc_struct is None:
+        return out
+    for h_ent in doc_struct.modelspace().query("HATCH"):
+        raw_layer = str(h_ent.dxf.get("layer", "") or "")
+        if _is_excluded_slab_hatch_layer(raw_layer):
+            continue
+        polys = _hatch_to_polygons(h_ent)
+        if not polys:
+            continue
+        h_tok, _ = resolve_entity_handle_and_path(h_ent)
+        pat = _norm_hatch_pattern_name(h_ent.dxf.get("pattern_name", ""))
+        sc = float(h_ent.dxf.get("pattern_scale", 0.0) or 0.0)
+        ang = float(h_ent.dxf.get("pattern_angle", 0.0) or 0.0) % 180.0
+        dly = decode_layer_name(raw_layer)
+        for p in polys:
+            if p.area < 10_000.0:
+                continue
+            c = p.centroid
+            out.append({
+                "poly": p,
+                "cx": float(c.x),
+                "cy": float(c.y),
+                "area": float(p.area),
+                "handle": h_tok,
+                "layer": dly,
+                "pattern": pat,
+                "scale": sc,
+                "angle_mod180": ang,
+            })
+    try:
+        setattr(doc_struct, cache_attr, out)
+    except Exception:
+        pass
+    return out
+
+
+def _angles_compatible_mod180(a: float, b: float, tol_deg: float = 3.0) -> bool:
+    diff = abs((a % 180.0) - (b % 180.0))
+    return min(diff, 180.0 - diff) <= tol_deg
+
+
+def _extract_legend_and_shaded_slab_zones(
+    doc_struct,
+    slab_plans: list[dict],
+    host_slab_geom,
+    *,
+    storey_id: str,
+    base_z_top_mm: float,
+    base_role: SurfaceRole,
+    slab_thk_mm: float,
+    held_out: list[dict] | None = None,
+) -> list[dict]:
+    """
+    通用图例型与阴影型楼板局部降板/局部加厚分区提取器（零题号硬编码）：
+    - 通道 A（引号内嵌图例块）：从 `图中用“   ”标出的楼板，板顶标高为Hs-0.10 / 板厚200mm`
+      定位文字附近的小面积图例 HATCH（0.02–1.2 m²），按 `(pattern_name, angle)` 匹配同视图内
+      落入主楼板范围内的楼板填充（不强制要求 pattern_scale 或图层名一致）；
+    - 通道 B（阴影语义说明）：从 `阴影部分的楼板标高降40mm`（排除空心板厚度阴影）匹配对齐板图内
+      落入主楼板范围内的主导图案填充组；仅当单一主导图案覆盖 <= 45% 主板面积时确定性提交，
+      多图案歧义或基准面冲突时透明记入 `held_out`（供 AI `slab_scope_v1` 消歧，离线不猜）；
+    - 全部 Z 值严格通过 `resolve_slab_zone_z` 校验，禁止完成面污染与双重扣减。
+    """
+    if doc_struct is None or not slab_plans or host_slab_geom is None or host_slab_geom.is_empty:
+        return []
+    host_area = float(host_slab_geom.area)
+    if host_area < 1_000_000.0:
+        return []
+
+    hatch_cache = _get_doc_slab_hatch_cache(doc_struct)
+    if not hatch_cache:
+        return []
+
+    zones: list[dict] = []
+    emitted_polys: list[Polygon] = []
+
+    def _overlaps_existing(pg: Polygon) -> bool:
+        for prev in emitted_polys:
+            if prev.intersects(pg):
+                ia = prev.intersection(pg).area
+                if ia / min(prev.area, pg.area) > 0.65:
+                    return True
+        return False
+
+    for plan in slab_plans:
+        mat = (plan.get("frame") or {}).get("transform_2d")
+        bbox = plan.get("bbox_mm")
+        if not mat or not bbox or len(bbox) < 4:
+            continue
+        vid = str(plan.get("view_id") or "")
+        specs = plan.get("slab_thickness_specs") or {}
+        bx0, by0, bx1, by1 = (float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
+
+        in_view = [
+            item for item in hatch_cache
+            if bx0 <= item["cx"] <= bx1 and by0 <= item["cy"] <= by1
+        ]
+        if not in_view:
+            continue
+
+        # 通道 A：引号内嵌图例块规则（drop_offset / local_thickness）
+        for rule in (specs.get("legend_quoted_rules") or []):
+            r_kind = str(rule.get("kind") or "")
+            if r_kind not in ("drop_offset", "local_thickness"):
+                continue
+            rx, ry = float(rule.get("x", 0.0)), float(rule.get("y", 0.0))
+            # 查找紧邻注释文字右侧引号空白处的小面积图例填充（0.02..1.5 m²）
+            swatches = [
+                item for item in in_view
+                if 20_000.0 <= item["area"] <= 1_500_000.0
+                and -500.0 <= (item["cx"] - rx) <= 9000.0
+                and abs(item["cy"] - ry) <= 1200.0
+                and item["pattern"]
+            ]
+            if not swatches:
+                continue
+            swatches.sort(key=lambda it: math.hypot(it["cx"] - rx, it["cy"] - ry))
+            sw = swatches[0]
+            sw_pat = sw["pattern"]
+            sw_ang = sw["angle_mod180"]
+
+            z_res = resolve_slab_zone_z(
+                base_z_mm=base_z_top_mm,
+                base_role=base_role,
+                default_thickness_mm=slab_thk_mm,
+                drop_offset_mm=(float(rule["drop_mm"]) if r_kind == "drop_offset" else None),
+                local_thickness_mm=(float(rule["thickness_mm"]) if r_kind == "local_thickness" else None),
+            )
+            if not z_res.get("ok"):
+                if held_out is not None:
+                    held_out.append({
+                        "element_id": None,
+                        "category": "slab",
+                        "storey_id": storey_id,
+                        "reason_code": f"legend_slab_z_conflict:{z_res.get('status')}",
+                        "evidence_summary": {
+                            "view_id": vid,
+                            "rule": rule,
+                            "reason": z_res.get("reason"),
+                        },
+                    })
+                continue
+
+            for item in in_view:
+                if item is sw or item["area"] < 1_000_000.0:
+                    continue
+                if item["pattern"] != sw_pat or not _angles_compatible_mod180(item["angle_mod180"], sw_ang):
+                    continue
+                try:
+                    g_pg = Polygon([
+                        apply_transform_2d((float(x), float(y)), mat)
+                        for x, y in list(item["poly"].exterior.coords)[:-1]
+                    ]).buffer(0)
+                except Exception:
+                    continue
+                for gp in _extract_polys(g_pg):
+                    if gp.area < 500_000.0 or not gp.intersects(host_slab_geom):
+                        continue
+                    ov = gp.intersection(host_slab_geom).area / gp.area
+                    if ov < 0.45 or _overlaps_existing(gp):
+                        continue
+                    hs = _clean_handles_list([item["handle"], sw["handle"]] + list(rule.get("handles") or []))
+                    src_t = "struct_legend_drop_slab" if r_kind == "drop_offset" else "struct_legend_local_thickness"
+                    id_tag = "LEGEND-DROP" if r_kind == "drop_offset" else "LEGEND-THK"
+                    zones.append({
+                        "element_id": f"S-{storey_id}-{id_tag}-{len(zones) + 1}",
+                        "polygon": gp,
+                        "z_top_mm": float(z_res["z_top_mm"]),
+                        "thickness_mm": float(z_res["thickness_mm"]),
+                        "label": str(rule.get("text") or src_t),
+                        "handles": hs,
+                        "source_type": src_t,
+                        "file": "structure.dxf",
+                        "view_id": vid,
+                        "extra_prov": {
+                            "surface_role": z_res["surface_role"],
+                            "effective_drop_mm": z_res["effective_drop_mm"],
+                            "legend_pattern": sw_pat,
+                            "legend_swatch_handle": sw["handle"],
+                            "hatch_layer": item["layer"],
+                            "hatch_scale": item["scale"],
+                            "legend_scale": sw["scale"],
+                        },
+                    })
+                    emitted_polys.append(gp)
+
+        # 通道 B：阴影说明降板规则（如 `阴影部分的楼板标高降40mm`，与空心板阴影板厚严格隔离）
+        shaded_drop_mm = specs.get("shaded_drop_mm")
+        if shaded_drop_mm is not None and specs.get("hollow_shaded_mm") is None:
+            z_res = resolve_slab_zone_z(
+                base_z_mm=base_z_top_mm,
+                base_role=base_role,
+                default_thickness_mm=slab_thk_mm,
+                drop_offset_mm=float(shaded_drop_mm),
+            )
+            if not z_res.get("ok"):
+                if held_out is not None:
+                    held_out.append({
+                        "element_id": None,
+                        "category": "slab",
+                        "storey_id": storey_id,
+                        "reason_code": f"shaded_drop_z_conflict:{z_res.get('status')}",
+                        "evidence_summary": {
+                            "view_id": vid,
+                            "shaded_drop_mm": shaded_drop_mm,
+                            "reason": z_res.get("reason"),
+                        },
+                    })
+                continue
+
+            # 按 (pattern, angle_bucket) 聚合落入本层主楼板内的候选阴影 HATCH
+            grouped: dict[tuple[str, int], list[tuple[Polygon, dict]]] = {}
+            for item in in_view:
+                if not (500_000.0 <= item["area"] <= 0.70 * host_area):
+                    continue
+                if item["pattern"] == "SOLID":
+                    continue
+                try:
+                    g_pg = Polygon([
+                        apply_transform_2d((float(x), float(y)), mat)
+                        for x, y in list(item["poly"].exterior.coords)[:-1]
+                    ]).buffer(0)
+                except Exception:
+                    continue
+                for gp in _extract_polys(g_pg):
+                    if gp.area < 500_000.0 or not gp.intersects(host_slab_geom):
+                        continue
+                    if (gp.intersection(host_slab_geom).area / gp.area) < 0.50:
+                        continue
+                    g_key = (item["pattern"] or "UNNAMED", int(round(item["angle_mod180"] / 5.0)) * 5)
+                    grouped.setdefault(g_key, []).append((gp, item))
+
+            if not grouped:
+                continue
+
+            # 统计各图案组覆盖面积，禁止在多图案显著竞争或整体误降 >45% 主板时猜测
+            group_stats = sorted(
+                (
+                    (
+                        unary_union([gp for gp, _ in items]).intersection(host_slab_geom).area,
+                        g_key,
+                        items,
+                    )
+                    for g_key, items in grouped.items()
+                ),
+                key=lambda t: t[0],
+                reverse=True,
+            )
+            top_area, top_key, top_items = group_stats[0]
+            second_area = group_stats[1][0] if len(group_stats) >= 2 else 0.0
+            ambiguous_pattern = second_area >= 0.25 * top_area and second_area >= 5_000_000.0
+            over_ratio = (top_area / host_area) > 0.45
+            if ambiguous_pattern or over_ratio:
+                if held_out is not None:
+                    held_out.append({
+                        "element_id": None,
+                        "category": "slab",
+                        "storey_id": storey_id,
+                        "reason_code": "ambiguous_shaded_drop_hatch" if ambiguous_pattern else "shaded_drop_area_exceeds_guard",
+                        "evidence_summary": {
+                            "view_id": vid,
+                            "shaded_drop_mm": shaded_drop_mm,
+                            "top_pattern": top_key[0],
+                            "top_area_m2": round(top_area / 1e6, 2),
+                            "second_area_m2": round(second_area / 1e6, 2),
+                            "host_area_m2": round(host_area / 1e6, 2),
+                        },
+                    })
+                continue
+
+            note_hs = list(specs.get("shaded_drop_handles") or [])
+            note_txt = str(specs.get("shaded_drop_text") or f"shaded_drop_{int(round(shaded_drop_mm))}mm")
+            for gp, item in top_items:
+                if _overlaps_existing(gp):
+                    continue
+                hs = _clean_handles_list([item["handle"]] + note_hs)
+                zones.append({
+                    "element_id": f"S-{storey_id}-SHADED-DROP-{len(zones) + 1}",
+                    "polygon": gp,
+                    "z_top_mm": float(z_res["z_top_mm"]),
+                    "thickness_mm": float(z_res["thickness_mm"]),
+                    "label": note_txt,
+                    "handles": hs,
+                    "source_type": "struct_shaded_drop_slab",
+                    "file": "structure.dxf",
+                    "view_id": vid,
+                    "extra_prov": {
+                        "surface_role": z_res["surface_role"],
+                        "effective_drop_mm": z_res["effective_drop_mm"],
+                        "hatch_pattern": item["pattern"],
+                        "hatch_layer": item["layer"],
+                        "hatch_scale": item["scale"],
+                    },
+                })
+                emitted_polys.append(gp)
+
+    return zones
 
 
 def _extract_hollow_shaded_zones(
@@ -2346,6 +3277,192 @@ def _extract_arch_room_labels_for_storey(
     return out
 
 
+def build_penthouse_wall_enclosure_roofs(
+    rf_walls: list[dict],
+    existing_slabs: list[dict],
+    storey_elev_map: dict[str, dict],
+    slab_thickness_mm: float = 120.0,
+    *,
+    rf_openings: list[dict] | None = None,
+    rf_columns: list[dict] | None = None,
+    min_wall_height_mm: float = 1800.0,
+    min_room_area_mm2: float = 6_000_000.0,
+    min_room_dim_mm: float = 2000.0,
+) -> list[dict]:
+    """
+    基于顶层（RF）通高非女儿墙闭合围合房间自动补建出屋面机房/楼梯间屋面盖板：
+    - 仅采纳非女儿墙且净高 >= 1800 mm、顶标高高于最高楼层 + 1800 mm 的墙体；
+    - 两阶段形态闭缝（400 mm 贴合墙/门窗/柱 -> 对仍未闭合墙段 950 mm 跨越未建洞口门窗缝）提取外轮廓；
+    - 严格校验闭合面积 >= 6 m²、最小旋转外接矩形双边 >= 2000 mm 及内缩 900 mm 非空（杜绝单道直墙或 L/U 型女儿墙误生盖板）；
+    - 若已有同标高（±400 mm）ROOF 盖板覆盖 >= 50% 则跳过，防止重复建板；
+    - 保留围合墙体真实 DXF 句柄（零 P08 缺失句柄）。
+    """
+    if not rf_walls or not storey_elev_map:
+        return []
+
+    max_storey_z = max(float(storey_elev_map[s]["z_bottom_mm"]) for s in storey_elev_map)
+    top_st_id = max(storey_elev_map.keys(), key=lambda s: float(storey_elev_map[s]["z_bottom_mm"]))
+    top_st_name = storey_elev_map[top_st_id]["storey_name"]
+
+    tall_items: list[tuple[dict, Polygon, float]] = []
+    for w in rf_walls:
+        prov = w.get("provenance") or {}
+        if (
+            prov.get("rf_wall_role") == "parapet"
+            or str(prov.get("source_type") or "") == "roof_parapet_wall"
+            or str(prov.get("source_detail") or "") == "roof_parapet_wall"
+        ):
+            continue
+        zb = w.get("z_bottom_mm")
+        zt = w.get("z_top_mm")
+        prof = w.get("profile_mm") or []
+        if zb is None or zt is None or len(prof) < 3:
+            continue
+        zb_f, zt_f = float(zb), float(zt)
+        if (zt_f - zb_f) < float(min_wall_height_mm) or zt_f <= max_storey_z + float(min_wall_height_mm):
+            continue
+        try:
+            wp = Polygon(prof)
+            if not wp.is_valid:
+                wp = wp.buffer(0)
+            if wp.is_empty or wp.area <= 0.0:
+                continue
+        except Exception:
+            continue
+        for pg_w in _extract_polys(wp):
+            if pg_w.area > 0.0:
+                tall_items.append((w, pg_w, zt_f))
+
+    if not tall_items:
+        return []
+
+    tall_union_400 = unary_union([it[1].buffer(400.0, join_style=2) for it in tall_items])
+    aux_polys: list[Polygon] = []
+    for aux_list in (rf_openings or (), rf_columns or ()):
+        for el in aux_list:
+            prof = el.get("profile_mm") or []
+            if len(prof) < 3:
+                continue
+            try:
+                ap = Polygon(prof)
+                if not ap.is_valid:
+                    ap = ap.buffer(0)
+                if not ap.is_empty and ap.area > 0.0 and ap.intersects(tall_union_400):
+                    aux_polys.extend(_extract_polys(ap))
+            except Exception:
+                continue
+
+    def _mrr_min_dim(pg: Polygon) -> float:
+        mrr = pg.minimum_rotated_rectangle
+        if mrr.geom_type != "Polygon":
+            return 0.0
+        cs = list(mrr.exterior.coords)
+        if len(cs) < 5:
+            return 0.0
+        e1 = math.hypot(cs[1][0] - cs[0][0], cs[1][1] - cs[0][1])
+        e2 = math.hypot(cs[2][0] - cs[1][0], cs[2][1] - cs[1][1])
+        return min(e1, e2)
+
+    def _is_valid_room_envelope(pg: Polygon) -> bool:
+        if pg.area < float(min_room_area_mm2):
+            return False
+        if _mrr_min_dim(pg) < float(min_room_dim_mm):
+            return False
+        core = pg.buffer(-900.0, join_style=2)
+        if core.is_empty or core.area <= 0.0:
+            return False
+        return True
+
+    covered_wall_indices: set[int] = set()
+    emitted_caps: list[dict] = []
+    emitted_polys_with_z: list[tuple[Polygon, float]] = []
+
+    # 收集既有 ROOF 盖板（用于 >=50% 同标高防重）
+    existing_roof_polys: list[tuple[Polygon, float]] = []
+    for sl in existing_slabs or ():
+        if sl.get("predefined_type") != "ROOF" and sl.get("ifc_class") != "IfcRoof":
+            continue
+        s_zt = sl.get("z_top_mm")
+        s_prof = sl.get("profile_mm") or []
+        if s_zt is None or len(s_prof) < 3:
+            continue
+        try:
+            sp = Polygon(s_prof, sl.get("holes_mm") or [])
+            if not sp.is_valid:
+                sp = sp.buffer(0)
+            if not sp.is_empty and sp.area > 0.0:
+                existing_roof_polys.append((sp, float(s_zt)))
+        except Exception:
+            continue
+
+    # 预先统计已有 S-PENTHOUSE-WALL-CAP-* 最大编号防撞号
+    cap_seq = 0
+    for sl in existing_slabs or ():
+        m_cap = re.match(r"^S-PENTHOUSE-WALL-CAP-(\d+)$", str(sl.get("element_id") or ""))
+        if m_cap:
+            cap_seq = max(cap_seq, int(m_cap.group(1)))
+
+    for close_r in (400.0, 950.0):
+        rem_indices = [i for i in range(len(tall_items)) if i not in covered_wall_indices]
+        if not rem_indices:
+            break
+        rem_wall_polys = [tall_items[i][1] for i in rem_indices]
+        rem_union_chk = unary_union([p.buffer(close_r, join_style=2) for p in rem_wall_polys])
+        shapes = [p.buffer(close_r, join_style=2) for p in rem_wall_polys]
+        for ap in aux_polys:
+            if ap.intersects(rem_union_chk):
+                shapes.append(ap.buffer(close_r, join_style=2))
+        merged = unary_union(shapes)
+        comps = _extract_polys(merged)
+        for comp in comps:
+            closed_raw = Polygon(comp.exterior).buffer(-close_r, join_style=2)
+            for cand_pg in _extract_polys(closed_raw):
+                if not _is_valid_room_envelope(cand_pg):
+                    continue
+                hit_indices = [
+                    i for i in rem_indices
+                    if cand_pg.buffer(300.0, join_style=2).intersects(tall_items[i][1])
+                ]
+                has_ring_wall = any(len(tall_items[i][1].interiors) > 0 for i in hit_indices)
+                if len(hit_indices) < 3 and not has_ring_wall:
+                    continue
+                zts = sorted(tall_items[i][2] for i in hit_indices)
+                mid = len(zts) // 2
+                wall_top = zts[mid] if (len(zts) % 2 == 1) else 0.5 * (zts[mid - 1] + zts[mid])
+
+                # 检查是否已被同标高（±400 mm）ROOF 盖板覆盖 >= 50%
+                same_z_roofs = [
+                    sp for sp, sz in (existing_roof_polys + emitted_polys_with_z)
+                    if abs(sz - wall_top) <= 400.0 and sp.intersects(cand_pg)
+                ]
+                if same_z_roofs:
+                    cov_area = unary_union(same_z_roofs).intersection(cand_pg).area
+                    if cov_area / cand_pg.area >= 0.50:
+                        covered_wall_indices.update(hit_indices)
+                        continue
+
+                cap_seq += 1
+                comp_walls = [tall_items[i][0] for i in hit_indices]
+                cap_recs = _poly_to_slab_records(
+                    cand_pg,
+                    f"S-PENTHOUSE-WALL-CAP-{cap_seq}",
+                    "ROOF",
+                    top_st_id,
+                    top_st_name,
+                    wall_top,
+                    slab_thickness_mm,
+                    "penthouse_wall_enclosure_roof",
+                    source_handles=_collect_source_handles(comp_walls),
+                    source_file="architecture.dxf",
+                )
+                if cap_recs:
+                    emitted_caps.extend(cap_recs)
+                    emitted_polys_with_z.append((cand_pg, wall_top))
+                    covered_wall_indices.update(hit_indices)
+
+    return emitted_caps
+
+
 def build_approx_slabs_from_walls(
     walls_by_storey: dict[str, list[dict]],
     storey_elev_map: dict[str, dict],
@@ -2372,6 +3489,7 @@ def build_approx_slabs_from_walls(
     allow_delaunay_fallback: bool = True,
     strict_pitched_roof: bool = False,
     polygonize_slabs: bool = True,
+    rf_walls: list[dict] | None = None,
     held_out: list[dict] | None = None,
 ) -> list[dict]:
     """
@@ -2485,30 +3603,19 @@ def build_approx_slabs_from_walls(
         storey_thk, hollow_shaded_thk, matched_slab_plan = _resolve_storey_slab_thickness_and_plan(
             struct_info, storey_id, slab_thickness_mm
         )
+        storey_slab_plans = _get_storey_slab_plans(struct_info, storey_id)
 
         floor_fb: list[str] = list(slab_fb)
         if elev.get("struct_top_z_mm") is not None and not elev.get("struct_level_fallback"):
             z_top = float(elev["struct_top_z_mm"])
+            base_z_role = SurfaceRole.STRUCTURAL_TOP
         else:
             z_top = float(elev["z_bottom_mm"])
+            base_z_role = SurfaceRole.ARCH_FINISH
             if elev.get("struct_level_fallback"):
                 floor_fb.append("level_fallback:struct_from_arch")
-        floor_recs = _poly_to_slab_records(
-            slab_geom,
-            f"S-{storey_id}-FLOOR",
-            "FLOOR",
-            storey_id,
-            elev["storey_name"],
-            z_top,
-            storey_thk,
-            slab_src,
-            fallback_reasons=floor_fb,
-            extra_prov=slab_extra,
-            source_handles=slab_src_handles,
-            source_file=slab_src_file,
-        )
 
-        # 空心板阴影区域（如 290 mm vs 340/700 mm）与显式结构图降板分区面积守恒扣分（独立编号防 P08 重名）
+        # 空心板阴影区域（如 290 mm vs 340/700 mm）、显式结构图降板及图例/阴影降板分区面积守恒扣分
         storey_local_zones: list[dict] = []
         if hollow_shaded_thk is not None and matched_slab_plan is not None and abs(hollow_shaded_thk - storey_thk) > 1.0:
             storey_local_zones.extend(
@@ -2518,6 +3625,19 @@ def build_approx_slabs_from_walls(
                     hollow_shaded_thk,
                     z_top,
                     id_prefix=f"S-{storey_id}-HOLLOW-SHADED",
+                )
+            )
+        if storey_slab_plans:
+            storey_local_zones.extend(
+                _extract_legend_and_shaded_slab_zones(
+                    doc_struct,
+                    storey_slab_plans,
+                    slab_geom,
+                    storey_id=storey_id,
+                    base_z_top_mm=z_top,
+                    base_role=base_z_role,
+                    slab_thk_mm=storey_thk,
+                    held_out=held_out,
                 )
             )
         if matched_slab_plan is not None:
@@ -2530,6 +3650,69 @@ def build_approx_slabs_from_walls(
                     id_prefix=f"S-{storey_id}-STRUCT-DROP",
                 )
             )
+
+        # 若 Tier-1 图例降板/局部板厚填充落入本层结构外框内且覆盖了 beam_col_polygonize_slab 未闭合的阳台/悬挑板带，
+        # 先把其真实图纸轮廓并入主板范围（同步避让楼梯井与板洞），避免露台板带漏空导致边梁悬空及临空栏杆误杀。
+        if storey_local_zones and slab_geom is not None and not slab_geom.is_empty:
+            support_base = (
+                unary_union([slab_geom, envelope_geom]).buffer(300.0, join_style=2)
+                if (envelope_geom is not None and not envelope_geom.is_empty)
+                else slab_geom.buffer(300.0, join_style=2)
+            )
+            bbox_guard = slab_geom.envelope.buffer(150.0, join_style=2)
+            well_guard = None
+            if s_idx > 0:
+                _hs = list(wells_map.get(storey_id, [])) or list(wells_map.get(sorted_sids[s_idx - 1], []))
+                if _hs:
+                    well_guard = unary_union([h for h in _hs if h.is_valid and h.area > 0])
+            sh_guard = (
+                unary_union([h for h in struct_holes if h.is_valid and h.area > 0])
+                if struct_holes else None
+            )
+            extra_drop_fills: list[Polygon] = []
+            extra_drop_hs: list[str] = []
+            for dz in storey_local_zones:
+                if dz.get("source_type") not in ("struct_legend_drop_slab", "struct_legend_local_thickness"):
+                    continue
+                dz_p = dz.get("polygon")
+                if dz_p is None or dz_p.is_empty or not dz_p.is_valid or dz_p.area < 500_000.0:
+                    continue
+                if dz_p.intersection(bbox_guard).area / dz_p.area < 0.95:
+                    continue
+                if dz_p.intersection(support_base).area / dz_p.area < 0.75:
+                    continue
+                ext_gap = dz_p.difference(slab_geom)
+                if ext_gap.is_empty or ext_gap.area < 500_000.0:
+                    continue
+                add_p = dz_p
+                if well_guard is not None and not well_guard.is_empty:
+                    add_p = add_p.difference(well_guard)
+                if sh_guard is not None and not sh_guard.is_empty:
+                    add_p = add_p.difference(sh_guard)
+                if not add_p.is_empty and add_p.area >= 500_000.0:
+                    extra_drop_fills.append(add_p)
+                    extra_drop_hs.extend(_clean_handles_list(dz.get("handles")))
+            if extra_drop_fills:
+                slab_geom = unary_union([slab_geom] + extra_drop_fills).buffer(0)
+                storey_outer_geoms[storey_id] = slab_geom
+                if s_idx == 0:
+                    lowest_slab_geom = slab_geom
+                slab_src_handles = _clean_handles_list(slab_src_handles + extra_drop_hs)[:16]
+
+        floor_recs = _poly_to_slab_records(
+            slab_geom,
+            f"S-{storey_id}-FLOOR",
+            "FLOOR",
+            storey_id,
+            elev["storey_name"],
+            z_top,
+            storey_thk,
+            slab_src,
+            fallback_reasons=floor_fb,
+            extra_prov={**slab_extra, "surface_role": base_z_role.value},
+            source_handles=slab_src_handles,
+            source_file=slab_src_file,
+        )
         if storey_local_zones and floor_recs:
             refined_floors: list[dict] = []
             for frec in floor_recs:
@@ -2545,18 +3728,111 @@ def build_approx_slabs_from_walls(
             cap_thk, cap_hollow_shaded_thk, cap_slab_plan = _resolve_storey_slab_thickness_and_plan(
                 struct_info, cap_sid, slab_thickness_mm
             )
+            cap_slab_plans = _get_storey_slab_plans(struct_info, cap_sid)
             cap_fb: list[str] = list(slab_fb)
             if elev.get("cap_struct_top_z_mm") is not None and not elev.get("cap_struct_level_fallback"):
                 cap_top = float(elev["cap_struct_top_z_mm"])
+                cap_role = SurfaceRole.STRUCTURAL_TOP
             else:
                 cap_top = float(elev["z_top_mm"])
+                cap_role = SurfaceRole.ARCH_FINISH
                 if elev.get("cap_struct_level_fallback"):
                     cap_fb.append("level_fallback:struct_from_arch")
-            cap_geom = (
+
+            # 优先由目标屋面层自身结构梁网独立恢复盖板轮廓，禁止盲目把下层大屋面整片复制到小机房屋面！
+            cap_own_beams = [
+                b for blist in beams_map.values() for b in blist
+                if b.get("z_top_mm") is not None and abs(float(b["z_top_mm"]) - cap_top) <= 300.0
+            ]
+            cap_own_cols = cols_map.get(cap_sid, [])
+            cap_own_walls = walls_by_storey.get(cap_sid, [])
+            cap_src = "wall_col_beam_envelope_roof"
+            cap_src_handles = slab_src_handles
+            cap_src_file = slab_src_file
+            cap_geom = None
+            slab_outer = (
                 unary_union([Polygon(g.exterior) for g in slab_geom.geoms if g.geom_type == "Polygon"])
                 if slab_geom.geom_type == "MultiPolygon"
                 else Polygon(slab_geom.exterior)
             )
+            if len(cap_own_beams) >= 4:
+                cap_beam_fp = _build_beam_grid_footprint(
+                    cap_own_beams,
+                    cap_own_cols,
+                    cap_own_walls,
+                    join_buffer_mm=400.0,
+                    min_area_mm2=4_000_000.0,
+                )
+                if cap_beam_fp is not None and not cap_beam_fp.is_empty:
+                    # 坡屋面建筑的檐口由斜向 IfcRoof 屋面板表达，闷顶/顶层平楼板严格服从顶层结构梁网轮廓，
+                    # 严禁把下层大露台外轮廓复制到顶层盖板；平屋面建筑在 cov_ratio >= 0.65 时仅保留窄悬挑挑檐带
+                    # （内切深度 <= 1300 mm 或面积 < 6 m²），坚决剔除下层大面积退台露空区。
+                    cov_ratio = (
+                        cap_beam_fp.intersection(slab_outer).area / slab_outer.area
+                        if (slab_outer is not None and not slab_outer.is_empty and slab_outer.area > 1.0)
+                        else 0.0
+                    )
+                    if is_pitched_roof:
+                        cap_geom = cap_beam_fp
+                        cap_src = "struct_beam_grid_roof_cap"
+                    elif cov_ratio >= 0.65:
+                        extra_diff = slab_outer.difference(cap_beam_fp)
+                        beam_touch = cap_beam_fp.buffer(50.0, join_style=2)
+                        storey_wall_polys = [
+                            Polygon(w["profile_mm"]).buffer(150.0, join_style=2)
+                            for w in (walls or [])
+                            if len(w.get("profile_mm") or []) >= 3
+                            and (
+                                w.get("z_top_mm") is None
+                                or w.get("z_bottom_mm") is None
+                                or (float(w["z_top_mm"]) - float(w["z_bottom_mm"])) >= 1800.0
+                            )
+                        ]
+                        storey_wall_u = unary_union([p for p in storey_wall_polys if p.is_valid and not p.is_empty]) if storey_wall_polys else None
+                        keep_eaves: list[Polygon] = []
+                        for ep in _extract_polys(extra_diff):
+                            if ep.area < 100_000.0 or not ep.intersects(beam_touch):
+                                continue
+                            is_narrow_eave = (ep.area < 6_000_000.0) or ep.buffer(-650.0, join_style=2).is_empty
+                            if is_narrow_eave:
+                                keep_eaves.append(ep)
+                                continue
+                            # 大块外伸区仅在由本层通高实体墙围合外边（非开放露台）时保留
+                            if storey_wall_u is not None and not storey_wall_u.is_empty:
+                                outer_bdy = ep.boundary.difference(beam_touch)
+                                if outer_bdy.length > 100.0:
+                                    wall_cov = outer_bdy.intersection(storey_wall_u).length / outer_bdy.length
+                                    if wall_cov >= 0.45:
+                                        keep_eaves.append(ep)
+                        if keep_eaves:
+                            cap_geom = unary_union([cap_beam_fp] + keep_eaves).buffer(0)
+                            cap_src = "struct_beam_grid_roof_cap_with_eaves"
+                        else:
+                            cap_geom = cap_beam_fp
+                            cap_src = "struct_beam_grid_roof_cap"
+                    else:
+                        cap_geom = cap_beam_fp
+                        cap_src = "struct_beam_grid_roof_cap"
+                    cap_src_handles = _collect_source_handles(cap_own_beams, cap_own_cols, cap_own_walls)
+                    cap_src_file = "structure.dxf"
+                    cap_fb = [r for r in cap_fb if not r.startswith("slab_envelope_fallback")]
+
+            if cap_geom is None:
+                cap_geom = slab_outer
+                if "lower_footprint_copy_fallback" not in cap_fb:
+                    cap_fb.append("lower_footprint_copy_fallback")
+
+            # 扣减目标屋面结构板图中的 S-HOLE 板洞
+            cap_struct_holes, cap_hole_hs = _extract_struct_slab_holes(doc_struct, struct_info, cap_sid)
+            if cap_struct_holes:
+                ch_u = unary_union([h for h in cap_struct_holes if h.is_valid and h.area > 0])
+                cut_a = ch_u.intersection(cap_geom).area
+                if 0.0 < cut_a <= cap_geom.area * 0.35:
+                    diff_ch = cap_geom.difference(ch_u)
+                    if not diff_ch.is_empty and diff_ch.area > cap_geom.area * 0.4:
+                        cap_geom = diff_ch
+                        cap_src_handles = _clean_handles_list(cap_src_handles + cap_hole_hs)[:16]
+
             cap_recs = _poly_to_slab_records(
                 cap_geom,
                 f"S-{storey_id}-CAP",
@@ -2565,30 +3841,46 @@ def build_approx_slabs_from_walls(
                 elev.get("cap_storey_name", elev["storey_name"]),
                 cap_top,
                 cap_thk,
-                "wall_col_beam_envelope_roof",
+                cap_src,
                 fallback_reasons=cap_fb,
-                extra_prov=slab_extra,
-                source_handles=slab_src_handles,
-                source_file=slab_src_file,
+                extra_prov={**slab_extra, "surface_role": cap_role.value},
+                source_handles=cap_src_handles,
+                source_file=cap_src_file,
             )
+            cap_local_zones: list[dict] = []
             if cap_hollow_shaded_thk is not None and cap_slab_plan is not None and abs(cap_hollow_shaded_thk - cap_thk) > 1.0:
-                cap_sh_zones = _extract_hollow_shaded_zones(
-                    doc_struct,
-                    cap_slab_plan,
-                    cap_hollow_shaded_thk,
-                    cap_top,
-                    id_prefix=f"S-{cap_sid}-CAP-HOLLOW-SHADED",
+                cap_local_zones.extend(
+                    _extract_hollow_shaded_zones(
+                        doc_struct,
+                        cap_slab_plan,
+                        cap_hollow_shaded_thk,
+                        cap_top,
+                        id_prefix=f"S-{cap_sid}-CAP-HOLLOW-SHADED",
+                    )
                 )
-                if cap_sh_zones and cap_recs:
-                    refined_caps: list[dict] = []
-                    for crec in cap_recs:
-                        mc, dc = apply_area_conserving_drop_slabs(crec, cap_sh_zones)
-                        refined_caps.extend(mc)
-                        refined_caps.extend(dc)
-                    cap_recs = refined_caps
+            if cap_slab_plans:
+                cap_local_zones.extend(
+                    _extract_legend_and_shaded_slab_zones(
+                        doc_struct,
+                        cap_slab_plans,
+                        cap_geom,
+                        storey_id=cap_sid,
+                        base_z_top_mm=cap_top,
+                        base_role=cap_role,
+                        slab_thk_mm=cap_thk,
+                        held_out=held_out,
+                    )
+                )
+            if cap_local_zones and cap_recs:
+                refined_caps: list[dict] = []
+                for crec in cap_recs:
+                    mc, dc = apply_area_conserving_drop_slabs(crec, cap_local_zones)
+                    refined_caps.extend(mc)
+                    refined_caps.extend(dc)
+                cap_recs = refined_caps
             slabs.extend(cap_recs)
 
-    # 通用退台/裙房屋面盖板：下层外包络超出上层 > 20 m² 的露空区域自动补建 ROOF 屋面板
+    # 通用退台/裙房屋面盖板：下层外包络超出上层 > 20 m² 的露空区域按多标高梁簇分区补建 ROOF 屋面板
     for i_pair in range(len(sorted_sids) - 1):
         s_low, s_high = sorted_sids[i_pair], sorted_sids[i_pair + 1]
         g_low = storey_outer_geoms.get(s_low)
@@ -2603,13 +3895,39 @@ def build_approx_slabs_from_walls(
         if not exp_polys:
             continue
         exposed = unary_union(exp_polys)
+        exposed_margin = exposed.buffer(400.0, join_style=2)
+        g_high_guard = g_high.buffer(50.0, join_style=2)
+        higher_floor_guards: list[tuple[Polygon, float]] = []
+        for s_up in sorted_sids[i_pair + 2:]:
+            g_up = storey_outer_geoms.get(s_up)
+            if g_up is None or g_up.is_empty:
+                continue
+            ev_up = storey_elev_map[s_up]
+            up_z_ref = (
+                float(ev_up["struct_top_z_mm"])
+                if (ev_up.get("struct_top_z_mm") is not None and not ev_up.get("struct_level_fallback"))
+                else float(ev_up["z_bottom_mm"])
+            )
+            higher_floor_guards.append((g_up.buffer(50.0, join_style=2), up_z_ref))
+
         s_high_zb = float(storey_elev_map[s_high]["z_bottom_mm"])
         hi_elev = storey_elev_map[s_high]
         low_elev = storey_elev_map[s_low]
-        low_z_ref = float(low_elev["struct_top_z_mm"]) if (low_elev.get("struct_top_z_mm") is not None and not low_elev.get("struct_level_fallback")) else float(low_elev["z_bottom_mm"])
+        low_z_ref = (
+            float(low_elev["struct_top_z_mm"])
+            if (low_elev.get("struct_top_z_mm") is not None and not low_elev.get("struct_level_fallback"))
+            else float(low_elev["z_bottom_mm"])
+        )
         setback_fb: list[str] = []
-        beam_zs: list[float] = []
-        setback_beam_elems: list[dict] = []
+        if hi_elev.get("struct_top_z_mm") is not None and not hi_elev.get("struct_level_fallback"):
+            default_roof_z = float(hi_elev["struct_top_z_mm"])
+        else:
+            default_roof_z = s_high_zb
+            if hi_elev.get("struct_level_fallback"):
+                setback_fb.append("level_fallback:struct_from_arch")
+
+        cand_beams: list[tuple[float, dict, Polygon]] = []
+        near_hi_beams: list[tuple[float, dict]] = []
         for blist in beams_map.values():
             for b in blist:
                 bprof = b.get("profile_mm")
@@ -2617,56 +3935,187 @@ def build_approx_slabs_from_walls(
                 if not bprof or len(bprof) < 3 or bzt is None:
                     continue
                 bz = float(bzt)
-                if not (s_high_zb - 300.0 <= bz <= s_high_zb + 1500.0):
+                if not (s_high_zb - 300.0 <= bz <= s_high_zb + 6000.0):
                     continue
                 if abs(bz - low_z_ref) <= 200.0:
                     continue
-                if exposed.contains(Polygon(bprof).centroid):
-                    beam_zs.append(bz)
-                    setback_beam_elems.append(b)
-        if len(beam_zs) >= 3:
-            beam_zs.sort()
-            mid_i = len(beam_zs) // 2
-            roof_z_top = beam_zs[mid_i] if (len(beam_zs) % 2 == 1) else 0.5 * (beam_zs[mid_i - 1] + beam_zs[mid_i])
-        else:
-            if hi_elev.get("struct_top_z_mm") is not None and not hi_elev.get("struct_level_fallback"):
-                roof_z_top = float(hi_elev["struct_top_z_mm"])
+                try:
+                    bp = Polygon(bprof)
+                    if not bp.is_valid:
+                        bp = bp.buffer(0)
+                    if bp.is_empty or bp.area <= 0.0:
+                        continue
+                except Exception:
+                    continue
+                c_pt = bp.centroid
+                in_exposed = exposed.contains(c_pt) or (
+                    exposed_margin.contains(c_pt) and not g_high_guard.contains(c_pt)
+                )
+                if not in_exposed:
+                    continue
+                if any(abs(bz - up_z) <= 450.0 and g_guard.contains(c_pt) for g_guard, up_z in higher_floor_guards):
+                    continue
+                cand_beams.append((bz, b, bp))
+                if bz <= s_high_zb + 1500.0 and exposed.contains(c_pt):
+                    near_hi_beams.append((bz, b))
+
+        # 按标高聚簇（300 mm 容差），每簇 >= 4 根梁构成独立标高裙房屋面分区
+        cand_beams.sort(key=lambda it: it[0])
+        raw_clusters: list[list[tuple[float, dict, Polygon]]] = []
+        for item in cand_beams:
+            if raw_clusters and (item[0] - raw_clusters[-1][0][0]) <= 300.0:
+                raw_clusters[-1].append(item)
             else:
-                roof_z_top = s_high_zb
-                if hi_elev.get("struct_level_fallback"):
-                    setback_fb.append("level_fallback:struct_from_arch")
-        sb_handles = _collect_source_handles(setback_beam_elems, cols_map.get(s_low, []), walls_by_storey.get(s_low, []))
-        sb_file = "structure.dxf" if setback_beam_elems else "architecture.dxf"
-        slabs.extend(_poly_to_slab_records(
-            exposed,
-            f"S-{s_low}-SETBACK-ROOF",
-            "ROOF",
-            s_high,
-            storey_elev_map[s_high]["storey_name"],
-            roof_z_top,
-            slab_thickness_mm,
-            "setback_podium_roof",
-            fallback_reasons=setback_fb,
-            source_handles=sb_handles,
-            source_file=sb_file,
-        ))
+                raw_clusters.append([item])
+        valid_clusters = [cl for cl in raw_clusters if len(cl) >= 4]
+
+        def _closest_storey_for_setback_z(z_val: float) -> str:
+            cands = [
+                sid_c for sid_c in storey_elev_map
+                if float(storey_elev_map[sid_c]["z_bottom_mm"]) >= s_high_zb - 500.0
+            ]
+            if not cands:
+                return s_high
+
+            def _st_ref_z(sid_c: str) -> float:
+                ev = storey_elev_map[sid_c]
+                if ev.get("struct_top_z_mm") is not None and not ev.get("struct_level_fallback"):
+                    return float(ev["struct_top_z_mm"])
+                return float(ev["z_bottom_mm"])
+
+            return min(cands, key=lambda sid_c: abs(_st_ref_z(sid_c) - z_val))
+
+        emitted_zones: list[dict] = []
+        remaining_exposed = exposed
+        if valid_clusters:
+            cluster_entries: list[tuple[float, list[dict], list[Polygon]]] = []
+            for cl in valid_clusters:
+                zs_cl = [it[0] for it in cl]
+                mid_cl = len(zs_cl) // 2
+                med_z = zs_cl[mid_cl] if (len(zs_cl) % 2 == 1) else 0.5 * (zs_cl[mid_cl - 1] + zs_cl[mid_cl])
+                cluster_entries.append((med_z, [it[1] for it in cl], [it[2] for it in cl]))
+            cluster_entries.sort(key=lambda it: it[0], reverse=True)
+
+            for med_z, cl_beams, cl_polys in cluster_entries:
+                if remaining_exposed.is_empty:
+                    break
+                hull_raw = unary_union([p.buffer(5000.0, join_style=2) for p in cl_polys]).buffer(-5000.0, join_style=2)
+                if hull_raw.is_empty:
+                    continue
+                zone_raw = hull_raw.buffer(300.0, join_style=2).intersection(remaining_exposed)
+                zone_polys = [p for p in _extract_polys(zone_raw) if p.area >= 10_000_000.0]
+                if not zone_polys:
+                    continue
+                zone_geom = unary_union(zone_polys)
+                target_sid = _closest_storey_for_setback_z(med_z)
+                emitted_zones.append({
+                    "geom": zone_geom,
+                    "z_top": med_z,
+                    "storey_id": target_sid,
+                    "beams": cl_beams,
+                    "fallback_reasons": [],
+                })
+                remaining_exposed = remaining_exposed.difference(zone_geom.buffer(50.0, join_style=2))
+
+        same_z_zone = next(
+            (z for z in emitted_zones if abs(float(z["z_top"]) - default_roof_z) <= 250.0),
+            None,
+        )
+        if same_z_zone is not None:
+            if len(emitted_zones) == 1:
+                same_z_zone["geom"] = exposed
+            elif not remaining_exposed.is_empty:
+                merged_same = (
+                    unary_union([same_z_zone["geom"], remaining_exposed])
+                    .buffer(60.0, join_style=2)
+                    .buffer(-60.0, join_style=2)
+                    .intersection(exposed)
+                )
+                if not merged_same.is_empty:
+                    same_z_zone["geom"] = merged_same
+        else:
+            # 若已有不同标高梁簇分区，剔除因梁外皮略内缩产生的细长残边（< 1600 mm 宽），仅保留真实未覆盖退台屋面区
+            rem_clean = (
+                remaining_exposed.buffer(-800.0, join_style=2).buffer(800.0, join_style=2).intersection(remaining_exposed)
+                if emitted_zones
+                else remaining_exposed
+            )
+            rem_polys = [p for p in _extract_polys(rem_clean) if p.area >= 20_000_000.0]
+            if rem_polys:
+                rem_geom = unary_union(rem_polys)
+                fb_z = default_roof_z
+                fb_beams: list[dict] = []
+                fb_reasons = list(setback_fb)
+                if not emitted_zones and len(near_hi_beams) >= 3:
+                    nzs = sorted(it[0] for it in near_hi_beams)
+                    mid_i = len(nzs) // 2
+                    fb_z = nzs[mid_i] if (len(nzs) % 2 == 1) else 0.5 * (nzs[mid_i - 1] + nzs[mid_i])
+                    fb_beams = [it[1] for it in near_hi_beams]
+                    fb_reasons = []
+                emitted_zones.append({
+                    "geom": rem_geom,
+                    "z_top": fb_z,
+                    "storey_id": s_high,
+                    "beams": fb_beams,
+                    "fallback_reasons": fb_reasons,
+                })
+
+        for z_idx, z_info in enumerate(emitted_zones, start=1):
+            t_sid = z_info["storey_id"]
+            t_beams = z_info["beams"]
+            sb_handles = _collect_source_handles(t_beams, cols_map.get(s_low, []), walls_by_storey.get(s_low, []))
+            sb_file = "structure.dxf" if t_beams else "architecture.dxf"
+            sb_id = (
+                f"S-{s_low}-SETBACK-ROOF"
+                if len(emitted_zones) == 1
+                else f"S-{s_low}-SETBACK-ROOF-Z{int(round(float(z_info['z_top'])))}"
+            )
+            slabs.extend(_poly_to_slab_records(
+                z_info["geom"],
+                sb_id,
+                "ROOF",
+                t_sid,
+                storey_elev_map[t_sid]["storey_name"],
+                float(z_info["z_top"]),
+                slab_thickness_mm,
+                "setback_podium_roof",
+                fallback_reasons=z_info["fallback_reasons"],
+                source_handles=sb_handles,
+                source_file=sb_file,
+            ))
 
     # 通用 3D 坡屋面生成：优先调用 Codex subroof 精确等坡求解，其次回退直骨架
+    # 坡屋面顶面控制点取自建筑屋顶图（建筑屋面完成面），其竖向总构造厚包含结构斜板与保温/找平/瓦面构造层；
+    # 在结构板厚与建筑构造总厚证据未双向闭合前，保留构造总厚 220 mm 并同时记录结构板图实测板厚供审计。
     if is_pitched_roof and sorted_sids:
         top_sid = sorted_sids[-1]
         eave_z = float(top_eave_z_mm) if top_eave_z_mm is not None else float(storey_elev_map[top_sid]["z_bottom_mm"])
+        struct_roof_thk_val, _, roof_thk_plan = _resolve_storey_slab_thickness_and_plan(
+            struct_info,
+            "RF" if _get_storey_slab_plans(struct_info, "RF") else ("ATTIC" if _get_storey_slab_plans(struct_info, "ATTIC") else top_sid),
+            slab_thickness_mm,
+        )
+        arch_assembly_thk_mm = 220.0
         facet_roofs = build_pitched_roof_from_facets(
             roof_lines_mm or [],
             roof_spot_pts_mm,
             top_sid,
             storey_elev_map[top_sid]["storey_name"],
             top_eave_z_mm=eave_z,
-            roof_thickness_mm=220.0,
+            roof_thickness_mm=arch_assembly_thk_mm,
             strict=strict_pitched_roof,
             held_out=held_out,
             roof_line_handles=roof_line_handles,
         )
         if facet_roofs:
+            for fr in facet_roofs:
+                fr.setdefault("provenance", {}).update({
+                    "surface_role": SurfaceRole.ROOF_ASSEMBLY_TOTAL.value,
+                    "roof_assembly_thickness_mm": arch_assembly_thk_mm,
+                    "struct_roof_slab_thickness_mm": round(float(struct_roof_thk_val), 2),
+                    "struct_roof_slab_plan": roof_thk_plan.get("view_id") if roof_thk_plan else None,
+                    "thickness_direction": "vertical",
+                })
             slabs.extend(facet_roofs)
         elif not allow_delaunay_fallback:
             already_held = held_out is not None and any(
@@ -2741,6 +4190,28 @@ def build_approx_slabs_from_walls(
                 source_file="structure.dxf",
             ))
 
+    # 通用出屋面机房/楼梯间闭合墙体屋面盖板（当高标高结构梁缺失但 RF 通高非女儿墙围合闭合房间时补盖）
+    if storey_elev_map:
+        cand_rf_walls: list[dict] = []
+        if rf_walls is not None:
+            cand_rf_walls = list(rf_walls)
+        else:
+            for sid_rf, ev_rf in storey_elev_map.items():
+                st_nm = str(ev_rf.get("storey_name") or "")
+                if sid_rf == "RF" or "屋顶" in st_nm or "屋面" in st_nm:
+                    cand_rf_walls.extend(walls_by_storey.get(sid_rf) or [])
+        if cand_rf_walls:
+            slabs.extend(
+                build_penthouse_wall_enclosure_roofs(
+                    cand_rf_walls,
+                    slabs,
+                    storey_elev_map,
+                    slab_thickness_mm=slab_thickness_mm,
+                    rf_openings=(openings_by_storey or {}).get("RF"),
+                    rf_columns=cols_map.get("RF"),
+                )
+            )
+
     if sorted_sids:
         low_sid = sorted_sids[0]
         low_elev = storey_elev_map[low_sid]
@@ -2748,11 +4219,21 @@ def build_approx_slabs_from_walls(
         f1_z = float(storey_elev_map.get("F1", low_elev)["z_bottom_mm"])
         sinfo = struct_info or {}
         found_top_z = sinfo.get("foundation_top_z_mm")
-        if sinfo.get("is_raft_foundation") and found_top_z is not None and float(found_top_z) < low_z - 100.0:
+        if sinfo.get("is_raft_foundation") and found_top_z is not None and float(found_top_z) <= low_z:
             raft_t = float(sinfo.get("raft_thickness_mm", 600.0))
             if lowest_slab_geom is not None and not lowest_slab_geom.is_empty:
-                raft_geom = lowest_slab_geom.buffer(400.0, join_style=2)
-                raft_handles = _collect_source_handles(cols_map.get(low_sid, []), beams_map.get(low_sid, []), walls_by_storey.get(low_sid, []))
+                raft_geom, raft_outline_hs = _extract_raft_outline_from_struct(
+                    doc_struct, sinfo, lowest_slab_geom
+                )
+                if raft_geom is not None and not raft_geom.is_empty:
+                    raft_src = "struct_raft_foundation_outline"
+                    raft_handles = _clean_handles_list(
+                        raft_outline_hs + _collect_source_handles(cols_map.get(low_sid, []), beams_map.get(low_sid, []))
+                    )[:16]
+                else:
+                    raft_geom = lowest_slab_geom.buffer(400.0, join_style=2)
+                    raft_src = "struct_raft_foundation"
+                    raft_handles = _collect_source_handles(cols_map.get(low_sid, []), beams_map.get(low_sid, []), walls_by_storey.get(low_sid, []))
                 slabs.extend(_poly_to_slab_records(
                     raft_geom,
                     f"FT-{low_sid}-RAFT",
@@ -2761,7 +4242,7 @@ def build_approx_slabs_from_walls(
                     low_elev["storey_name"],
                     float(found_top_z),
                     raft_t,
-                    "struct_raft_foundation",
+                    raft_src,
                     source_handles=raft_handles,
                     source_file="structure.dxf",
                 ))

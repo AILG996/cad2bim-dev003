@@ -19,16 +19,21 @@ Architectural & Compliance Guarantees:
 
 from __future__ import annotations
 
+import base64
 import copy
+from dataclasses import dataclass, field
 import hashlib
+import inspect
 import json
 import math
 import os
+from pathlib import Path
 import re
 import statistics
 import time
-from typing import Any
+from typing import Any, Callable, Iterable, Mapping
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from cad2bim.agent.ledger import FORBIDDEN_GEOMETRY_FIELDS
@@ -72,6 +77,1023 @@ _FORBIDDEN_CODE_RE = re.compile(
     r"(?:\bdef\s+|\bimport\s+|ifcopenshell|create_entity|```|\bexec\s*\(|\beval\s*\(|__import__|\blambda\s+)",
     re.IGNORECASE,
 )
+
+# ---------------------------------------------------------------------------
+# Multi-Provider OpenAI-Compatible Router (DeepSeek default + free mixing)
+# ---------------------------------------------------------------------------
+
+DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1"
+DEFAULT_DEEPSEEK_MODEL = "deepseek-flash"
+
+KNOWN_SECRET_ENV_VARS: tuple[str, ...] = (
+    "CAD2BIM_LLM_API_KEY",
+    "CAD2BIM_VLM_API_KEY",
+    "CAD2BIM_TABLE_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "OPENAI_API_KEY",
+    "DASHSCOPE_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "LOCAL_LLM_API_KEY",
+)
+
+PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
+    "deepseek": {
+        "base_url": DEFAULT_DEEPSEEK_BASE_URL,
+        "default_model": DEFAULT_DEEPSEEK_MODEL,
+        "vision_model": DEFAULT_DEEPSEEK_MODEL,
+        "table_model": DEFAULT_DEEPSEEK_MODEL,
+        "env_keys": ("DEEPSEEK_API_KEY",),
+        "supports_vision": True,
+        "requires_key": True,
+    },
+    "qwen": {
+        "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "default_model": "qwen-plus",
+        "vision_model": "qwen2.5-vl-72b-instruct",
+        "table_model": "qwen-plus",
+        "env_keys": ("DASHSCOPE_API_KEY",),
+        "supports_vision": True,
+        "requires_key": True,
+    },
+    "openai": {
+        "base_url": "https://api.openai.com/v1",
+        "default_model": "gpt-4o-mini",
+        "vision_model": "gpt-4o-mini",
+        "table_model": "gpt-4o-mini",
+        "env_keys": ("OPENAI_API_KEY",),
+        "supports_vision": True,
+        "requires_key": True,
+    },
+    "gemini": {
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "default_model": "gemini-2.5-flash",
+        "vision_model": "gemini-2.5-flash",
+        "table_model": "gemini-2.5-flash",
+        "env_keys": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+        "supports_vision": True,
+        "requires_key": True,
+    },
+    "local": {
+        "base_url": "http://127.0.0.1:11434/v1",
+        "default_model": "qwen2.5vl:7b",
+        "vision_model": "qwen2.5vl:7b",
+        "table_model": "qwen2.5:7b",
+        "env_keys": ("LOCAL_LLM_API_KEY",),
+        "supports_vision": True,
+        "requires_key": False,
+    },
+}
+
+_SECRET_PATTERN_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"Bearer\s+[A-Za-z0-9._\-+/=]{6,}", re.IGNORECASE),
+    re.compile(r"sk-[A-Za-z0-9_\-]{8,}"),
+    re.compile(r"AIza[0-9A-Za-z_\-]{12,}"),
+)
+
+_VISION_REJECT_MARKERS: tuple[str, ...] = (
+    "image_url",
+    "multimodal",
+    "vision",
+    "does not support image",
+    "unsupported image",
+    "content must be a string",
+    "unknown variant `image_url`",
+)
+
+_JSON_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL | re.IGNORECASE)
+
+
+def scrub_secrets(
+    text: Any,
+    *,
+    extra_secrets: Iterable[str] = (),
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Redact API keys and bearer tokens from any log, error message, or response text."""
+    out = str(text if text is not None else "")
+    if not out:
+        return out
+    env_map = os.environ if env is None else env
+    candidates: list[str] = []
+    for var in KNOWN_SECRET_ENV_VARS:
+        val = str(env_map.get(var, "") or "").strip()
+        if len(val) >= 6:
+            candidates.append(val)
+    for sec in extra_secrets:
+        val = str(sec or "").strip()
+        if len(val) >= 6:
+            candidates.append(val)
+    # Longest first avoids partial residual leakage when one secret prefixes another.
+    for val in sorted(set(candidates), key=len, reverse=True):
+        if val in out:
+            out = out.replace(val, "[REDACTED]")
+    for pat in _SECRET_PATTERN_RES:
+        if pat.pattern.startswith("Bearer"):
+            out = pat.sub("Bearer [REDACTED]", out)
+        else:
+            out = pat.sub("[REDACTED]", out)
+    return out
+
+
+_SENSITIVE_QUERY_KEYS: frozenset[str] = frozenset({
+    "api_key",
+    "apikey",
+    "key",
+    "token",
+    "access_token",
+    "secret",
+    "auth",
+})
+
+
+def _redact_url(url: str, *, extra_secrets: Iterable[str] = (), env: Mapping[str, str] | None = None) -> str:
+    """Redact userinfo credentials, sensitive query parameters, and known secrets from a URL."""
+    raw = str(url or "").strip()
+    if not raw:
+        return raw
+    try:
+        parts = urllib.parse.urlsplit(raw)
+        netloc = parts.netloc
+        if "@" in netloc:
+            netloc = "[REDACTED]@" + netloc.rsplit("@", 1)[1]
+        query = parts.query
+        if query:
+            pairs = urllib.parse.parse_qsl(query, keep_blank_values=True)
+            redacted_pairs = [
+                (k, "[REDACTED]" if k.lower() in _SENSITIVE_QUERY_KEYS else v)
+                for k, v in pairs
+            ]
+            query = urllib.parse.urlencode(redacted_pairs, safe="[]")
+        rebuilt = urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment))
+    except Exception:
+        rebuilt = raw
+    return scrub_secrets(rebuilt, extra_secrets=extra_secrets, env=env)
+
+
+def _url_origin(url: str) -> tuple[str, str, int | None] | None:
+    raw = str(url or "").strip()
+    if not raw:
+        return None
+    try:
+        parts = urllib.parse.urlsplit(raw)
+        host = (parts.hostname or "").lower()
+        if not parts.scheme or not host:
+            return None
+        return (parts.scheme.lower(), host, parts.port)
+    except Exception:
+        return None
+
+
+def _scrub_nested_strings(obj: Any, secrets: list[str], env: Mapping[str, str]) -> Any:
+    if isinstance(obj, str):
+        return scrub_secrets(obj, extra_secrets=secrets, env=env)
+    if isinstance(obj, list):
+        return [_scrub_nested_strings(item, secrets, env) for item in obj]
+    if isinstance(obj, dict):
+        return {
+            (scrub_secrets(k, extra_secrets=secrets, env=env) if isinstance(k, str) else k): _scrub_nested_strings(
+                v, secrets, env
+            )
+            for k, v in obj.items()
+        }
+    return obj
+
+
+def _preset_from_base_url(base_url: str) -> str:
+    """Classify provider identity strictly by parsed hostname (never path/query substrings)."""
+    raw = str(base_url or "").strip()
+    if not raw:
+        return ""
+    try:
+        host = (urllib.parse.urlsplit(raw).hostname or "").lower()
+    except Exception:
+        return "custom"
+    if not host:
+        return "custom"
+    if host == "api.deepseek.com":
+        return "deepseek"
+    if host == "dashscope.aliyuncs.com":
+        return "qwen"
+    if host == "api.openai.com":
+        return "openai"
+    if host == "generativelanguage.googleapis.com":
+        return "gemini"
+    if host in {"127.0.0.1", "localhost", "::1"}:
+        return "local"
+    return "custom"
+
+
+def _infer_preset_from_url_or_model(base_url: str, model: str) -> str:
+    """
+    Determine target provider preset:
+    - When `base_url` is explicit, trust ONLY the parsed hostname so a model name or URL path
+      cannot spoof another provider and hijack its env API key.
+    - Otherwise infer from known model name tokens (or "" when neither is specified).
+    """
+    if str(base_url or "").strip():
+        return _preset_from_base_url(base_url)
+    m = str(model or "").lower()
+    if "deepseek" in m:
+        return "deepseek"
+    if "qwen" in m:
+        return "qwen"
+    if "gemini" in m:
+        return "gemini"
+    if m.startswith(("gpt-", "o1", "o3", "o4")):
+        return "openai"
+    return ""
+
+
+def _lookup_preset_env_key(preset_name: str, env: Mapping[str, str]) -> tuple[str, str]:
+    preset = PROVIDER_PRESETS.get(preset_name)
+    if not preset:
+        return ("", "")
+    for var in preset.get("env_keys", ()):
+        val = _env_get(env, var)
+        if val:
+            return (val, var)
+    return ("", "")
+
+
+def _preset_model_for_role(preset_name: str, role: str) -> str:
+    preset = PROVIDER_PRESETS.get(preset_name, PROVIDER_PRESETS["deepseek"])
+    if role == "vision":
+        return str(preset.get("vision_model") or preset["default_model"])
+    if role == "table":
+        return str(preset.get("table_model") or preset["default_model"])
+    return str(preset["default_model"])
+
+
+@dataclass
+class ProviderConfig:
+    """Configuration for one OpenAI-compatible LLM/VLM endpoint (never prints secrets)."""
+
+    name: str
+    base_url: str
+    api_key: str = field(default="", repr=False)
+    model: str = ""
+    supports_vision: bool = True
+    role: str = "default"
+    timeout_s: float = 30.0
+    source: str = ""
+
+    @property
+    def has_key(self) -> bool:
+        return bool(str(self.api_key or "").strip())
+
+    @property
+    def is_configured(self) -> bool:
+        if not (str(self.base_url or "").strip() and str(self.model or "").strip()):
+            return False
+        if self.name == "local":
+            return True
+        return self.has_key
+
+    def to_redacted_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "base_url": _redact_url(
+                self.base_url,
+                extra_secrets=(self.api_key,) if self.api_key else (),
+            ),
+            "model": self.model,
+            "has_key": self.has_key,
+            "supports_vision": bool(self.supports_vision),
+            "role": self.role,
+            "timeout_s": float(self.timeout_s),
+            "source": self.source,
+        }
+
+
+def _env_get(env: Mapping[str, str], key: str) -> str:
+    return str(env.get(key, "") or "").strip()
+
+
+def _resolve_base_provider(role: str, env: Mapping[str, str]) -> ProviderConfig | None:
+    """
+    Resolve the default/text provider without cross-binding API keys across providers:
+    - Explicit `CAD2BIM_LLM_API_KEY` binds to the configured URL/model (including custom hosts).
+    - Provider env vars (`DEEPSEEK_API_KEY`, `OPENAI_API_KEY`, `DASHSCOPE_API_KEY`,
+      `GEMINI_API_KEY`/`GOOGLE_API_KEY`) bind ONLY when the target host/model matches that provider.
+    - Arbitrary custom `CAD2BIM_LLM_BASE_URL` without `CAD2BIM_LLM_API_KEY` returns `None`.
+    """
+    llm_key = _env_get(env, "CAD2BIM_LLM_API_KEY")
+    llm_url = _env_get(env, "CAD2BIM_LLM_BASE_URL")
+    llm_model = _env_get(env, "CAD2BIM_LLM_MODEL")
+    target = _infer_preset_from_url_or_model(llm_url, llm_model)
+
+    api_key = ""
+    key_source = ""
+    inferred_preset = ""
+
+    if llm_key:
+        api_key = llm_key
+        key_source = "CAD2BIM_LLM_API_KEY"
+        inferred_preset = target if target else "deepseek"
+    elif target == "custom":
+        # Never send another provider's secret to an arbitrary custom base URL.
+        return None
+    elif target == "local":
+        api_key, key_var = _lookup_preset_env_key("local", env)
+        key_source = key_var or "CAD2BIM_LLM_BASE_URL"
+        inferred_preset = "local"
+    elif target in PROVIDER_PRESETS:
+        api_key, key_var = _lookup_preset_env_key(target, env)
+        if not api_key:
+            return None
+        key_source = key_var
+        inferred_preset = target
+    else:
+        # Neither URL nor model specified: pick DeepSeek default, then OpenAI.
+        for candidate_preset in ("deepseek", "openai"):
+            cand_key, cand_var = _lookup_preset_env_key(candidate_preset, env)
+            if cand_key:
+                api_key = cand_key
+                key_source = cand_var
+                inferred_preset = candidate_preset
+                break
+        if not inferred_preset:
+            return None
+
+    if inferred_preset == "custom":
+        base_url = llm_url
+        model = llm_model
+        final_name = "custom"
+    else:
+        preset = PROVIDER_PRESETS.get(inferred_preset, PROVIDER_PRESETS["deepseek"])
+        base_url = llm_url or str(preset["base_url"])
+        model = llm_model or _preset_model_for_role(inferred_preset, role)
+        final_name = _infer_preset_from_url_or_model(base_url, model) or inferred_preset
+
+    cfg = ProviderConfig(
+        name=final_name,
+        base_url=base_url.rstrip("/"),
+        api_key=api_key,
+        model=model,
+        supports_vision=bool(PROVIDER_PRESETS.get(final_name, {}).get("supports_vision", True)),
+        role=role,
+        source=key_source,
+    )
+    return cfg if cfg.is_configured else None
+
+
+def _resolve_role_override(role: str, env: Mapping[str, str]) -> ProviderConfig | None:
+    """
+    Resolve optional `CAD2BIM_VLM_*` (`role='vision'`) or `CAD2BIM_TABLE_*` (`role='table'`)
+    override without ever leaking one provider's env secret to another provider or custom host.
+    """
+    if role == "vision":
+        prefix = "CAD2BIM_VLM"
+    elif role == "table":
+        prefix = "CAD2BIM_TABLE"
+    else:
+        return None
+
+    r_key = _env_get(env, f"{prefix}_API_KEY")
+    r_url = _env_get(env, f"{prefix}_BASE_URL")
+    r_model = _env_get(env, f"{prefix}_MODEL")
+    if not (r_key or r_url or r_model):
+        return None
+
+    target = _infer_preset_from_url_or_model(r_url, r_model)
+    llm_key = _env_get(env, "CAD2BIM_LLM_API_KEY")
+    llm_url = _env_get(env, "CAD2BIM_LLM_BASE_URL")
+    llm_model = _env_get(env, "CAD2BIM_LLM_MODEL")
+    base_target = _infer_preset_from_url_or_model(llm_url, llm_model) or "deepseek"
+
+    api_key = ""
+    key_source = f"{prefix}_OVERRIDE"
+    inferred = target
+
+    if r_key:
+        api_key = r_key
+        key_source = f"{prefix}_API_KEY"
+        inferred = target if target else "deepseek"
+    elif target == "custom":
+        # Allow inheriting CAD2BIM_LLM_API_KEY ONLY when targeting the exact same custom origin.
+        r_origin = _url_origin(r_url)
+        llm_origin = _url_origin(llm_url)
+        if llm_key and r_origin is not None and r_origin == llm_origin:
+            api_key = llm_key
+            key_source = "CAD2BIM_LLM_API_KEY"
+        else:
+            return None
+    elif target == "local":
+        api_key, key_var = _lookup_preset_env_key("local", env)
+        key_source = key_var or "local"
+        inferred = "local"
+    elif target in PROVIDER_PRESETS:
+        # Strict same-provider key binding only.
+        api_key, key_var = _lookup_preset_env_key(target, env)
+        if api_key:
+            key_source = key_var
+        elif (
+            llm_key
+            and target == base_target
+            and (not r_url or _url_origin(r_url) == _url_origin(llm_url))
+        ):
+            api_key = llm_key
+            key_source = "CAD2BIM_LLM_API_KEY"
+        else:
+            return None
+    else:
+        return None
+
+    if inferred == "custom":
+        base_url = r_url
+        model = r_model
+        name = "custom"
+    else:
+        preset = PROVIDER_PRESETS.get(inferred, PROVIDER_PRESETS["deepseek"])
+        base_url = r_url or str(preset["base_url"])
+        model = r_model or _preset_model_for_role(inferred, role)
+        name = _infer_preset_from_url_or_model(base_url, model) or inferred
+
+    cfg = ProviderConfig(
+        name=name,
+        base_url=base_url.rstrip("/"),
+        api_key=api_key,
+        model=model,
+        supports_vision=bool(PROVIDER_PRESETS.get(name, {}).get("supports_vision", True)),
+        role=role,
+        source=f"{prefix}:{key_source}",
+    )
+    return cfg if cfg.is_configured else None
+
+
+def _parse_fallback_providers(role: str, env: Mapping[str, str]) -> list[ProviderConfig]:
+    """Parse `CAD2BIM_LLM_FALLBACK_PROVIDERS` (JSON list or comma-separated preset names)."""
+    raw = _env_get(env, "CAD2BIM_LLM_FALLBACK_PROVIDERS")
+    if not raw:
+        return []
+
+    items: list[Any]
+    if raw.startswith("["):
+        try:
+            parsed = json.loads(raw)
+            items = parsed if isinstance(parsed, list) else []
+        except Exception:
+            items = []
+    else:
+        items = [tok.strip() for tok in raw.split(",") if tok.strip()]
+
+    out: list[ProviderConfig] = []
+    for entry in items:
+        if isinstance(entry, str):
+            pname = entry.strip().lower()
+            preset = PROVIDER_PRESETS.get(pname)
+            if not preset:
+                continue
+            api_key = ""
+            src = f"fallback:{pname}"
+            for ev in preset["env_keys"]:
+                cand = _env_get(env, ev)
+                if cand:
+                    api_key = cand
+                    src = f"fallback:{pname}:{ev}"
+                    break
+            cfg = ProviderConfig(
+                name=pname,
+                base_url=str(preset["base_url"]).rstrip("/"),
+                api_key=api_key,
+                model=_preset_model_for_role(pname, role),
+                supports_vision=bool(preset.get("supports_vision", True)),
+                role=role,
+                source=src,
+            )
+            if cfg.is_configured:
+                out.append(cfg)
+        elif isinstance(entry, dict):
+            pname = str(entry.get("name") or "custom").strip().lower()
+            preset = PROVIDER_PRESETS.get(pname, {})
+            base_url = str(entry.get("base_url") or preset.get("base_url") or "").strip().rstrip("/")
+            model = str(entry.get("model") or (preset and _preset_model_for_role(pname, role)) or "").strip()
+            api_key = str(entry.get("api_key") or "").strip()
+            if not api_key and entry.get("api_key_env"):
+                api_key = _env_get(env, str(entry["api_key_env"]).strip())
+            if not api_key and preset and _preset_from_base_url(base_url) == pname:
+                for ev in preset.get("env_keys", ()):
+                    cand = _env_get(env, ev)
+                    if cand:
+                        api_key = cand
+                        break
+            supports_vision = bool(entry.get("supports_vision", preset.get("supports_vision", True)))
+            cfg = ProviderConfig(
+                name=pname,
+                base_url=base_url,
+                api_key=api_key,
+                model=model,
+                supports_vision=supports_vision,
+                role=role,
+                timeout_s=float(entry.get("timeout_s", 30.0) or 30.0),
+                source=f"fallback_json:{pname}",
+            )
+            if cfg.is_configured:
+                out.append(cfg)
+    return out
+
+
+def resolve_provider_stack(
+    role: str = "default",
+    *,
+    env: Mapping[str, str] | None = None,
+) -> list[ProviderConfig]:
+    """
+    Resolve the ordered OpenAI-compatible provider stack for `role` (`default`/`text`/`vision`/`table`).
+    Default chain uses `CAD2BIM_LLM_API_KEY` -> `DEEPSEEK_API_KEY` -> `OPENAI_API_KEY`,
+    with optional `CAD2BIM_VLM_*` / `CAD2BIM_TABLE_*` free-mixing overrides and
+    `CAD2BIM_LLM_FALLBACK_PROVIDERS`.
+    """
+    env_map = os.environ if env is None else env
+    norm_role = str(role or "default").strip().lower()
+    if norm_role not in {"default", "text", "vision", "table"}:
+        norm_role = "default"
+
+    ordered: list[ProviderConfig] = []
+    override = _resolve_role_override(norm_role, env_map)
+    if override is not None:
+        ordered.append(override)
+
+    base = _resolve_base_provider(norm_role, env_map)
+    if base is not None:
+        ordered.append(base)
+    elif norm_role == "vision" and override is None:
+        # If no default LLM key exists, check vision-capable preset keys (DashScope/Gemini).
+        for pname in ("qwen", "gemini"):
+            preset = PROVIDER_PRESETS[pname]
+            for ev in preset["env_keys"]:
+                cand = _env_get(env_map, ev)
+                if cand:
+                    ordered.append(
+                        ProviderConfig(
+                            name=pname,
+                            base_url=str(preset["base_url"]).rstrip("/"),
+                            api_key=cand,
+                            model=_preset_model_for_role(pname, "vision"),
+                            supports_vision=True,
+                            role="vision",
+                            source=ev,
+                        )
+                    )
+                    break
+            if ordered:
+                break
+
+    ordered.extend(_parse_fallback_providers(norm_role, env_map))
+
+    deduped: list[ProviderConfig] = []
+    seen: set[tuple[str, str]] = set()
+    for cfg in ordered:
+        if not cfg.is_configured:
+            continue
+        key = (cfg.base_url.rstrip("/").lower(), cfg.model.strip())
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(cfg)
+    return deduped
+
+
+def describe_provider_stack(*, env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Return a secret-redacted description of configured provider stacks (`has_key` only)."""
+    env_map = os.environ if env is None else env
+    return {
+        "secrets_redacted": True,
+        "env_key_presence": {var: bool(_env_get(env_map, var)) for var in KNOWN_SECRET_ENV_VARS},
+        "fallback_env_configured": bool(_env_get(env_map, "CAD2BIM_LLM_FALLBACK_PROVIDERS")),
+        "roles": {
+            role: [cfg.to_redacted_dict() for cfg in resolve_provider_stack(role, env=env_map)]
+            for role in ("default", "vision", "table")
+        },
+    }
+
+
+def _encode_image_to_data_url(item: str | bytes | bytearray | Path) -> str:
+    """Encode local image path/bytes into an OpenAI-compatible `data:image/...;base64,...` URL."""
+    if isinstance(item, str) and item.startswith("data:image/"):
+        return item
+    if isinstance(item, (bytes, bytearray)):
+        raw = bytes(item)
+    else:
+        raw = Path(item).read_bytes()
+    mime = "image/png"
+    if raw[:3] == b"\xff\xd8\xff":
+        mime = "image/jpeg"
+    elif raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        mime = "image/webp"
+    elif raw[:8] == b"\x89PNG\r\n\x1a\n":
+        mime = "image/png"
+    b64 = base64.b64encode(raw).decode("ascii")
+    return f"data:{mime};base64,{b64}"
+
+
+def _parse_json_object_text(content: Any) -> dict[str, Any] | None:
+    if isinstance(content, dict):
+        return content
+    if not isinstance(content, str):
+        return None
+    stripped = content.strip()
+    if not stripped:
+        return None
+    fence_m = _JSON_FENCE_RE.match(stripped)
+    if fence_m:
+        stripped = fence_m.group(1).strip()
+    try:
+        obj = json.loads(stripped)
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        # Fallback: extract outermost JSON object if wrapped in stray commentary
+        first = stripped.find("{")
+        last = stripped.rfind("}")
+        if first != -1 and last > first:
+            try:
+                obj = json.loads(stripped[first : last + 1])
+                return obj if isinstance(obj, dict) else None
+            except Exception:
+                return None
+    return None
+
+
+class MultiProviderClient:
+    """
+    Multi-provider OpenAI-compatible multimodal JSON client with role-based free mixing
+    (`default`/`text`, `vision`, `table`), ordered fallback on HTTP 404/429/5xx or
+    image-url rejection, secret scrubbing, and zero-network `offline_deterministic` mode.
+    """
+
+    def __init__(
+        self,
+        *,
+        providers: list[ProviderConfig] | None = None,
+        role: str = "default",
+        mode: str = "openai_compatible",
+        timeout_s: float = 30.0,
+        transport: Callable[[urllib.request.Request, float], tuple[int, str]] | None = None,
+        env: Mapping[str, str] | None = None,
+        allow_image_fallback: bool = False,
+    ) -> None:
+        if mode not in VALID_MODES:
+            raise ValueError(f"Unsupported mode {mode!r}; expected one of {sorted(VALID_MODES)}")
+        self._explicit_providers = list(providers) if providers is not None else None
+        self.default_role = str(role or "default").strip().lower()
+        self.mode = mode
+        self.timeout_s = float(timeout_s)
+        self._transport = transport
+        self._env = os.environ if env is None else env
+        self.allow_image_fallback = bool(allow_image_fallback)
+        self.call_history: list[dict[str, Any]] = []
+        self.last_meta: dict[str, Any] = {}
+        self._telemetry: dict[str, int] = {
+            "relation_calls": 0,
+            "vision_calls": 0,
+            "table_calls": 0,
+            "http_attempts": 0,
+        }
+
+    def telemetry_counters(self) -> dict[str, int]:
+        """Return a snapshot of per-role call counters and actual HTTP attempt count."""
+        return dict(self._telemetry)
+
+    def _get_stack(self, role: str) -> list[ProviderConfig]:
+        if self._explicit_providers is not None:
+            return [p for p in self._explicit_providers if p.is_configured]
+        return resolve_provider_stack(role or self.default_role, env=self._env)
+
+    @property
+    def model(self) -> str:
+        stack = self._get_stack(self.default_role)
+        return stack[0].model if stack else ""
+
+    def is_configured(self, role: str | None = None) -> bool:
+        if self.mode == "offline_deterministic":
+            return False
+        return bool(self._get_stack(role or self.default_role))
+
+    def describe(self) -> dict[str, Any]:
+        if self._explicit_providers is None:
+            return describe_provider_stack(env=self._env)
+        return {
+            "secrets_redacted": True,
+            "mode": self.mode,
+            "roles": {
+                self.default_role: [p.to_redacted_dict() for p in self._explicit_providers],
+            },
+        }
+
+    def _default_http_call(self, req: urllib.request.Request, timeout_s: float) -> tuple[int, str]:
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                status = int(getattr(resp, "status", 200) or 200)
+                return status, resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")
+            except Exception:
+                err_body = str(exc.reason or "")
+            return int(exc.code), err_body
+
+    def complete_json(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        images: list[str | bytes] | None = None,
+        role: str = "default",
+        timeout_s: float = 30.0,
+        allow_image_fallback: bool | None = None,
+    ) -> dict[str, Any]:
+        """
+        Issue a constrained multimodal JSON completion request across the resolved provider stack.
+        When `images` are attached and `allow_image_fallback` (defaulting to
+        `self.allow_image_fallback`, which defaults to `False`) is falsy, retries are strictly
+        restricted to the primary provider (index 0) so raw PNGs never forward cross-provider.
+        Returns a metadata-wrapped dict (`ok`, `abstained`, `data`, `provider_used`, `model_used`,
+        `latency_ms`, `fallback_used`, `attempts`, `reason`, `usage`). NEVER raises on
+        HTTP/network failure and NEVER leaks API keys.
+        """
+        t0 = time.perf_counter()
+        eff_role = str(role or self.default_role or "default").strip().lower()
+        eff_allow_image_fallback = (
+            self.allow_image_fallback if allow_image_fallback is None else bool(allow_image_fallback)
+        )
+        if self.mode == "offline_deterministic":
+            res = {
+                "ok": False,
+                "abstained": True,
+                "reason": "offline_deterministic_mode",
+                "data": None,
+                "provider_used": None,
+                "model_used": None,
+                "latency_ms": 0.0,
+                "fallback_used": False,
+                "attempts": [],
+                "usage": None,
+            }
+            self.last_meta = dict(res)
+            return res
+
+        stack = self._get_stack(eff_role)
+        all_secrets = [cfg.api_key for cfg in stack if cfg.api_key]
+        if not stack:
+            res = {
+                "ok": False,
+                "abstained": True,
+                "reason": "no_configured_provider",
+                "data": None,
+                "provider_used": None,
+                "model_used": None,
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "fallback_used": False,
+                "attempts": [],
+                "usage": None,
+            }
+            self.last_meta = dict(res)
+            return res
+
+        encoded_images: list[str] = []
+        if images:
+            for img in images:
+                try:
+                    encoded_images.append(_encode_image_to_data_url(img))
+                except Exception as exc:
+                    err_msg = scrub_secrets(f"{type(exc).__name__}: {exc}", extra_secrets=all_secrets, env=self._env)
+                    res = {
+                        "ok": False,
+                        "abstained": True,
+                        "reason": f"image_encode_failed:{err_msg}",
+                        "data": None,
+                        "provider_used": None,
+                        "model_used": None,
+                        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                        "fallback_used": False,
+                        "attempts": [],
+                        "usage": None,
+                    }
+                    self.last_meta = dict(res)
+                    return res
+
+        user_content: Any
+        if encoded_images:
+            parts: list[dict[str, Any]] = [{"type": "text", "text": str(user_prompt)}]
+            for data_url in encoded_images:
+                parts.append({"type": "image_url", "image_url": {"url": data_url}})
+            user_content = parts
+        else:
+            user_content = str(user_prompt)
+
+        restrict_single_vision = bool(encoded_images) and not eff_allow_image_fallback
+        iter_stack = stack[:1] if restrict_single_vision else stack
+
+        eff_timeout = float(timeout_s if timeout_s is not None else self.timeout_s)
+        attempts: list[dict[str, Any]] = []
+        call_fn = self._transport if self._transport is not None else self._default_http_call
+        role_counted = False
+        last_usage: dict[str, int] | None = None
+
+        for idx, cfg in enumerate(iter_stack):
+            if encoded_images and not cfg.supports_vision:
+                attempts.append({
+                    "provider": cfg.name,
+                    "model": cfg.model,
+                    "status_code": None,
+                    "error": "skipped_no_vision_support",
+                })
+                continue
+
+            endpoint = f"{cfg.base_url.rstrip('/')}/chat/completions"
+            body = json.dumps(
+                {
+                    "model": cfg.model,
+                    "temperature": 0.0,
+                    "response_format": {"type": "json_object"},
+                    "messages": [
+                        {"role": "system", "content": str(system_prompt)},
+                        {"role": "user", "content": user_content},
+                    ],
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+            headers = {"Content-Type": "application/json"}
+            if cfg.api_key:
+                headers["Authorization"] = f"Bearer {cfg.api_key}"
+            req = urllib.request.Request(endpoint, data=body, headers=headers, method="POST")
+
+            self._telemetry["http_attempts"] += 1
+            if not role_counted:
+                role_counted = True
+                if encoded_images:
+                    self._telemetry["vision_calls"] += 1
+                elif eff_role == "table":
+                    self._telemetry["table_calls"] += 1
+                elif eff_role in {"default", "relation", "text"}:
+                    self._telemetry["relation_calls"] += 1
+
+            try:
+                status_code, raw_body = call_fn(req, eff_timeout)
+            except Exception as exc:
+                safe_err = scrub_secrets(f"{type(exc).__name__}: {exc}", extra_secrets=all_secrets, env=self._env)
+                attempts.append({
+                    "provider": cfg.name,
+                    "model": cfg.model,
+                    "status_code": None,
+                    "error": safe_err[:240],
+                })
+                continue
+
+            safe_body = scrub_secrets(raw_body, extra_secrets=all_secrets, env=self._env)
+            if int(status_code) >= 400:
+                lower_body = safe_body.lower()
+                is_vision_reject = bool(encoded_images and any(m in lower_body for m in _VISION_REJECT_MARKERS))
+                err_tag = "image_url_rejected" if is_vision_reject else f"http_{status_code}"
+                attempts.append({
+                    "provider": cfg.name,
+                    "model": cfg.model,
+                    "status_code": int(status_code),
+                    "error": f"{err_tag}:{safe_body[:200]}",
+                })
+                continue
+
+            try:
+                envelope = json.loads(raw_body)
+                msg_content = envelope.get("choices", [{}])[0].get("message", {}).get("content", "")
+            except Exception as exc:
+                attempts.append({
+                    "provider": cfg.name,
+                    "model": cfg.model,
+                    "status_code": int(status_code),
+                    "error": f"bad_response_envelope:{type(exc).__name__}",
+                })
+                continue
+
+            usage_summary: dict[str, int] | None = None
+            raw_usage = envelope.get("usage") if isinstance(envelope, dict) else None
+            if isinstance(raw_usage, dict):
+                extracted_u: dict[str, int] = {}
+                for uk in ("prompt_tokens", "completion_tokens", "total_tokens", "prompt_cache_hit_tokens"):
+                    uv = raw_usage.get(uk)
+                    if isinstance(uv, int) and not isinstance(uv, bool):
+                        extracted_u[uk] = uv
+                if extracted_u:
+                    usage_summary = extracted_u
+                    last_usage = extracted_u
+
+            parsed_obj = _parse_json_object_text(msg_content)
+            if parsed_obj is None:
+                attempts.append({
+                    "provider": cfg.name,
+                    "model": cfg.model,
+                    "status_code": int(status_code),
+                    "error": "non_json_model_content",
+                })
+                continue
+
+            clean_obj = _scrub_nested_strings(parsed_obj, all_secrets, self._env)
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            fallback_used = idx > 0
+            attempts.append({
+                "provider": cfg.name,
+                "model": cfg.model,
+                "status_code": int(status_code),
+                "error": None,
+            })
+            meta = {
+                "ok": True,
+                "abstained": False,
+                "reason": "ok",
+                "data": clean_obj,
+                "provider_used": cfg.name,
+                "model_used": cfg.model,
+                "latency_ms": latency_ms,
+                "fallback_used": fallback_used,
+                "attempts": attempts,
+                "usage": usage_summary,
+            }
+            self.last_meta = {k: v for k, v in meta.items() if k != "data"}
+            self.call_history.append({
+                "role": eff_role,
+                "provider_used": cfg.name,
+                "model_used": cfg.model,
+                "latency_ms": latency_ms,
+                "fallback_used": fallback_used,
+                "has_images": bool(encoded_images),
+                "image_count": len(encoded_images),
+                "ok": True,
+                "usage": usage_summary,
+            })
+            return meta
+
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        fail_reason = (
+            "vision_provider_failed_no_cross_provider_fallback"
+            if restrict_single_vision
+            else "all_providers_failed"
+        )
+        res = {
+            "ok": False,
+            "abstained": True,
+            "reason": fail_reason,
+            "data": None,
+            "provider_used": None,
+            "model_used": None,
+            "latency_ms": latency_ms,
+            "fallback_used": len(attempts) > 1,
+            "attempts": attempts,
+            "usage": last_usage,
+        }
+        self.last_meta = {k: v for k, v in res.items() if k != "data"}
+        self.call_history.append({
+            "role": eff_role,
+            "provider_used": None,
+            "model_used": None,
+            "latency_ms": latency_ms,
+            "fallback_used": len(attempts) > 1,
+            "has_images": bool(encoded_images),
+            "image_count": len(encoded_images),
+            "ok": False,
+            "usage": last_usage,
+        })
+        return res
+
+    def complete_decision(
+        self,
+        task: str,
+        payload: dict[str, Any],
+        allowed_choices: Any,
+        *,
+        role: str | None = None,
+        timeout_s: float | None = None,
+        images: list[str | bytes] | None = None,
+    ) -> dict[str, Any] | None:
+        """
+        Compatibility adapter for `resolve_relation` and legacy constrained selectors:
+        delegates to `complete_json`, unwraps `{"ok": True, "data": {...}}`, and returns
+        `None` on abstention/failure. When `images` is provided, routes to `role="vision"`.
+        """
+        system_prompt = (
+            "You are a constrained CAD2BIM disambiguation selector. "
+            "Respond ONLY with a valid JSON object selecting strictly from `allowed_choices`. "
+            "NEVER invent new dimensions, NEVER emit raw geometry coordinates "
+            "(profile_mm, vertices_mm, faces, centerline_mm, holes_mm, void_profile_mm), "
+            "and NEVER emit code or IFC scripts."
+        )
+        user_prompt = json.dumps(
+            {"task": task, "payload": payload, "allowed_choices": allowed_choices},
+            ensure_ascii=False,
+        )
+        eff_role = "vision" if images else str(role or self.default_role or "default")
+        eff_timeout = self.timeout_s if timeout_s is None else float(timeout_s)
+        meta = self.complete_json(
+            system_prompt,
+            user_prompt,
+            images=images,
+            role=eff_role,
+            timeout_s=eff_timeout,
+        )
+        if isinstance(meta, dict) and meta.get("ok") is True and isinstance(meta.get("data"), dict):
+            return meta["data"]
+        return None
 
 _RELATION_STRENGTH_RANK: dict[str, int] = {
     "direct": 0,
@@ -191,6 +1213,52 @@ class OpenAICompatibleClient:
         return None
 
 
+def _unwrap_provider_envelope(resp: Any) -> Any:
+    if isinstance(resp, dict) and "ok" in resp and "abstained" in resp and "data" in resp:
+        if resp.get("ok") is True and isinstance(resp.get("data"), dict):
+            return resp["data"]
+        return None
+    return resp
+
+
+def _call_structured_client(
+    client: Any,
+    task: str,
+    payload: dict[str, Any],
+    allowed_choices: Any,
+    *,
+    images: list[str | bytes] | None = None,
+) -> tuple[bool, Any]:
+    """
+    Invoke `MultiProviderClient` (`complete_decision`), legacy `OpenAICompatibleClient`
+    (`complete_json(task, payload, allowed_choices)`), or plain callable uniformly.
+    When `images` is non-empty, fail closed if the client cannot accept `images` instead
+    of silently dropping visual inputs and running text-only.
+    """
+    if hasattr(client, "complete_decision") and callable(client.complete_decision):
+        if images:
+            try:
+                sig = inspect.signature(client.complete_decision)
+                accepts_images = "images" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts_images = False
+            if not accepts_images:
+                return False, "client_unconfigured_for_vision"
+            return True, client.complete_decision(task, payload, allowed_choices, images=images)
+        return True, client.complete_decision(task, payload, allowed_choices)
+    if hasattr(client, "complete_json") and callable(client.complete_json):
+        if images:
+            return False, "client_unconfigured_for_vision"
+        return True, _unwrap_provider_envelope(client.complete_json(task, payload, allowed_choices))
+    if callable(client):
+        if images:
+            return False, "client_unconfigured_for_vision"
+        return True, _unwrap_provider_envelope(client(task, payload, allowed_choices))
+    return False, None
+
+
 def _invoke_llm_client(
     mode: str,
     llm_client: Any,
@@ -213,11 +1281,8 @@ def _invoke_llm_client(
             return None
 
     try:
-        if hasattr(client, "complete_json") and callable(client.complete_json):
-            resp = client.complete_json(task, payload, allowed_choices)
-        elif callable(client):
-            resp = client(task, payload, allowed_choices)
-        else:
+        proto_ok, resp = _call_structured_client(client, task, payload, allowed_choices)
+        if not proto_ok:
             rejection_log.append({"task": task, "reason": "invalid_llm_client_protocol"})
             return None
     except Exception as exc:
@@ -1011,6 +2076,7 @@ class Disambiguator:
         cache: dict[str, dict[str, Any]] | None = None,
         budget_state: dict[str, Any] | None = None,
         prompt_version: str = "v1",
+        images: list[str | bytes] | None = None,
     ) -> dict[str, Any]:
         res = resolve_relation(
             issue,
@@ -1024,6 +2090,7 @@ class Disambiguator:
             cache=cache,
             budget_state=budget_state,
             prompt_version=prompt_version,
+            images=images,
         )
         self.call_log.append({
             "tool": "resolve_relation",
@@ -1366,6 +2433,7 @@ def resolve_relation(
     cache: dict[str, dict[str, Any]] | None = None,
     budget_state: dict[str, Any] | None = None,
     prompt_version: str = "v1",
+    images: list[str | bytes] | None = None,
 ) -> dict[str, Any]:
     """
     Bounded AI relation-adjudication protocol (`choose` / `keep` / `requery` / `abstain`).
@@ -1396,12 +2464,60 @@ def resolve_relation(
     if mode == "offline_deterministic":
         model_id = "offline_deterministic"
     else:
-        raw_model = getattr(client, "model", None) if client is not None else None
-        model_id = str(raw_model or os.environ.get("CAD2BIM_LLM_MODEL", "") or "openai_compatible").strip()
+        raw_model: Any = None
+        if images and client is not None:
+            get_stack = getattr(client, "_get_stack", None)
+            if callable(get_stack):
+                try:
+                    v_stack = get_stack("vision")
+                    if isinstance(v_stack, list) and v_stack:
+                        raw_model = getattr(v_stack[0], "model", None)
+                except Exception:
+                    raw_model = None
+            if not raw_model:
+                raw_model = getattr(client, "model", None) or os.environ.get("CAD2BIM_VLM_MODEL", "")
+        elif client is not None:
+            raw_model = getattr(client, "model", None)
+        model_id = str(
+            raw_model
+            or (os.environ.get("CAD2BIM_VLM_MODEL", "") if images else "")
+            or os.environ.get("CAD2BIM_LLM_MODEL", "")
+            or "openai_compatible"
+        ).strip()
+
+    img_tag = ""
+    if images:
+        h_img = hashlib.sha256()
+        for img in images:
+            if isinstance(img, (bytes, bytearray)):
+                raw_img = bytes(img)
+            elif isinstance(img, Path):
+                try:
+                    raw_img = img.read_bytes()
+                except OSError as exc:
+                    raw_img = f"<unreadable_path:{img}:{type(exc).__name__}>".encode("utf-8")
+            elif isinstance(img, str) and not img.startswith("data:image/"):
+                try:
+                    img_path = Path(img)
+                    is_file = img_path.is_file()
+                except (OSError, ValueError):
+                    is_file = False
+                if is_file:
+                    try:
+                        raw_img = img_path.read_bytes()
+                    except OSError as exc:
+                        raw_img = f"<unreadable_path:{img}:{type(exc).__name__}>".encode("utf-8")
+                else:
+                    raw_img = img.encode("utf-8")
+            else:
+                raw_img = str(img).encode("utf-8")
+            h_img.update(len(raw_img).to_bytes(8, "big"))
+            h_img.update(raw_img)
+        img_tag = f"|img:{h_img.hexdigest()[:16]}"
 
     cache_key = (
         f"{model_id}|{prompt_version}|{issue_id}|"
-        f"{_stable_json_hash(cur_candidates)}|{_stable_json_hash(cur_evidence)}"
+        f"{_stable_json_hash(cur_candidates)}|{_stable_json_hash(cur_evidence)}{img_tag}"
     )
 
     def _finalize(
@@ -1563,7 +2679,19 @@ def resolve_relation(
                 reason="llm_client_unconfigured",
             )
     elif hasattr(eff_client, "is_configured") and callable(eff_client.is_configured):
-        if not eff_client.is_configured():
+        cfg_ok: bool
+        if images:
+            try:
+                sig = inspect.signature(eff_client.is_configured)
+                accepts_role = "role" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts_role = False
+            cfg_ok = bool(eff_client.is_configured(role="vision")) if accepts_role else bool(eff_client.is_configured())
+        else:
+            cfg_ok = bool(eff_client.is_configured())
+        if not cfg_ok:
             return _finalize(
                 decision="keep",
                 choice_id=baseline_cid,
@@ -1630,11 +2758,15 @@ def resolve_relation(
 
         real_requests += 1
         try:
-            if hasattr(eff_client, "complete_json") and callable(eff_client.complete_json):
-                raw_resp = eff_client.complete_json("resolve_relation", payload, allowed_choices)
-            elif callable(eff_client):
-                raw_resp = eff_client("resolve_relation", payload, allowed_choices)
-            else:
+            proto_ok, raw_resp = _call_structured_client(
+                eff_client,
+                "resolve_relation",
+                payload,
+                allowed_choices,
+                images=images,
+            )
+            if not proto_ok:
+                is_unconf_vision = raw_resp == "client_unconfigured_for_vision"
                 return _finalize(
                     decision="keep",
                     choice_id=baseline_cid,
@@ -1644,9 +2776,9 @@ def resolve_relation(
                     real_requests=real_requests,
                     cache_hit=False,
                     valid_reply=False,
-                    invalid_reply=True,
+                    invalid_reply=not is_unconf_vision,
                     degraded=True,
-                    reason="invalid_llm_client_protocol",
+                    reason="llm_client_unconfigured_for_vision" if is_unconf_vision else "invalid_llm_client_protocol",
                 )
         except Exception as exc:
             return _finalize(
@@ -1661,6 +2793,23 @@ def resolve_relation(
                 invalid_reply=True,
                 degraded=True,
                 reason=f"llm_client_error:{type(exc).__name__}",
+            )
+
+        if raw_resp is None:
+            last_meta = getattr(eff_client, "last_meta", None)
+            meta_reason = str(last_meta.get("reason") or "abstained") if isinstance(last_meta, dict) else "empty"
+            return _finalize(
+                decision="keep",
+                choice_id=baseline_cid,
+                selected_candidate=baseline_cand,
+                evidence_ids=list((baseline_cand or {}).get("evidence_ids") or []),
+                requery_history=requery_history,
+                real_requests=real_requests,
+                cache_hit=False,
+                valid_reply=False,
+                invalid_reply=False,
+                degraded=True,
+                reason=f"llm_abstained:{meta_reason}",
             )
 
         if isinstance(raw_resp, str):

@@ -18,6 +18,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 import math
+import re
 from typing import Any
 
 import numpy as np
@@ -29,6 +30,15 @@ from cad2bim.adapters.codex_bridge import clean_handles
 _SEVERITY_RANK = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
 _EXCLUDED_SLAB_IFC = {"IfcRoof", "IfcFooting"}
 _EXCLUDED_SLAB_PREDEF = {"ROOF", "BASESLAB", "PAD_FOOTING", "STRIP_FOOTING", "PILE_CAP"}
+_BASEMENT_SID_RE = re.compile(r"^B\d+$", re.IGNORECASE)
+_EXPLICIT_GRADE_Z_SOURCES = {
+    "beam_plan_explicit_z",
+    "explicit_z_top",
+    "foundation_top",
+    "grade_beam_explicit_z",
+}
+_GRADE_BEAM_KW = ("地梁", "系梁", "基础梁", "承台梁", "拉梁", "grade_beam", "foundation_beam", "tie_beam")
+_GRADE_BEAM_MARK_RE = re.compile(r"^(?:DL|JZL|JCL|CTL|JLL)\d*", re.IGNORECASE)
 
 
 @dataclass(slots=True)
@@ -170,6 +180,82 @@ def _unwrap_dual_levels(dual_levels: dict | None) -> dict[str, dict]:
     return dual_levels
 
 
+def _is_basement_storey(sid: str, storey_elev_by_id: dict[str, float]) -> bool:
+    if _BASEMENT_SID_RE.match((sid or "").strip()):
+        return True
+    elev = storey_elev_by_id.get(sid)
+    return elev is not None and elev < -100.0
+
+
+def _is_arch_wall_item(w: _GeomItem) -> bool:
+    prov = w.el.get("provenance") or {}
+    src = str(prov.get("source_detail") or prov.get("source_type") or "")
+    if src == "struct_shear_wall_supplemented":
+        return False
+    if src == "struct_shear_wall" and not prov.get("fused_from_struct") and prov.get("file") == "structure.dxf":
+        return False
+    return True
+
+
+def _build_storey_arch_hull(
+    walls: list[_GeomItem],
+    slabs: list[_GeomItem],
+    openings: list[_GeomItem],
+    *,
+    include_baseslab: bool = False,
+) -> Polygon | None:
+    env_pts: list[tuple[float, float]] = []
+    for w in walls:
+        if _is_arch_wall_item(w):
+            env_pts.extend(w.poly.exterior.coords)
+    for sl in slabs:
+        if _is_main_floor_slab(sl.el) or (
+            include_baseslab and sl.el.get("predefined_type") == "BASESLAB"
+        ):
+            env_pts.extend(sl.poly.exterior.coords)
+    for op in openings:
+        env_pts.extend(op.poly.exterior.coords)
+    if len(env_pts) < 3:
+        return None
+    hull = MultiPoint(env_pts).convex_hull
+    return hull if (not hull.is_empty and hull.is_valid) else None
+
+
+def _is_grade_beam_below_sog(bm: _GeomItem, slab_zt: float) -> bool:
+    """判定首层楼板下方 >=300 mm 且携带显式标高/地梁溯源的地梁、系梁或基础梁。"""
+    if bm.zt is None or (slab_zt - bm.zt) < 300.0:
+        return False
+    prov = bm.el.get("provenance") if isinstance(bm.el.get("provenance"), dict) else {}
+    z_src = str(prov.get("z_source") or "")
+    if z_src in _EXPLICIT_GRADE_Z_SOURCES:
+        return True
+    raw_ez = prov.get("explicit_z_top_mm")
+    if raw_ez is not None:
+        try:
+            if float(raw_ez) <= slab_zt - 250.0:
+                return True
+        except (TypeError, ValueError):
+            pass
+    if prov.get("is_grade_beam") is True or prov.get("is_foundation_beam") is True:
+        return True
+    meta_text = " ".join(
+        str(x)
+        for x in (
+            prov.get("view_title") or "",
+            prov.get("title") or "",
+            prov.get("source_detail") or "",
+            prov.get("source_type") or "",
+            prov.get("label") or "",
+            bm.el.get("name") or "",
+        )
+        if x
+    ).lower()
+    if any(k in meta_text for k in _GRADE_BEAM_KW):
+        return True
+    lbl = str(prov.get("label") or "").strip()
+    return bool(lbl and _GRADE_BEAM_MARK_RE.match(lbl))
+
+
 def _is_flush_edge_aligned(
     col_min: float,
     col_max: float,
@@ -272,16 +358,23 @@ def audit_arch_struct_alignment(
     # 排序楼层列表（按 elevation_mm 升序，补充未在 storeys 列表中的构件楼层）
     ordered_storeys: list[str] = []
     seen_ord: set[str] = set()
+    elev_by_sid: dict[str, float] = {}
     for st in sorted(storeys or [], key=lambda s: float(s.get("elevation_mm", 0.0))):
         sid = str(st.get("storey_id") or "")
         if sid and sid not in seen_ord:
             seen_ord.add(sid)
             ordered_storeys.append(sid)
+            if st.get("elevation_mm") is not None:
+                elev_by_sid[sid] = float(st["elevation_mm"])
     extra_sids = sorted(
         [sid for sid in all_storey_ids_seen if sid not in seen_ord],
         key=lambda s: min_zb_by_storey.get(s, 0.0),
     )
     ordered_storeys.extend(extra_sids)
+    lowest_non_basement_sid = next(
+        (s for s in ordered_storeys if not _is_basement_storey(s, elev_by_sid)),
+        None,
+    )
 
     findings: list[dict[str, Any]] = []
     xy_drift_by_storey: dict[str, dict[str, Any]] = {}
@@ -490,46 +583,65 @@ def audit_arch_struct_alignment(
                 sample_count=len(matched_col_ids),
             )
 
-        # 1b. Orphan Columns Outside Arch Envelope (> 500 mm outside wall-slab hull; skip storeys with no arch walls)
+        # 1b. Orphan Columns Outside Arch Envelope (> 500 mm outside wall-slab-opening hull; skip storeys with no arch walls)
+        #     地下室（B* / 负标高）使用本层墙+板(含筏板 BASESLAB)+洞口包络，并放行直接支承紧邻上层柱且位于上层建筑包络内的局部地下室基础柱。
         orphan_count = 0
-        arch_walls = [
-            w for w in walls
-            if not (
-                str((w.el.get("provenance") or {}).get("source_detail") or (w.el.get("provenance") or {}).get("source_type") or "")
-                == "struct_shear_wall_supplemented"
-                or (
-                    str((w.el.get("provenance") or {}).get("source_detail") or (w.el.get("provenance") or {}).get("source_type") or "")
-                    == "struct_shear_wall"
-                    and not (w.el.get("provenance") or {}).get("fused_from_struct")
-                    and (w.el.get("provenance") or {}).get("file") == "structure.dxf"
-                )
-            )
-        ]
+        arch_walls = [w for w in walls if _is_arch_wall_item(w)]
         if arch_walls and cols:
-            env_pts: list[tuple[float, float]] = []
-            for w in arch_walls:
-                env_pts.extend(w.poly.exterior.coords)
-            for sl in slabs:
-                if _is_main_floor_slab(sl.el):
-                    env_pts.extend(sl.poly.exterior.coords)
-            if len(env_pts) >= 3:
-                arch_hull = MultiPoint(env_pts).convex_hull
+            is_basement = _is_basement_storey(sid, elev_by_sid)
+            own_hull = _build_storey_arch_hull(walls, slabs, openings, include_baseslab=is_basement)
+            upper_hull: Polygon | None = None
+            upper_cols: list[_GeomItem] = []
+            upper_col_tree: STRtree | None = None
+            if is_basement and (s_idx + 1) < len(ordered_storeys):
+                s_hi = ordered_storeys[s_idx + 1]
+                u_walls = by_storey_cat[s_hi].get("wall") or []
+                u_slabs = by_storey_cat[s_hi].get("slab") or []
+                u_openings = [
+                    it
+                    for cat in ("door", "window")
+                    for it in (by_storey_cat[s_hi].get(cat) or [])
+                    if it.el.get("ifc_class") != "IfcCurtainWall"
+                ]
+                upper_hull = _build_storey_arch_hull(u_walls, u_slabs, u_openings)
+                upper_cols = by_storey_cat[s_hi].get("column") or []
+                upper_col_tree = STRtree([uc.poly for uc in upper_cols]) if upper_cols else None
+
+            if own_hull is not None:
                 for col in cols:
-                    dist_out = float(col.poly.distance(arch_hull))
-                    if dist_out > 500.0:
-                        orphan_count += 1
-                        _add_finding(
-                            code="COLUMN_OUTSIDE_ARCH_ENVELOPE",
-                            severity="MEDIUM",
-                            storey_id=sid,
-                            element_ids=[col.eid],
-                            metric_mm=dist_out,
-                            message=(
-                                f"Column {col.eid} on {sid} lies {dist_out:.1f} mm outside "
-                                f"the architectural wall-slab envelope"
-                            ),
-                            handles=col.handles,
-                        )
+                    dist_out = float(col.poly.distance(own_hull))
+                    if dist_out <= 500.0:
+                        continue
+                    if is_basement and upper_hull is not None and upper_col_tree is not None:
+                        if float(col.poly.distance(upper_hull)) <= 500.0:
+                            supports_upper = False
+                            for u_idx in upper_col_tree.query(col.poly.buffer(200.0)):
+                                uc = upper_cols[int(u_idx)]
+                                cdist = math.hypot(col.cx - uc.cx, col.cy - uc.cy)
+                                inter = float(col.poly.intersection(uc.poly).area) if col.poly.intersects(uc.poly) else 0.0
+                                union = col.poly.area + uc.poly.area - inter
+                                iou = (inter / union) if union > 0.0 else 0.0
+                                if cdist > 200.0 and iou < 0.3:
+                                    continue
+                                if col.zt is not None and uc.zb is not None and abs(uc.zb - col.zt) > 350.0:
+                                    continue
+                                supports_upper = True
+                                break
+                            if supports_upper:
+                                continue
+                    orphan_count += 1
+                    _add_finding(
+                        code="COLUMN_OUTSIDE_ARCH_ENVELOPE",
+                        severity="MEDIUM",
+                        storey_id=sid,
+                        element_ids=[col.eid],
+                        metric_mm=dist_out,
+                        message=(
+                            f"Column {col.eid} on {sid} lies {dist_out:.1f} mm outside "
+                            f"the architectural wall-slab envelope"
+                        ),
+                        handles=col.handles,
+                    )
 
         # 1c. Floating Beam Ends (length >= 1000 mm, NEITHER end supported by column/wall/other beam)
         floating_beam_count = 0
@@ -701,7 +813,8 @@ def audit_arch_struct_alignment(
                 union = lc.poly.area + hc.poly.area - inter
                 iou = (inter / union) if union > 0.0 else 0.0
                 if cdist <= 150.0 or iou >= 0.5:
-                    score = (iou, -cdist)
+                    # 优先匹配竖向最衔接的柱段（避免同层同时存在主柱与屋顶机房短柱时误选机房柱报 3.6 m 假断层）
+                    score = (-round(abs(hc.zb - lc.zt), 1), iou, -cdist)
                     if best_hc is None or score > best_score:
                         best_hc = hc
                         best_score = score
@@ -765,10 +878,29 @@ def audit_arch_struct_alignment(
                 for _bk, pairs in sorted(buckets.items(), key=lambda kv: -max(abs(d) for _, d in kv[1])):
                     med_off = float(np.median([d for _, d in pairs]))
                     abs_off = abs(med_off)
-                    sev = "HIGH" if abs_off > max(100.0, 2.0 * z_tol_mm) else "MEDIUM"
+                    is_ground_grade_beam = (
+                        sid == lowest_non_basement_sid
+                        and med_off >= 300.0
+                        and all(_is_grade_beam_below_sog(bm, sl.zt) for bm, _ in pairs)
+                    )
+                    if is_ground_grade_beam:
+                        code = "GROUND_GRADE_BEAM_BELOW_SOG"
+                        sev = "LOW"
+                        msg = (
+                            f"Ground slab-on-grade {sl.eid} on {sid} (z={sl.zt:.1f} mm) sits above "
+                            f"{len(pairs)} explicit grade/foundation beam(s) by {med_off:+.1f} mm"
+                        )
+                    else:
+                        code = "SLAB_BEAM_TOP_OFFSET"
+                        sev = "HIGH" if abs_off > max(100.0, 2.0 * z_tol_mm) else "MEDIUM"
+                        msg = (
+                            f"Slab {sl.eid} on {sid} top (z={sl.zt:.1f} mm) differs from "
+                            f"{len(pairs)} overlapping beam(s) by {med_off:+.1f} mm"
+                        )
                     b_ids = [bm.eid for bm, _ in pairs]
                     b_handles = [h for bm, _ in pairs[:10] for h in bm.handles]
                     off_rec = {
+                        "code": code,
                         "slab_id": sl.eid,
                         "beam_ids": b_ids[:10],
                         "beam_count": len(pairs),
@@ -777,15 +909,12 @@ def audit_arch_struct_alignment(
                     }
                     z_consistency_by_storey[sid]["slab_beam_offsets"].append(off_rec)
                     _add_finding(
-                        code="SLAB_BEAM_TOP_OFFSET",
+                        code=code,
                         severity=sev,
                         storey_id=sid,
                         element_ids=[sl.eid, *b_ids[:10]],
                         metric_mm=abs_off,
-                        message=(
-                            f"Slab {sl.eid} on {sid} top (z={sl.zt:.1f} mm) differs from "
-                            f"{len(pairs)} overlapping beam(s) by {med_off:+.1f} mm"
-                        ),
+                        message=msg,
                         handles=sl.handles + b_handles,
                         signed_offset_mm=round(med_off, 2),
                         beam_count=len(pairs),

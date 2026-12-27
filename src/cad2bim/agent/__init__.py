@@ -18,6 +18,7 @@ from typing import Any
 from shapely.geometry import Polygon
 
 from cad2bim.agent.disambiguator import (
+    KNOWN_SECRET_ENV_VARS,
     VALID_LAYER_ROLES,
     VALID_MODES,
     VALID_RELATION_DECISIONS,
@@ -29,6 +30,7 @@ from cad2bim.agent.disambiguator import (
     map_unknown_layers,
     resolve_relation,
     resolve_storey_dual_levels,
+    scrub_secrets,
     validate_relation_response,
 )
 from cad2bim.agent.ledger import (
@@ -57,6 +59,10 @@ from cad2bim.agent.vector_cropper import (
     collect_opening_sill_candidates,
     crop_conflict_region,
 )
+from cad2bim.agent.joint_solver import (
+    BuildingTemplateCache,
+    solve_conflict_group,
+)
 
 VALID_AI_COMMIT_POLICIES: frozenset[str] = frozenset({"off", "shadow", "commit"})
 
@@ -74,15 +80,18 @@ __all__ = [
     "VALID_RELATION_DECISIONS",
     "VALID_REQUERY_REQUESTS",
     "adjudicate_view_axes",
+    "apply_revision_packet_trial",
     "bind_schedule_or_callout",
     "build_opening_requery_bundle",
     "collect_opening_sill_candidates",
     "crop_conflict_region",
+    "make_transaction_id",
     "map_unknown_layers",
     "resolve_relation",
     "resolve_storey_dual_levels",
     "run_four_family_validators",
     "run_relation_ledger_loop",
+    "summarize_unified_ai_telemetry",
     "validate_c_3d",
     "validate_c_anno",
     "validate_c_axis",
@@ -291,7 +300,7 @@ _SECRET_KEY_SUBSTRINGS: tuple[str, ...] = (
 
 def _active_secret_tokens() -> list[str]:
     tokens: list[str] = []
-    for env_k in ("CAD2BIM_LLM_API_KEY", "OPENAI_API_KEY"):
+    for env_k in KNOWN_SECRET_ENV_VARS:
         val = str(os.environ.get(env_k, "") or "").strip()
         if len(val) >= 4 and val not in tokens:
             tokens.append(val)
@@ -312,11 +321,7 @@ def _scrub_secrets(obj: Any, secret_tokens: list[str] | None = None) -> Any:
     if isinstance(obj, list):
         return [_scrub_secrets(item, tokens) for item in obj]
     if isinstance(obj, str):
-        s = obj
-        for tok in tokens:
-            if tok and tok in s:
-                s = s.replace(tok, "[REDACTED]")
-        return s
+        return scrub_secrets(obj, extra_secrets=tokens)
     return obj
 
 
@@ -767,6 +772,616 @@ def _build_evidence_log(elements: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
+def _resolve_issue_images(
+    case_ctx: dict[str, Any],
+    issue_id: str,
+    *,
+    ai_commit_policy: str,
+    mode: str,
+) -> list[Any] | None:
+    """Resolve optional vision images for `issue_id`; strictly None when offline or policy=='off'."""
+    if ai_commit_policy == "off" or mode == "offline_deterministic":
+        return None
+    by_issue = case_ctx.get("images_by_issue")
+    if isinstance(by_issue, dict) and by_issue.get(issue_id):
+        vals = by_issue[issue_id]
+        if isinstance(vals, list) and vals:
+            return vals
+    raw = case_ctx.get("images")
+    if isinstance(raw, dict) and raw.get(issue_id):
+        vals = raw[issue_id]
+        if isinstance(vals, list) and vals:
+            return vals
+    if isinstance(raw, list) and raw:
+        return raw
+    return None
+
+
+def apply_revision_packet_trial(
+    elements: list[dict],
+    revision_binding: dict,
+    storeys: list[dict],
+    *,
+    case_ctx: dict | None = None,
+) -> tuple[bool, str | None, list[dict], dict]:
+    """
+    Deep-copy trial rebuild + atomic rollback for a single scoped revision packet binding.
+
+    Strictly updates ONLY:
+    - `revision_binding["target_element_id"]` opening (`z_bottom_mm`, `z_top_mm`, `sill_mm`,
+      `height_mm`, and `provenance["field_evidence"]["sill_height_mm"]` as `T1/verified`);
+    - coupled `opening_infill_wall` sill/lintel walls matching `host_id` or `handles` AND
+      XY footprint within 5 mm (never produces inverted Z);
+    - the single scoped `beam_id` (if supplied) via `apply_scoped_beam_soffit_override`,
+      NEVER propagating to sibling spans.
+
+    Verifies beam-window clash (`new_open_z_top <= eff_beam_soffit + tol`) and optional
+    `gap_mm` agreement, then invokes read-only `cad2bim.geo.host_relink.restore_hosts(..., confirm=None, preview=False)`.
+    NEVER mutates caller `elements`.
+    """
+    _ = case_ctx
+    baseline_copy = copy.deepcopy(elements or [])
+    if not isinstance(revision_binding, dict):
+        return (False, "invalid_revision_binding", baseline_copy, {})
+
+    target_id = str(revision_binding.get("target_element_id") or "").strip()
+    info: dict[str, Any] = {
+        "target_element_id": target_id,
+        "updated_sill_wall_ids": [],
+        "updated_lintel_wall_ids": [],
+        "synthesized_wall_ids": [],
+        "beam_id": revision_binding.get("beam_id"),
+        "beam_updated": False,
+        "beam_soffit_mm": None,
+        "gap_mm": None,
+        "host_relink_status": "skipped",
+        "host_relink_trace": None,
+    }
+    if not target_id:
+        return (False, "missing_target_element_id", baseline_copy, info)
+
+    tol_raw = revision_binding.get("tolerance_mm", 1.0)
+    tol = _safe_finite_float(tol_raw)
+    if tol is None or tol < 0.0:
+        return (False, "invalid_tolerance_mm", baseline_copy, info)
+
+    new_zb = _safe_finite_float(revision_binding.get("z_bottom_mm"))
+    new_zt = _safe_finite_float(revision_binding.get("z_top_mm"))
+    if new_zb is None or new_zt is None or new_zb >= new_zt:
+        return (False, "invalid_window_z_extent", baseline_copy, info)
+
+    has_sill_key = "sill_mm" in revision_binding and revision_binding.get("sill_mm") is not None
+    new_sill = _safe_finite_float(revision_binding.get("sill_mm")) if has_sill_key else None
+    if has_sill_key and (new_sill is None or new_sill < 0.0):
+        return (False, "invalid_sill_mm", baseline_copy, info)
+
+    trial = copy.deepcopy(elements or [])
+    target_matches = [
+        el for el in trial
+        if isinstance(el, dict) and str(el.get("element_id") or "").strip() == target_id
+    ]
+    if not target_matches:
+        return (False, f"target_opening_not_found:{target_id}", baseline_copy, info)
+    if len(target_matches) > 1:
+        return (False, f"duplicate_target_opening_id:{target_id}", baseline_copy, info)
+
+    win = target_matches[0]
+    old_zb = _safe_finite_float(win.get("z_bottom_mm"))
+    old_zt = _safe_finite_float(win.get("z_top_mm"))
+    old_sill = _safe_finite_float(win.get("sill_mm"))
+    win_sid = str(win.get("storey_id") or "").strip().upper()
+    win_host_id = str(win.get("host_id") or "").strip()
+    win_prov = win.get("provenance") if isinstance(win.get("provenance"), dict) else {}
+    win_handles = {
+        str(h).strip()
+        for h in (win_prov.get("handles") or ())
+        if h is not None and str(h).strip()
+    }
+    win_poly = _opening_xy_poly(win)
+
+    storey_z: float | None = None
+    storey_top: float | None = None
+    for st in storeys or []:
+        if not isinstance(st, dict):
+            continue
+        if str(st.get("storey_id") or "").strip().upper() == win_sid:
+            sz = _safe_finite_float(st.get("elevation_mm"))
+            if sz is None:
+                sz = _safe_finite_float(st.get("z_bottom_mm"))
+            stop = _safe_finite_float(st.get("z_top_mm"))
+            sh = _safe_finite_float(st.get("height_mm"))
+            if sz is not None and stop is None and sh is not None and sh > 0.0:
+                stop = sz + sh
+            storey_z = sz
+            storey_top = stop
+            break
+
+    if storey_z is not None:
+        if new_sill is not None:
+            if abs(new_zb - (storey_z + new_sill)) > tol:
+                return (False, "inconsistent_sill_and_z_bottom", baseline_copy, info)
+        else:
+            derived_sill = new_zb - storey_z
+            if derived_sill < -tol:
+                return (False, "negative_derived_sill_mm", baseline_copy, info)
+            if derived_sill < 0.0:
+                derived_sill = 0.0
+            new_sill = derived_sill
+
+    # 1. Update target opening
+    win["z_bottom_mm"] = round(new_zb, 2)
+    win["z_top_mm"] = round(new_zt, 2)
+    win["height_mm"] = round(new_zt - new_zb, 2)
+    if new_sill is not None:
+        win["sill_mm"] = round(new_sill, 2)
+    elif old_sill is not None and old_zb is not None:
+        derived_sill = old_sill + (new_zb - old_zb)
+        if derived_sill >= 0.0:
+            win["sill_mm"] = round(derived_sill, 2)
+
+    prov = win.setdefault("provenance", {})
+    if not isinstance(prov, dict):
+        prov = {}
+        win["provenance"] = prov
+    fe = prov.setdefault("field_evidence", {})
+    if not isinstance(fe, dict):
+        fe = {}
+        prov["field_evidence"] = fe
+    rev_id = revision_binding.get("revision_id")
+    ev_ids = [str(x) for x in (revision_binding.get("evidence_ids") or ()) if str(x).strip()]
+    sill_val = win.get("sill_mm")
+    sill_fe: dict[str, Any] = {
+        "value": round(float(sill_val), 2) if _safe_finite_float(sill_val) is not None else None,
+        "previous_value_mm": round(float(old_sill), 2) if old_sill is not None else None,
+        "source": "revision_detail",
+        "tier": "T1",
+        "status": "verified",
+        "evidence_ids": ev_ids,
+        "handles": list(ev_ids),
+    }
+    if rev_id is not None:
+        sill_fe["revision_id"] = str(rev_id)
+    fe["sill_height_mm"] = sill_fe
+    for fb_holder in (win, prov):
+        fb_list = fb_holder.get("fallback_reasons")
+        if isinstance(fb_list, list):
+            fb_holder["fallback_reasons"] = [r for r in fb_list if r != "opening_sill_default_900"]
+    if prov.get("fallback_reason") == "opening_sill_default_900":
+        prov["fallback_reason"] = None
+
+    # 2. Update coupled opening_infill_wall sill/lintel walls on the same storey
+    for el in trial:
+        if not isinstance(el, dict) or str(el.get("category") or "").lower() != "wall":
+            continue
+        if str(el.get("storey_id") or "").strip().upper() != win_sid:
+            continue
+        w_prov = el.get("provenance") if isinstance(el.get("provenance"), dict) else {}
+        is_infill = (
+            str(w_prov.get("source_detail") or "") == "opening_infill_wall"
+            or str(w_prov.get("source_type") or "") == "opening_infill_wall"
+        )
+        if not is_infill:
+            continue
+
+        w_handles = {
+            str(h).strip()
+            for h in (w_prov.get("handles") or ())
+            if h is not None and str(h).strip()
+        }
+        w_host = str(el.get("host_id") or w_prov.get("parent_wall_id") or "").strip()
+        w_op_id = str(el.get("opening_id") or w_prov.get("opening_id") or "").strip()
+        direct_opening_match = bool(w_op_id and w_op_id == target_id)
+        host_match = bool(
+            win_host_id and (w_host == win_host_id or str(el.get("element_id") or "") == win_host_id)
+        )
+        handle_match = bool(win_handles and (w_handles & win_handles))
+        if not direct_opening_match:
+            if not (host_match or handle_match):
+                continue
+            w_poly = _extract_poly(el)
+            if win_poly is None or w_poly is None:
+                continue
+            if win_poly.hausdorff_distance(w_poly) > 5.0:
+                continue
+
+        w_id = str(el.get("element_id") or "")
+        w_zb = _safe_finite_float(el.get("z_bottom_mm"))
+        w_zt = _safe_finite_float(el.get("z_top_mm"))
+        if w_zb is None or w_zt is None:
+            continue
+
+        sub_role = str(w_prov.get("sub_role") or "").strip().lower()
+        if sub_role == "sill" or (
+            not sub_role and old_zb is not None and abs(w_zt - old_zb) <= 5.0 and w_zb < old_zb
+        ):
+            if new_zb <= w_zb:
+                return (False, "sill_wall_collapsed", baseline_copy, info)
+            el["z_top_mm"] = round(new_zb, 2)
+            info["updated_sill_wall_ids"].append(w_id)
+        elif sub_role == "lintel" or (
+            not sub_role and old_zt is not None and abs(w_zb - old_zt) <= 5.0 and w_zt > old_zt
+        ):
+            if w_zt <= new_zt:
+                return (False, "lintel_collapsed", baseline_copy, info)
+            el["z_bottom_mm"] = round(new_zt, 2)
+            info["updated_lintel_wall_ids"].append(w_id)
+
+    # 2b. Synthesize missing sill/lintel infill walls when void_profile_mm is available,
+    # otherwise roll back cleanly so a raised/lowered window never leaves an open void.
+    need_sill = storey_z is not None and (new_zb - storey_z) >= 100.0 and not info["updated_sill_wall_ids"]
+    need_lintel = storey_top is not None and (storey_top - new_zt) >= 100.0 and not info["updated_lintel_wall_ids"]
+    if need_sill or need_lintel:
+        raw_void_prof = win.get("void_profile_mm")
+        has_valid_void = isinstance(raw_void_prof, (list, tuple)) and len(raw_void_prof) >= 3
+        if need_sill and not has_valid_void:
+            return (False, "missing_sill_wall", baseline_copy, info)
+        if need_lintel and not has_valid_void:
+            return (False, "missing_lintel_wall", baseline_copy, info)
+
+        existing_ids = {str(el.get("element_id") or "") for el in trial if isinstance(el, dict)}
+        host_el = (
+            next(
+                (el for el in trial if isinstance(el, dict) and str(el.get("element_id") or "") == win_host_id),
+                None,
+            )
+            if win_host_id
+            else None
+        )
+        host_prov = (host_el.get("provenance") or {}) if isinstance(host_el, dict) else {}
+        synth_handles: list[str] = []
+        for h in list(host_prov.get("handles") or ()) + list(win_prov.get("handles") or ()):
+            hs = str(h).strip()
+            if hs and hs not in synth_handles:
+                synth_handles.append(hs)
+        synth_insert_path = list(host_prov.get("insert_path") or win_prov.get("insert_path") or [])
+
+        def _unique_infill_id(prefix: str) -> str:
+            cand = prefix
+            n = 2
+            while cand in existing_ids:
+                cand = f"{prefix}-{n}"
+                n += 1
+            existing_ids.add(cand)
+            return cand
+
+        if need_sill and storey_z is not None:
+            sill_id = _unique_infill_id(f"W-{win_sid}-SL-{target_id}")
+            trial.append({
+                "element_id": sill_id,
+                "category": "wall",
+                "ifc_class": "IfcWall",
+                "predefined_type": None,
+                "storey_id": win.get("storey_id"),
+                "storey_name": win.get("storey_name"),
+                "geometry_type": "vertical_extrusion",
+                "profile_mm": copy.deepcopy(raw_void_prof),
+                "thickness_mm": win.get("host_thickness_mm", win.get("thickness_mm", 200.0)),
+                "length_mm": win.get("width_mm"),
+                "z_bottom_mm": round(storey_z, 2),
+                "z_top_mm": round(new_zb, 2),
+                "host_id": None,
+                "parent_id": None,
+                "provenance": {
+                    "file": str(host_prov.get("file") or win_prov.get("file") or "architecture.dxf"),
+                    "view_id": host_prov.get("view_id") or win_prov.get("view_id") or win.get("storey_id"),
+                    "handles": list(synth_handles),
+                    "insert_path": list(synth_insert_path),
+                    "source_type": "opening_infill_wall",
+                    "source_detail": "opening_infill_wall",
+                    "sub_role": "sill",
+                    "opening_id": target_id,
+                    "parent_wall_id": win.get("host_id"),
+                    "synthesized_by": "apply_revision_packet_trial",
+                },
+                "confidence": 0.6,
+                "warnings": [],
+            })
+            info["updated_sill_wall_ids"].append(sill_id)
+            info["synthesized_wall_ids"].append(sill_id)
+
+        if need_lintel and storey_top is not None:
+            lintel_id = _unique_infill_id(f"W-{win_sid}-LN-{target_id}")
+            trial.append({
+                "element_id": lintel_id,
+                "category": "wall",
+                "ifc_class": "IfcWall",
+                "predefined_type": None,
+                "storey_id": win.get("storey_id"),
+                "storey_name": win.get("storey_name"),
+                "geometry_type": "vertical_extrusion",
+                "profile_mm": copy.deepcopy(raw_void_prof),
+                "thickness_mm": win.get("host_thickness_mm", win.get("thickness_mm", 200.0)),
+                "length_mm": win.get("width_mm"),
+                "z_bottom_mm": round(new_zt, 2),
+                "z_top_mm": round(storey_top, 2),
+                "host_id": None,
+                "parent_id": None,
+                "provenance": {
+                    "file": str(host_prov.get("file") or win_prov.get("file") or "architecture.dxf"),
+                    "view_id": host_prov.get("view_id") or win_prov.get("view_id") or win.get("storey_id"),
+                    "handles": list(synth_handles),
+                    "insert_path": list(synth_insert_path),
+                    "source_type": "opening_infill_wall",
+                    "source_detail": "opening_infill_wall",
+                    "sub_role": "lintel",
+                    "opening_id": target_id,
+                    "parent_wall_id": win.get("host_id"),
+                    "synthesized_by": "apply_revision_packet_trial",
+                },
+                "confidence": 0.6,
+                "warnings": [],
+            })
+            info["updated_lintel_wall_ids"].append(lintel_id)
+            info["synthesized_wall_ids"].append(lintel_id)
+
+    # 3. Scoped single-beam coupling & clash/gap enforcement
+    raw_beam_id = revision_binding.get("beam_id")
+    if raw_beam_id is not None and str(raw_beam_id).strip():
+        beam_id_str = str(raw_beam_id).strip()
+        info["beam_id"] = beam_id_str
+        beam_matches = [
+            el for el in trial
+            if isinstance(el, dict) and str(el.get("element_id") or "").strip() == beam_id_str
+        ]
+        if not beam_matches:
+            return (False, f"target_beam_not_found:{beam_id_str}", baseline_copy, info)
+        if len(beam_matches) > 1:
+            return (False, f"duplicate_target_beam_id:{beam_id_str}", baseline_copy, info)
+        beam_el = beam_matches[0]
+
+        if "beam_soffit_mm" in revision_binding and revision_binding.get("beam_soffit_mm") is not None:
+            soffit_val = _safe_finite_float(revision_binding.get("beam_soffit_mm"))
+            if soffit_val is None:
+                return (False, "invalid_beam_soffit_mm", baseline_copy, info)
+            from cad2bim.elements.beam_detector import apply_scoped_beam_soffit_override
+
+            ok_beam, beam_err = apply_scoped_beam_soffit_override(
+                trial,
+                beam_id=beam_id_str,
+                beam_soffit_mm=soffit_val,
+                source_ref=str(rev_id or "revision_override"),
+            )
+            if not ok_beam:
+                return (False, str(beam_err or "beam_override_failed"), baseline_copy, info)
+            info["beam_updated"] = True
+            eff_beam_soffit = float(beam_el["z_bottom_mm"])
+        else:
+            eff_beam_soffit = _safe_finite_float(beam_el.get("z_bottom_mm"))
+            if eff_beam_soffit is None:
+                return (False, "missing_beam_soffit_mm", baseline_copy, info)
+
+        info["beam_soffit_mm"] = round(eff_beam_soffit, 2)
+        actual_gap = eff_beam_soffit - new_zt
+        info["gap_mm"] = round(actual_gap, 2)
+
+        if new_zt > eff_beam_soffit + tol:
+            return (False, "beam_window_clash", baseline_copy, info)
+
+        if "gap_mm" in revision_binding and revision_binding.get("gap_mm") is not None:
+            expected_gap = _safe_finite_float(revision_binding.get("gap_mm"))
+            if expected_gap is None:
+                return (False, "invalid_gap_mm", baseline_copy, info)
+            if abs(actual_gap - expected_gap) > tol:
+                return (False, "beam_window_gap_mismatch", baseline_copy, info)
+
+    # 4. Read-only host relink verification (NEVER bypass host_relink safety gate)
+    require_host_verified = bool(revision_binding.get("require_host_verified", False))
+    info["trial_executed"] = True
+    info["evidence_sufficient"] = False
+    try:
+        from cad2bim.geo.host_relink import restore_hosts
+
+        _, relink_log = restore_hosts(trial, confirm=None, preview=False)
+        trace = next(
+            (row for row in relink_log if isinstance(row, dict) and row.get("element_id") == target_id),
+            None,
+        )
+        if trace is not None:
+            h_status = str(trace.get("status") or "unknown")
+            info["host_relink_status"] = h_status
+            info["host_relink_trace"] = trace
+            clash_ids = trace.get("clash_ids")
+            if isinstance(clash_ids, (list, tuple, set)) and len(clash_ids) > 0:
+                return (False, "host_relink_clash", baseline_copy, info)
+            info["evidence_sufficient"] = h_status in ("verified", "relink", "preserve_touching")
+            if require_host_verified and not info["evidence_sufficient"]:
+                return (False, f"host_evidence_insufficient:{h_status}", baseline_copy, info)
+        else:
+            info["host_relink_status"] = "not_checked"
+            info["evidence_sufficient"] = False
+            if require_host_verified:
+                return (False, "host_relink_not_checked", baseline_copy, info)
+    except (ValueError, KeyError, TypeError) as exc:
+        info["host_relink_status"] = f"error:{type(exc).__name__}"
+        info["evidence_sufficient"] = False
+        return (False, f"host_relink_error:{type(exc).__name__}", baseline_copy, info)
+
+    return (True, None, trial, info)
+
+
+def make_transaction_id(issue_or_packet_id: str | None, *, prefix: str = "TX") -> str:
+    """Build a deterministic transaction ID (`TX-<id>`) for cross-artifact telemetry reconciliation."""
+    clean = str(issue_or_packet_id or "").strip()
+    pfx = str(prefix or "TX").strip() or "TX"
+    if not clean:
+        return f"{pfx}-UNKNOWN"
+    if clean.startswith(f"{pfx}-"):
+        return clean
+    return f"{pfx}-{clean}"
+
+
+def _safe_nonneg_int(val: Any) -> int:
+    if isinstance(val, bool) or val is None:
+        return 0
+    try:
+        iv = int(val)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, iv)
+
+
+def summarize_unified_ai_telemetry(
+    relation_ledger_report: dict[str, Any] | None,
+    vision_reviews: list[dict[str, Any]] | None = None,
+    telemetry_counters: dict[str, Any] | None = None,
+    *,
+    ifc_verified: int | bool | None = None,
+) -> dict[str, int]:
+    """
+    Reconcile ledger relation telemetry, dual-view / slab-scope vision reviews, and
+    `MultiProviderClient.telemetry_counters()` into a single non-double-counted summary.
+
+    Deduplicates commits, rollbacks, trials, and shadow suggestions across `decisions_log`
+    and `vision_reviews` by canonical `transaction_id` (falling back to `packet_id`/`issue_id`).
+    """
+    ledger_rep = relation_ledger_report if isinstance(relation_ledger_report, dict) else {}
+    ai_stats = ledger_rep.get("ai_stats") if isinstance(ledger_rep.get("ai_stats"), dict) else {}
+    decisions = [
+        d for d in (ledger_rep.get("decisions_log") or [])
+        if isinstance(d, dict)
+    ]
+    v_reviews = [
+        c for c in (vision_reviews or [])
+        if isinstance(c, dict)
+    ]
+    tc = telemetry_counters if isinstance(telemetry_counters, dict) else {}
+    if not tc and isinstance(ledger_rep.get("telemetry_counters"), dict):
+        tc = ledger_rep["telemetry_counters"]
+
+    def _dec_tx_id(dec: dict[str, Any], idx: int) -> str:
+        raw_id = dec.get("transaction_id") or dec.get("packet_id") or dec.get("issue_id") or f"DEC-{idx}"
+        return make_transaction_id(str(raw_id))
+
+    def _vis_tx_id(cap: dict[str, Any], idx: int) -> str:
+        raw_id = cap.get("transaction_id") or cap.get("packet_id") or cap.get("issue_id") or f"VIS-{idx}"
+        return make_transaction_id(str(raw_id))
+
+    # 1-4. Call & transport attempt counters (separated by role)
+    if "relation_calls" in tc:
+        text_relation_calls = _safe_nonneg_int(tc.get("relation_calls"))
+    elif decisions:
+        text_relation_calls = sum(_safe_nonneg_int(d.get("real_requests")) for d in decisions)
+    else:
+        text_relation_calls = _safe_nonneg_int(ai_stats.get("real_requests"))
+
+    table_calls = _safe_nonneg_int(tc.get("table_calls"))
+
+    if "vision_calls" in tc:
+        real_vision_calls = _safe_nonneg_int(tc.get("vision_calls"))
+    else:
+        _non_call_statuses = {"", "offline_skipped", "invalid_png", "render_failed"}
+        real_vision_calls = sum(
+            1
+            for c in v_reviews
+            if str(c.get("status") or "").strip() not in _non_call_statuses
+        )
+
+    if "http_attempts" in tc:
+        http_attempts = _safe_nonneg_int(tc.get("http_attempts"))
+    else:
+        http_attempts = text_relation_calls + table_calls + real_vision_calls
+
+    # 5. Cache hits
+    if "cache_hits" in ai_stats:
+        ledger_cache_hits = _safe_nonneg_int(ai_stats.get("cache_hits"))
+    else:
+        ledger_cache_hits = sum(1 for d in decisions if d.get("cache_hit") is True)
+    vision_cache_hits = sum(1 for c in v_reviews if c.get("cache_hit") is True)
+    cache_hits = ledger_cache_hits + vision_cache_hits
+
+    # 6. Valid schema-compliant model replies
+    if "valid_replies" in ai_stats:
+        ledger_valid_replies = _safe_nonneg_int(ai_stats.get("valid_replies"))
+    else:
+        ledger_valid_replies = sum(1 for d in decisions if d.get("valid_reply") is True)
+    _valid_vision_statuses = {"shadow_match", "verified_link", "requery", "abstain"}
+    vision_valid_replies = sum(
+        1
+        for c in v_reviews
+        if str(c.get("status") or "").strip() in _valid_vision_statuses
+    )
+    valid_replies = ledger_valid_replies + vision_valid_replies
+
+    # 7-11. Deduplicated transaction funnel (suggestions -> trials -> commits / rollbacks -> IFC verified)
+    sugg_tx: set[str] = set()
+    trial_tx: set[str] = set()
+    commit_tx: set[str] = set()
+    rollback_tx: set[str] = set()
+    ifc_verified_tx: set[str] = set()
+
+    for idx, dec in enumerate(decisions):
+        tx_id = _dec_tx_id(dec, idx)
+        decision_kind = str(dec.get("decision") or "").strip()
+        choice_id = str(dec.get("choice_id") or "").strip()
+        commit_status = str(dec.get("commit_status") or "").strip()
+
+        if (decision_kind == "choose" and choice_id != "cand_keep_baseline") or decision_kind == "commit_revision_trial":
+            sugg_tx.add(tx_id)
+        if commit_status in {"committed", "rolled_back"} or dec.get("validation_passed") is not None:
+            trial_tx.add(tx_id)
+        if commit_status == "committed":
+            commit_tx.add(tx_id)
+        if commit_status == "rolled_back":
+            rollback_tx.add(tx_id)
+        if dec.get("ifc_verified") is True:
+            ifc_verified_tx.add(tx_id)
+
+    for idx, cap in enumerate(v_reviews):
+        tx_id = _vis_tx_id(cap, idx)
+        v_status = str(cap.get("status") or "").strip()
+        c_info = cap.get("commit_info") if isinstance(cap.get("commit_info"), dict) else {}
+        committed = cap.get("committed") is True
+        has_rb = (not committed) and bool(cap.get("commit_rollback_reason"))
+        ran_trial = committed or has_rb or (c_info.get("trial_executed") is True)
+
+        if v_status in {"shadow_match", "verified_link"}:
+            sugg_tx.add(tx_id)
+        if ran_trial:
+            trial_tx.add(tx_id)
+        if committed:
+            commit_tx.add(tx_id)
+        if has_rb:
+            rollback_tx.add(tx_id)
+        if cap.get("ifc_verified") is True or c_info.get("ifc_verified") is True:
+            ifc_verified_tx.add(tx_id)
+
+    shadow_suggestions = len(sugg_tx)
+
+    if decisions:
+        trial_runs = len(trial_tx)
+        accepted_commits = len(commit_tx)
+        rollbacks = len(rollback_tx)
+    else:
+        # Fallback when caller supplied only summary `ai_stats` without `decisions_log`
+        base_commits = _safe_nonneg_int(ai_stats.get("accepted_commits"))
+        base_rollbacks = _safe_nonneg_int(ai_stats.get("rollbacks"))
+        accepted_commits = base_commits + len(commit_tx)
+        rollbacks = base_rollbacks + len(rollback_tx)
+        trial_runs = base_commits + base_rollbacks + len(trial_tx)
+
+    eff_ifc_flag = ifc_verified if ifc_verified is not None else ledger_rep.get("ifc_verified")
+    if isinstance(eff_ifc_flag, bool):
+        ifc_verified_count = accepted_commits if eff_ifc_flag else 0
+    elif eff_ifc_flag is not None:
+        ifc_verified_count = max(len(ifc_verified_tx), _safe_nonneg_int(eff_ifc_flag))
+    else:
+        ifc_verified_count = len(ifc_verified_tx)
+
+    return {
+        "text_relation_calls": text_relation_calls,
+        "table_calls": table_calls,
+        "real_vision_calls": real_vision_calls,
+        "http_attempts": http_attempts,
+        "cache_hits": cache_hits,
+        "valid_replies": valid_replies,
+        "shadow_suggestions": shadow_suggestions,
+        "trial_runs": trial_runs,
+        "accepted_commits": accepted_commits,
+        "ifc_verified": ifc_verified_count,
+        "rollbacks": rollbacks,
+    }
+
+
 def run_relation_ledger_loop(
     case_ctx: dict[str, Any] | None,
     elements: list[dict[str, Any]],
@@ -778,6 +1393,7 @@ def run_relation_ledger_loop(
     ai_commit_policy: str = "off",
     requery_fn: Any = None,
     ai_budget_s: float = 180.0,
+    skip_blind_weak_only_llm: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], list[dict[str, Any]]]:
     """
     Execute the bounded, scope-guarded prospective relation-ledger & 4-family validation loop,
@@ -1004,10 +1620,13 @@ def run_relation_ledger_loop(
         current_conflicts = run_four_family_validators(ctx, working_elements, storeys or [])
         ledger.set_conflicts(current_conflicts)
 
-    # Wave 2: Enqueue OPENING_SILL_DEFAULT field-evidence issues AFTER deterministic
-    # convergence & set_conflicts so they are NEVER overwritten!
+    # Wave 2: Enqueue OPENING_SILL_DEFAULT / INFERRED / optional REVISION_SCOPE_REVIEW issues
+    # AFTER deterministic convergence & set_conflicts so they are NEVER overwritten!
     baseline_validator_conflicts = list(current_conflicts)
-    field_issues = ledger.enqueue_field_evidence_issues(working_elements)
+    field_issues = ledger.enqueue_field_evidence_issues(
+        working_elements,
+        revision_scopes=ctx.get("revision_scopes"),
+    )
 
     # Build lookup tables for bounded candidate construction
     storey_z_bounds = _build_storey_z_bounds(storeys or [], dual_levels_map, working_elements)
@@ -1049,6 +1668,14 @@ def run_relation_ledger_loop(
     }
     decisions_log: list[dict[str, Any]] = []
     resolve_cache: dict[str, dict[str, Any]] = {}
+    template_cache = BuildingTemplateCache()
+    joint_solver_stats: dict[str, int] = {
+        "groups_solved": 0,
+        "decided_count": 0,
+        "undecided_count": 0,
+        "highs_milp_used": 0,
+        "exhaustive_used": 0,
+    }
     budget_state: dict[str, Any] = {"remaining_s": max(0.0, float(ai_budget_s))}
 
     # Conflict lookup by conflict_id so committed groups mark their conflict resolved
@@ -1057,12 +1684,123 @@ def run_relation_ledger_loop(
     for issue in field_issues:
         ai_stats["triggered"] += 1
         issue_id = str(issue.get("issue_id") or "")
+        issue_code = str(issue.get("code") or "OPENING_SILL_DEFAULT").strip()
         req_id = str(issue.get("req_id") or "")
         sid = str(issue.get("storey_id") or "")
         affected_ids = [str(eid) for eid in (issue.get("affected_element_ids") or []) if eid]
         affected_wins = [elements_by_id[eid] for eid in affected_ids if eid in elements_by_id]
         if not affected_wins:
             ai_stats["unresolved"] += 1
+            continue
+
+        if issue_code == "REVISION_SCOPE_REVIEW":
+            rev_id_issue = str(issue.get("revision_id") or "")
+            rev_binding = issue.get("revision_binding")
+            cur_sill_val = _safe_finite_float(issue.get("current_value_mm"))
+            has_beam_coupled_binding = (
+                isinstance(rev_binding, dict)
+                and bool(str(rev_binding.get("target_element_id") or "").strip())
+                and bool(str(rev_binding.get("beam_id") or "").strip())
+            )
+            after_sill_val = cur_sill_val
+            proposed_sill_val = cur_sill_val
+            if ai_commit_policy == "off":
+                rev_commit_status = "policy_off"
+            elif ai_commit_policy == "shadow":
+                rev_commit_status = "shadow_only"
+            else:
+                rev_commit_status = "requires_beam_coupled_trial"
+            validation_passed_rev: bool | None = None
+            rb_reason_rev: str | None = None
+            rebuild_summary_rev: dict[str, Any] = {}
+            ev_ids_rev: list[str] = []
+
+            if ai_commit_policy == "commit" and has_beam_coupled_binding:
+                ok_rev, rb_reason_rev, new_elems_rev, rb_info_rev = apply_revision_packet_trial(
+                    working_elements,
+                    rev_binding,
+                    storeys or [],
+                    case_ctx=ctx,
+                )
+                validation_passed_rev = bool(ok_rev)
+                ev_ids_rev = [str(x) for x in (rev_binding.get("evidence_ids") or ()) if str(x).strip()]
+                proposed_sill_val = _safe_finite_float(rev_binding.get("sill_mm"))
+                if ok_rev:
+                    working_elements = new_elems_rev
+                    elements_by_id = {
+                        str(el["element_id"]): el
+                        for el in working_elements
+                        if isinstance(el, dict) and el.get("element_id")
+                    }
+                    updated_win = elements_by_id.get(str(rev_binding["target_element_id"]).strip())
+                    if isinstance(updated_win, dict):
+                        after_sill_val = _safe_finite_float(updated_win.get("sill_mm"))
+                    rev_commit_status = "committed"
+                    ai_stats["accepted_commits"] += 1
+                    rebuild_summary_rev = {
+                        "target_element_id": rb_info_rev.get("target_element_id"),
+                        "updated_sill_wall_ids": list(rb_info_rev.get("updated_sill_wall_ids") or []),
+                        "updated_lintel_wall_ids": list(rb_info_rev.get("updated_lintel_wall_ids") or []),
+                        "synthesized_wall_ids": list(rb_info_rev.get("synthesized_wall_ids") or []),
+                        "beam_id": rb_info_rev.get("beam_id"),
+                        "beam_updated": bool(rb_info_rev.get("beam_updated", False)),
+                        "gap_mm": rb_info_rev.get("gap_mm"),
+                    }
+                    if req_id in ledger.requirements:
+                        ledger.requirements[req_id].status = "satisfied"
+                    cf_item = conflict_by_id.get(f"C_anno-{issue_id}")
+                    if cf_item is not None:
+                        cf_item.resolution = {
+                            "req_id": req_id,
+                            "action": "revision_scope_beam_coupled_commit",
+                            "revision_id": rev_id_issue,
+                            "evidence_ids": ev_ids_rev,
+                            **rebuild_summary_rev,
+                        }
+                        ledger.record_resolved_conflict(cf_item)
+                else:
+                    rev_commit_status = "rolled_back"
+                    ai_stats["rollbacks"] += 1
+                    ai_stats["unresolved"] += 1
+            else:
+                ai_stats["unresolved"] += 1
+
+            decisions_log.append(_scrub_secrets({
+                "transaction_id": make_transaction_id(issue_id),
+                "issue_id": issue_id,
+                "code": "REVISION_SCOPE_REVIEW",
+                "revision_id": rev_id_issue,
+                "req_id": req_id,
+                "storey_id": sid,
+                "group_key": list(issue.get("group_key") or []),
+                "affected_element_ids": affected_ids,
+                "field": str(issue.get("field") or "sill_height_mm"),
+                "ai_commit_policy": ai_commit_policy,
+                "mode": "offline_deterministic" if ai_commit_policy == "off" else mode,
+                "decision": "commit_revision_trial" if rev_commit_status == "committed" else "defer",
+                "choice_id": None,
+                "before_value_mm": round(cur_sill_val, 2) if cur_sill_val is not None else None,
+                "after_value_mm": round(after_sill_val, 2) if after_sill_val is not None else None,
+                "proposed_value_mm": round(proposed_sill_val, 2) if proposed_sill_val is not None else None,
+                "evidence_ids": ev_ids_rev,
+                "requery_history": [],
+                "validation_passed": validation_passed_rev,
+                "commit_status": rev_commit_status,
+                "rollback_reason": rb_reason_rev,
+                "degraded": False,
+                "reason": (
+                    "applied_beam_coupled_revision_trial"
+                    if rev_commit_status == "committed"
+                    else (rb_reason_rev or "requires_beam_coupled_trial")
+                ),
+                "rationale": "",
+                "real_requests": 0,
+                "cache_hit": False,
+                "valid_reply": False,
+                "invalid_reply": False,
+                "elapsed_ms": 0.0,
+                "rebuild_summary": rebuild_summary_rev,
+            }))
             continue
 
         rep_win = affected_wins[0]
@@ -1116,18 +1854,65 @@ def run_relation_ledger_loop(
             eff_client = llm_client
             eff_requery_fn = requery_fn
 
-        res = resolve_relation(
-            issue,
-            candidates,
-            evidence_items,
+        issue_images = _resolve_issue_images(
+            ctx,
+            issue_id,
+            ai_commit_policy=ai_commit_policy,
             mode=eff_resolve_mode,
-            client=eff_client,
-            requery_fn=eff_requery_fn,
-            max_requeries=1,
-            max_judgments=2,
-            cache=resolve_cache,
-            budget_state=budget_state,
         )
+        non_baseline_cands = [
+            c for c in candidates
+            if isinstance(c, dict) and str(c.get("candidate_id") or "") != "cand_keep_baseline"
+        ]
+        all_weak_or_non_auto = all(
+            (c.get("auto_applicable") is not True)
+            or (str(c.get("evidence_strength") or "") == "weak_inference")
+            for c in non_baseline_cands
+        )
+        if (
+            bool(skip_blind_weak_only_llm)
+            and eff_resolve_mode != "offline_deterministic"
+            and issue_images is None
+            and eff_requery_fn is None
+            and all_weak_or_non_auto
+        ):
+            baseline_cand = next(
+                (c for c in candidates if isinstance(c, dict) and c.get("candidate_id") == "cand_keep_baseline"),
+                None,
+            )
+            res = {
+                "issue_id": issue_id,
+                "decision": "keep",
+                "choice_id": "cand_keep_baseline" if baseline_cand is not None else None,
+                "selected_candidate": copy.deepcopy(baseline_cand) if baseline_cand is not None else None,
+                "evidence_ids": list((baseline_cand or {}).get("evidence_ids") or []),
+                "requery_history": [],
+                "real_requests": 0,
+                "cache_hit": False,
+                "valid_reply": False,
+                "invalid_reply": False,
+                "degraded": False,
+                "reason": "skipped_blind_weak_only",
+                "rationale": (
+                    "Skipped blind text-only LLM call: images is None, requery_fn is None, "
+                    "and no auto-applicable non-baseline candidate exists."
+                ),
+                "elapsed_ms": 0.0,
+            }
+        else:
+            res = resolve_relation(
+                issue,
+                candidates,
+                evidence_items,
+                mode=eff_resolve_mode,
+                client=eff_client,
+                requery_fn=eff_requery_fn,
+                max_requeries=1,
+                max_judgments=2,
+                cache=resolve_cache,
+                budget_state=budget_state,
+                images=issue_images,
+            )
 
         ai_stats["real_requests"] += int(res.get("real_requests", 0))
         if res.get("cache_hit"):
@@ -1138,6 +1923,57 @@ def run_relation_ledger_loop(
             ai_stats["invalid_replies"] += 1
         if res.get("degraded"):
             ai_stats["degraded_fallbacks"] += 1
+
+        # Stage V2: Evaluate candidate group via `joint_solver` (HiGHS MILP / exact bounded-weight solver)
+        # and update host-free `BuildingTemplateCache` (never stores coordinates or host_ids).
+        rep_code = str(rep_win.get("code") or (rep_win.get("provenance") or {}).get("code") or "")
+        rep_wall_thk = float(rep_win.get("host_thickness_mm") or rep_win.get("thickness_mm") or 200.0)
+        rep_orient = str(gkey_tuple[2]) if len(gkey_tuple) >= 3 else "any"
+        tmpl_key = template_cache.make_key(rep_code, rep_wall_thk, rep_orient, detail_version="sill_v1")
+        cached_tmpl = template_cache.get(tmpl_key)
+        js_cands: list[dict[str, Any]] = []
+        chosen_by_ai = str(res.get("choice_id") or "")
+        for c in candidates:
+            if not isinstance(c, dict) or not c.get("candidate_id"):
+                continue
+            cid_s = str(c["candidate_id"])
+            strength = str(c.get("evidence_strength") or "")
+            auto_ok = bool(c.get("auto_applicable", False))
+            terms: dict[str, float] = {}
+            if strength in {"direct", "schedule", "section", "corroborated", "T1"}:
+                terms["explicit_dim_or_leader"] = 1.0
+            elif cid_s == "cand_keep_baseline":
+                terms["spatial_continuity"] = 1.0
+            elif strength == "weak_inference":
+                terms["spatial_continuity"] = 0.2
+            else:
+                terms["cross_view_match"] = 0.5
+            if chosen_by_ai and cid_s == chosen_by_ai and res.get("decision") in {"choose", "keep"}:
+                terms["ai_ranking_bonus"] = 1.0
+            if cached_tmpl and cached_tmpl.get("preferred_source_kind") == c.get("source_kind"):
+                terms["template_prior"] = 1.0
+            hard_viols = [] if (auto_ok or cid_s == "cand_keep_baseline") else ["not_auto_applicable"]
+            js_cands.append({
+                "candidate_id": cid_s,
+                "object_ids": [issue_id],
+                "exclusive_resources": [],
+                "hard_violations": hard_viols,
+                "score_terms": terms,
+            })
+        js_res = solve_conflict_group(issue_id, js_cands, min_margin=5.0)
+        joint_solver_stats["groups_solved"] += 1
+        if js_res.get("status") == "decided":
+            joint_solver_stats["decided_count"] += 1
+        else:
+            joint_solver_stats["undecided_count"] += 1
+        if js_res.get("solver_used") == "highs_milp":
+            joint_solver_stats["highs_milp_used"] += 1
+        elif js_res.get("solver_used") == "exhaustive":
+            joint_solver_stats["exhaustive_used"] += 1
+        if js_res.get("status") == "decided" and js_res.get("selected_ids"):
+            top_sel = next((c for c in candidates if isinstance(c, dict) and c.get("candidate_id") == js_res["selected_ids"][0]), None)
+            if top_sel and str(top_sel.get("evidence_strength") or "") in {"direct", "schedule", "section", "corroborated", "T1"}:
+                template_cache.put(tmpl_key, {"preferred_source_kind": top_sel.get("source_kind"), "evidence_strength": top_sel.get("evidence_strength")})
 
         sel_cand = res.get("selected_candidate") if isinstance(res.get("selected_candidate"), dict) else None
         proposed_sill = _safe_finite_float(sel_cand.get("sill_height_mm")) if sel_cand else cur_sill
@@ -1224,8 +2060,9 @@ def run_relation_ledger_loop(
                 ai_stats["unresolved"] += 1
 
         decision_entry = _scrub_secrets({
+            "transaction_id": make_transaction_id(issue_id),
             "issue_id": issue_id,
-            "code": "OPENING_SILL_DEFAULT",
+            "code": issue_code,
             "req_id": req_id,
             "storey_id": sid,
             "group_key": list(issue.get("group_key") or []),
@@ -1251,6 +2088,9 @@ def run_relation_ledger_loop(
             "valid_reply": bool(res.get("valid_reply", False)),
             "invalid_reply": bool(res.get("invalid_reply", False)),
             "elapsed_ms": float(res.get("elapsed_ms", 0.0)),
+            "joint_solver_status": js_res.get("status"),
+            "joint_solver_selected": list(js_res.get("selected_ids") or []),
+            "joint_solver_margin": js_res.get("score_margin"),
             "rebuild_summary": rebuild_summary,
         })
         decisions_log.append(decision_entry)
@@ -1277,6 +2117,12 @@ def run_relation_ledger_loop(
     ledger_dict["mode"] = mode
     ledger_dict["ai_commit_policy"] = ai_commit_policy
     ledger_dict["ai_stats"] = dict(ai_stats)
+    ledger_dict["joint_solver_summary"] = {
+        **joint_solver_stats,
+        "template_cache_hits": int(template_cache.hits),
+        "template_cache_misses": int(template_cache.misses),
+        "template_cache_size": len(template_cache.entries),
+    }
     ledger_dict["decisions_log"] = decisions_log
     ledger_dict["evidence_log"] = evidence_log
     ledger_dict["disambiguator"] = {

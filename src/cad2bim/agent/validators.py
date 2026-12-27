@@ -1832,3 +1832,440 @@ def build_coverage_checklist(
         "gaps": gaps,
         "summary": summary,
     }
+
+
+_FOUNDATION_LAYER_RE = re.compile(
+    r"(基础|承台|独基|条基|筏板|FOOT|FOUND|PILECAP|(?:^|[-_])(?:CT|DJ|JC|TJ|ZCT)(?:$|[-_]))",
+    re.IGNORECASE,
+)
+_FOUNDATION_LAYER_SKIP_RE = re.compile(
+    r"(TEXT|DIM|REIN|LABEL|HATCH|文字|标注|说明|填充|垫层|图签|图框|目录|基础梁|承台梁|地梁|插筋|拉梁)",
+    re.IGNORECASE,
+)
+_FOUNDATION_BEAM_OR_REBAR_TEXT_RE = re.compile(r"(基础梁|承台梁|地梁|插筋|拉梁)")
+_FOUNDATION_NOTE_OR_INDEX_LAYER_RE = re.compile(
+    r"(图签|目录|图框|说明|详图)",
+    re.IGNORECASE,
+)
+_COLUMN_RANGE_LABEL_RE = re.compile(r"(?:承台顶|基础顶)\s*[~～\-至]")
+_FOUNDATION_MARK_LABEL_RE = re.compile(
+    r"(?<![A-Za-z0-9])((?:ZCT|CT|DJ|JC|TJ)-?\d+[A-Za-z]?)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_FOUNDATION_SHORT_KW_RE = re.compile(r"(承台|独基|独立基础|条基|条形基础|筏板)")
+_FOUNDATION_NAME_HINT_RE = re.compile(
+    r"(?:^FT[-_]|BASESLAB|RAFT|FOOTING|FOUNDATION|基础|筏板|承台|独基|条基)",
+    re.IGNORECASE,
+)
+_FOUNDATION_SOURCE_TYPES = frozenset({
+    "struct_foundation_poly",
+    "struct_stepped_foundation",
+    "struct_raft_foundation",
+    "column_pad_footing_auto",
+})
+_FOUNDATION_GEOM_TYPES = frozenset({"LWPOLYLINE", "POLYLINE", "LINE", "CIRCLE", "INSERT", "HATCH"})
+
+
+def _resolve_storey_elev_map(storey_elev_map: Any) -> dict[str, float]:
+    """Normalize dict-of-dicts, dict-of-floats, or list-of-dicts to `{storey_id: elev_mm}`."""
+    elev_by_sid: dict[str, float] = {}
+    if isinstance(storey_elev_map, dict):
+        for raw_sid, val in storey_elev_map.items():
+            sid = str(raw_sid or "").strip()
+            if not sid:
+                continue
+            elev = _safe_finite_float(val.get("z_bottom_mm")) if isinstance(val, dict) else _safe_finite_float(val)
+            if isinstance(val, dict) and elev is None:
+                elev = _safe_finite_float(val.get("elevation_mm"))
+            if elev is not None:
+                elev_by_sid[sid] = float(elev)
+    elif isinstance(storey_elev_map, list):
+        for row in storey_elev_map:
+            if not isinstance(row, dict):
+                continue
+            sid = str(row.get("storey_id") or "").strip()
+            elev = _safe_finite_float(row.get("z_bottom_mm"))
+            if elev is None:
+                elev = _safe_finite_float(row.get("elevation_mm"))
+            if sid and elev is not None:
+                elev_by_sid[sid] = float(elev)
+    return elev_by_sid
+
+
+def _resolve_lowest_storey(storey_elev_map: Any) -> tuple[str | None, float | None]:
+    """Extract `(lowest_storey_id, lowest_elev_mm)` from dict-of-dicts, dict-of-floats, or list-of-dicts."""
+    elev_by_sid = _resolve_storey_elev_map(storey_elev_map)
+    if not elev_by_sid:
+        return None, None
+    candidates = [(elev, sid) for sid, elev in elev_by_sid.items()]
+    candidates.sort(key=lambda item: (item[0], _storey_canonical_order(item[1]) or (9, 0), item[1]))
+    return candidates[0][1], float(candidates[0][0])
+
+
+def _is_foundation_element(el: dict[str, Any]) -> bool:
+    ifc_cls = str(el.get("ifc_class") or "").strip().upper()
+    predef = str(el.get("predefined_type") or "").strip().upper()
+    cat = str(el.get("category") or "").strip().lower()
+    return ifc_cls == "IFCFOOTING" or predef == "BASESLAB" or cat == "footing"
+
+
+def _storey_rel_to_lowest(storey_id: str, lowest_storey_id: str) -> int | None:
+    """Return `-1` if strictly below lowest, `0` if same, `+1` if strictly above, else `None`."""
+    su = str(storey_id or "").strip().upper()
+    lu = str(lowest_storey_id or "").strip().upper()
+    if not su or not lu:
+        return None
+    if su == lu:
+        return 0
+    if su in {"FDN", "FOUND", "FOUNDATION", "BASE"} and lu not in {"FDN", "FOUND", "FOUNDATION", "BASE"}:
+        return -1
+    if lu in {"FDN", "FOUND", "FOUNDATION", "BASE"} and su not in {"FDN", "FOUND", "FOUNDATION", "BASE"}:
+        return 1
+    sr = _storey_canonical_order(su)
+    lr = _storey_canonical_order(lu)
+    if sr is not None and lr is not None:
+        return -1 if sr < lr else (1 if sr > lr else 0)
+    return None
+
+
+def _entity_xy_with_xf(ent, ox: float, oy: float, sx: float, sy: float, cos_a: float, sin_a: float) -> tuple[float, float] | None:
+    """Best-effort 2D world anchor for foundation geometry/text spatial co-occurrence."""
+    et = ent.dxftype()
+    lx: float | None = None
+    ly: float | None = None
+    try:
+        if et in ("TEXT", "MTEXT"):
+            from cad2bim.views.dxf_utils import get_text_anchor_xy
+            lx, ly = get_text_anchor_xy(ent)
+        elif et == "LWPOLYLINE":
+            pts = list(ent.get_points("xy"))
+            if pts:
+                lx = sum(float(p[0]) for p in pts) / len(pts)
+                ly = sum(float(p[1]) for p in pts) / len(pts)
+        elif et == "POLYLINE":
+            pts = [(float(v.dxf.location.x), float(v.dxf.location.y)) for v in ent.vertices]
+            if pts:
+                lx = sum(p[0] for p in pts) / len(pts)
+                ly = sum(p[1] for p in pts) / len(pts)
+        elif et == "LINE":
+            s, e = ent.dxf.start, ent.dxf.end
+            lx = 0.5 * (float(s.x) + float(e.x))
+            ly = 0.5 * (float(s.y) + float(e.y))
+        elif et == "CIRCLE":
+            c = ent.dxf.center
+            lx, ly = float(c.x), float(c.y)
+        elif et == "INSERT":
+            ins = ent.dxf.insert
+            lx, ly = float(ins.x), float(ins.y)
+        elif et == "HATCH":
+            xs: list[float] = []
+            ys: list[float] = []
+            for path in ent.paths:
+                if hasattr(path, "vertices") and path.vertices:
+                    for v in path.vertices:
+                        xs.append(float(v[0]))
+                        ys.append(float(v[1]))
+                elif hasattr(path, "edges") and path.edges:
+                    for ed in path.edges:
+                        if hasattr(ed, "start"):
+                            xs.append(float(ed.start[0]))
+                            ys.append(float(ed.start[1]))
+                        elif hasattr(ed, "center"):
+                            xs.append(float(ed.center[0]))
+                            ys.append(float(ed.center[1]))
+            if xs and ys:
+                lx = sum(xs) / len(xs)
+                ly = sum(ys) / len(ys)
+    except Exception:
+        return None
+    if lx is None or ly is None or not (math.isfinite(lx) and math.isfinite(ly)):
+        return None
+    rx = lx * sx
+    ry = ly * sy
+    wx = ox + rx * cos_a - ry * sin_a
+    wy = oy + rx * sin_a + ry * cos_a
+    return (wx, wy) if (math.isfinite(wx) and math.isfinite(wy)) else None
+
+
+def _is_closed_or_insert_geom(ent) -> bool:
+    et = ent.dxftype()
+    if et in ("INSERT", "CIRCLE", "HATCH"):
+        return True
+    if et == "LWPOLYLINE":
+        try:
+            if bool(ent.closed):
+                return True
+            pts = list(ent.get_points("xy"))
+            return len(pts) >= 4 and math.hypot(float(pts[0][0]) - float(pts[-1][0]), float(pts[0][1]) - float(pts[-1][1])) <= 10.0
+        except Exception:
+            return False
+    if et == "POLYLINE":
+        try:
+            if bool(getattr(ent, "is_closed", False)):
+                return True
+            pts = [(float(v.dxf.location.x), float(v.dxf.location.y)) for v in ent.vertices]
+            return len(pts) >= 4 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) <= 10.0
+        except Exception:
+            return False
+    return False
+
+
+def _scan_dxf_foundation_evidence(doc_struct) -> tuple[int, int, int, int, bool]:
+    """
+    Scan `doc_struct` modelspace + non-anonymous referenced INSERT blocks (depth <= 3)
+    for genuine foundation geometry layers and footing labels/marks, inheriting parent
+    INSERT layer onto child entities on layer `"0"` and requiring spatial co-occurrence
+    within `15000 mm` before flagging `has_spatial_pair=True`.
+    Returns `(layer_hits, mark_hits, short_kw_hits, note_kw_hits, has_spatial_pair)`.
+    """
+    if doc_struct is None:
+        return 0, 0, 0, 0, False
+    from cad2bim.views.dxf_utils import decode_layer_name, get_text_content
+
+    layer_hits = 0
+    mark_hits = 0
+    short_kw_hits = 0
+    note_kw_hits = 0
+    geom_pts: list[tuple[float, float, bool]] = []
+    kw_pts: list[tuple[float, float]] = []
+    visited_blocks: set[str] = set()
+
+    def _walk(
+        container,
+        depth: int,
+        inherited_layer: str,
+        ox: float,
+        oy: float,
+        sx: float,
+        sy: float,
+        cos_a: float,
+        sin_a: float,
+    ) -> None:
+        nonlocal layer_hits, mark_hits, short_kw_hits, note_kw_hits
+        for ent in container:
+            et = ent.dxftype()
+            try:
+                raw_ly = str(ent.dxf.get("layer", "") or "")
+            except Exception:
+                raw_ly = ""
+            eff_raw_ly = inherited_layer if (not raw_ly or raw_ly == "0") and inherited_layer else raw_ly
+            dec_ly = decode_layer_name(eff_raw_ly)
+            if et in _FOUNDATION_GEOM_TYPES:
+                if _FOUNDATION_LAYER_RE.search(dec_ly) and not _FOUNDATION_LAYER_SKIP_RE.search(dec_ly):
+                    layer_hits += 1
+                    pt = _entity_xy_with_xf(ent, ox, oy, sx, sy, cos_a, sin_a)
+                    if pt is not None:
+                        geom_pts.append((pt[0], pt[1], _is_closed_or_insert_geom(ent)))
+            if et in ("TEXT", "MTEXT"):
+                txt = get_text_content(ent)
+                if not txt:
+                    continue
+                is_note_or_idx = bool(_FOUNDATION_NOTE_OR_INDEX_LAYER_RE.search(dec_ly))
+                is_beam_or_rebar = bool(_FOUNDATION_BEAM_OR_REBAR_TEXT_RE.search(txt))
+                if not is_note_or_idx:
+                    m_marks = _FOUNDATION_MARK_LABEL_RE.findall(txt)
+                    matched_here = False
+                    if m_marks:
+                        mark_hits += len(m_marks)
+                        matched_here = True
+                    if (
+                        len(txt) <= 24
+                        and _FOUNDATION_SHORT_KW_RE.search(txt)
+                        and not _COLUMN_RANGE_LABEL_RE.search(txt)
+                        and not is_beam_or_rebar
+                    ):
+                        short_kw_hits += 1
+                        matched_here = True
+                    elif _FOUNDATION_SHORT_KW_RE.search(txt):
+                        note_kw_hits += 1
+                    if matched_here:
+                        pt = _entity_xy_with_xf(ent, ox, oy, sx, sy, cos_a, sin_a)
+                        if pt is not None:
+                            kw_pts.append(pt)
+                elif _FOUNDATION_SHORT_KW_RE.search(txt):
+                    note_kw_hits += 1
+            if et == "INSERT" and depth < 3:
+                try:
+                    bname = str(ent.dxf.get("name", "") or "")
+                except Exception:
+                    bname = ""
+                if not bname or bname.startswith("*") or bname in visited_blocks:
+                    continue
+                visited_blocks.add(bname)
+                try:
+                    blk = doc_struct.blocks.get(bname)
+                except Exception:
+                    blk = None
+                if blk is not None:
+                    try:
+                        ins = ent.dxf.insert
+                        ix, iy = float(ins.x), float(ins.y)
+                        cx_s = float(ent.dxf.get("xscale", 1.0) or 1.0)
+                        cy_s = float(ent.dxf.get("yscale", 1.0) or 1.0)
+                        rot_r = math.radians(float(ent.dxf.get("rotation", 0.0) or 0.0))
+                    except Exception:
+                        ix, iy, cx_s, cy_s, rot_r = 0.0, 0.0, 1.0, 1.0, 0.0
+                    c_rot, s_rot = math.cos(rot_r), math.sin(rot_r)
+                    n_ox = ox + (ix * sx) * cos_a - (iy * sy) * sin_a
+                    n_oy = oy + (ix * sx) * sin_a + (iy * sy) * cos_a
+                    n_cos = cos_a * c_rot - sin_a * s_rot
+                    n_sin = sin_a * c_rot + cos_a * s_rot
+                    _walk(blk, depth + 1, eff_raw_ly, n_ox, n_oy, sx * cx_s, sy * cy_s, n_cos, n_sin)
+
+    _walk(doc_struct.modelspace(), 0, "", 0.0, 0.0, 1.0, 1.0, 1.0, 0.0)
+
+    has_spatial_pair = False
+    if geom_pts and kw_pts:
+        radius = 15000.0
+        g_tree = STRtree([Point(gx, gy) for gx, gy, _ in geom_pts])
+        for kx, ky in kw_pts:
+            kpt = Point(kx, ky)
+            probe = kpt.buffer(radius)
+            near_closed = 0
+            near_total = 0
+            for gi in g_tree.query(probe):
+                gx, gy, is_ci = geom_pts[int(gi)]
+                if math.hypot(gx - kx, gy - ky) <= radius:
+                    near_total += 1
+                    if is_ci:
+                        near_closed += 1
+                    if near_closed >= 1 or near_total >= 2:
+                        has_spatial_pair = True
+                        break
+            if has_spatial_pair:
+                break
+
+    return layer_hits, mark_hits, short_kw_hits, note_kw_hits, has_spatial_pair
+
+
+def classify_foundation_gap(
+    doc_struct,
+    struct_info: dict[str, Any] | None,
+    elements: list[dict[str, Any]] | None,
+    storey_elev_map: dict[str, Any] | list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+    """
+    Diagnose why a model appears to lack foundation coverage using purely input DXF,
+    `struct_info`, exported `elements`, and `storey_elev_map` (zero `reference.ifc` reads).
+    """
+    sinfo = struct_info if isinstance(struct_info, dict) else {}
+    elems = [e for e in (elements or []) if isinstance(e, dict)]
+    elev_by_sid = _resolve_storey_elev_map(storey_elev_map)
+    lowest_sid, lowest_elev = _resolve_lowest_storey(storey_elev_map)
+    notes: list[str] = []
+
+    found_plans = [p for p in (sinfo.get("foundation_plans") or []) if isinstance(p, dict)]
+    dxf_found_plan_count = len(found_plans)
+    layer_hits, mark_hits, short_kw_hits, note_kw_hits, has_spatial_pair = _scan_dxf_foundation_evidence(doc_struct)
+    dxf_footing_keyword_hits = mark_hits + short_kw_hits
+
+    if mark_hits:
+        notes.append(f"dxf_footing_mark_hits={mark_hits}")
+    if short_kw_hits:
+        notes.append(f"dxf_short_footing_label_hits={short_kw_hits}")
+    if note_kw_hits and dxf_footing_keyword_hits == 0:
+        notes.append(f"ignored_{note_kw_hits}_index_or_prose_keyword_mentions")
+    if layer_hits > 0 and dxf_footing_keyword_hits > 0 and not has_spatial_pair:
+        notes.append("dxf_footing_layer_and_label_not_spatially_colocated")
+
+    held_found_views = [
+        h for h in (sinfo.get("held_views") or [])
+        if isinstance(h, dict)
+        and any(
+            kw in " ".join(str(t) for t in ((h.get("evidence_summary") or {}).get("titles") or []))
+            for kw in ("基础", "承台", "独基", "筏板", "桩")
+        )
+    ]
+    if held_found_views:
+        notes.append(f"held_views_with_foundation_titles={len(held_found_views)}")
+
+    # 1. Explicit foundation elements (`IfcFooting`, `BASESLAB`, or `category == "footing"`)
+    footings = [el for el in elems if _is_foundation_element(el)]
+    footing_count_total = len(footings)
+    footing_storeys_seen = sorted({str(el.get("storey_id") or "").strip() for el in footings if str(el.get("storey_id") or "").strip()})
+    footing_count_on_lowest = 0
+    for el in footings:
+        sid = str(el.get("storey_id") or "").strip()
+        zt = _safe_finite_float(el.get("z_top_mm"))
+        elev_ok = lowest_elev is None or zt is None or zt <= lowest_elev + 100.0
+        rel = _storey_rel_to_lowest(sid, lowest_sid) if lowest_sid else 0
+        if rel is not None:
+            storey_ok = rel <= 0
+        elif sid in elev_by_sid and lowest_elev is not None:
+            storey_ok = elev_by_sid[sid] <= lowest_elev + 100.0
+        elif lowest_elev is not None and zt is not None:
+            storey_ok = zt <= lowest_elev + 100.0
+        else:
+            storey_ok = lowest_sid is None
+        if storey_ok and elev_ok:
+            footing_count_on_lowest += 1
+
+    misassigned_footing_count = footing_count_total - footing_count_on_lowest
+    diagnosis: str
+    if footing_count_total > 0:
+        if footing_count_on_lowest > 0:
+            diagnosis = "supported"
+            notes.append(f"{footing_count_on_lowest}/{footing_count_total} foundation element(s) on/below lowest storey")
+            if misassigned_footing_count > 0:
+                notes.append(f"misassigned_footing_count={misassigned_footing_count}")
+        else:
+            diagnosis = "wrong_storey_assignment"
+            z_tops = sorted({round(zt, 1) for el in footings if (zt := _safe_finite_float(el.get("z_top_mm"))) is not None})
+            notes.append(
+                f"found {footing_count_total} foundation element(s) on {footing_storeys_seen} "
+                f"(z_top_mm={z_tops[:5]}) vs lowest={lowest_sid} ({lowest_elev} mm)"
+            )
+    else:
+        # 2. Check for unlabeled valid foundation slabs (`false_alarm_checker`)
+        unlabeled_hits: list[str] = []
+        if lowest_elev is not None:
+            for el in elems:
+                cat = str(el.get("category") or "").strip().lower()
+                ifc_cls = str(el.get("ifc_class") or "").strip().upper()
+                if cat != "slab" and ifc_cls != "IFCSLAB":
+                    continue
+                zt = _safe_finite_float(el.get("z_top_mm"))
+                if zt is None or zt > lowest_elev + 100.0:
+                    continue
+                sid = str(el.get("storey_id") or "").strip()
+                rel = _storey_rel_to_lowest(sid, lowest_sid) if lowest_sid else None
+                prov = el.get("provenance") if isinstance(el.get("provenance"), dict) else {}
+                src_type = str(prov.get("source_type") or "").strip().lower()
+                eid_name = f"{el.get('element_id') or ''} {el.get('name') or ''}"
+                has_hint = src_type in _FOUNDATION_SOURCE_TYPES or bool(_FOUNDATION_NAME_HINT_RE.search(eid_name))
+                if rel is not None:
+                    is_strictly_below_storey = rel < 0
+                elif sid in elev_by_sid:
+                    is_strictly_below_storey = elev_by_sid[sid] < lowest_elev - 100.0
+                else:
+                    is_strictly_below_storey = False
+                is_subterranean_slab = zt < lowest_elev - 500.0
+                if has_hint or is_strictly_below_storey or is_subterranean_slab:
+                    unlabeled_hits.append(f"{el.get('element_id') or '?'}@{sid}(z_top={zt:.1f})")
+        if unlabeled_hits:
+            diagnosis = "false_alarm_checker"
+            notes.append(f"unlabeled foundation-like slab(s) <= lowest+100mm: {unlabeled_hits[:6]}")
+        elif dxf_found_plan_count > 0 or has_spatial_pair:
+            diagnosis = "undetected_footing"
+            if dxf_found_plan_count > 0:
+                notes.append(f"foundation_plans={dxf_found_plan_count} present in struct_info")
+            if has_spatial_pair:
+                notes.append(f"dxf has {layer_hits} footing layer entity hit(s) and {dxf_footing_keyword_hits} colocated footing label hit(s)")
+        else:
+            diagnosis = "missing_in_dxf"
+            notes.append("zero foundation elements, zero aligned foundation plans, and no colocated footing layer+label pair in DXF")
+
+    return {
+        "diagnosis": diagnosis,
+        "evidence": {
+            "footing_count_total": footing_count_total,
+            "footing_count_on_lowest": footing_count_on_lowest,
+            "lowest_storey_id": lowest_sid,
+            "lowest_elev_mm": lowest_elev,
+            "dxf_found_plan_count": dxf_found_plan_count,
+            "dxf_footing_keyword_hits": dxf_footing_keyword_hits,
+            "dxf_footing_layer_hits": layer_hits,
+            "footing_storeys_seen": footing_storeys_seen,
+            "notes": notes,
+        },
+    }

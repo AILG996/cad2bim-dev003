@@ -70,6 +70,12 @@ VALID_REQUIREMENT_KINDS: frozenset[str] = frozenset({
     "column_continuity",
     "beam_span_check",
     "opening_sill_verify",
+    "revision_scope_verify",
+})
+
+INFERRED_SILL_SOURCES: frozenset[str] = frozenset({
+    "code_full_height_rule",
+    "code_high_window_rule",
 })
 
 VALID_REQUIREMENT_STATUSES: frozenset[str] = frozenset({
@@ -274,6 +280,58 @@ def is_opening_default_sill(opening: dict[str, Any]) -> bool:
     if str(prov.get("fallback_reason") or "") == "opening_sill_default_900":
         return True
     return False
+
+
+def is_opening_inferred_or_default_sill(el: dict[str, Any]) -> bool:
+    """Return True for unverified default sills OR T2/inferred full-height / high-window sills."""
+    if is_opening_default_sill(el):
+        return True
+    if not isinstance(el, dict):
+        return False
+    if el.get("ifc_class") == "IfcCurtainWall":
+        return False
+    cat = str(el.get("category") or "").lower()
+    if cat not in {"window", "door"} and el.get("ifc_class") not in {"IfcWindow", "IfcDoor"}:
+        return False
+    prov = el.get("provenance") if isinstance(el.get("provenance"), dict) else {}
+    fe = prov.get("field_evidence") if isinstance(prov.get("field_evidence"), dict) else {}
+    sill_fe = fe.get("sill_height_mm") if isinstance(fe.get("sill_height_mm"), dict) else {}
+    if not sill_fe:
+        return False
+    source = str(sill_fe.get("source") or "")
+    status = str(sill_fe.get("status") or "")
+    tier = str(sill_fe.get("tier") or "")
+    if source in INFERRED_SILL_SOURCES and (status == "inferred" or tier == "T2"):
+        return True
+    return False
+
+
+def _extract_opening_xy_and_bbox(
+    opening: dict[str, Any],
+) -> tuple[tuple[float, float] | None, list[float] | None]:
+    """Extract opening `(cx, cy)` and XY bbox `[x0, y0, x1, y1]` from `center_mm` / polygon."""
+    center: tuple[float, float] | None = None
+    raw_c = opening.get("center_mm")
+    if isinstance(raw_c, (list, tuple)) and len(raw_c) >= 2:
+        if _is_finite_number(raw_c[0]) and _is_finite_number(raw_c[1]):
+            center = (float(raw_c[0]), float(raw_c[1]))
+
+    bbox: list[float] | None = None
+    prof = opening.get("void_profile_mm") or opening.get("profile_mm") or []
+    if isinstance(prof, (list, tuple)) and len(prof) >= 3:
+        try:
+            pg = Polygon(prof)
+            if not pg.is_valid:
+                pg = pg.buffer(0)
+            if pg.geom_type == "Polygon" and not pg.is_empty:
+                b = pg.bounds
+                bbox = [round(b[0], 2), round(b[1], 2), round(b[2], 2), round(b[3], 2)]
+                if center is None:
+                    c = pg.centroid
+                    center = (float(c.x), float(c.y))
+        except Exception:
+            pass
+    return center, bbox
 
 
 def _extract_opening_center_and_angle(
@@ -596,12 +654,16 @@ class RelationLedger:
         elements: list[dict[str, Any]],
         *,
         walls_by_storey: dict[str, list[dict[str, Any]]] | None = None,
+        include_inferred_sills: bool = True,
+        revision_scopes: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
         """
-        Scan elements for unverified field-level evidence (specifically windows with
-        `field_evidence["sill_height_mm"]["status"] == "unknown_default"` or
-        `opening_sill_default_900`) and enqueue grouped `OPENING_SILL_DEFAULT` review
-        issues respecting strict `(storey_id, mark, orientation, enclosure_side)` boundaries.
+        Scan elements for unverified field-level evidence:
+        - windows/doors with `unknown_default` / `opening_sill_default_900` (`OPENING_SILL_DEFAULT`);
+        - when `include_inferred_sills=True`, `code_full_height_rule` / `code_high_window_rule`
+          (`T2/inferred`) openings in pure `OPENING_SILL_INFERRED` groups;
+        - when `revision_scopes` is provided, per-window `REVISION_SCOPE_REVIEW` issues isolated
+          strictly to `scope_floors - retains_floors` and optional `axis_bbox_xy_mm` / `target_codes`.
         """
         wbs: dict[str, list[dict[str, Any]]] = {}
         if walls_by_storey is not None:
@@ -613,11 +675,15 @@ class RelationLedger:
                     wbs.setdefault(str(el.get("storey_id") or ""), []).append(el)
 
         storey_index_cache: dict[str, dict[str, Any]] = {}
-        grouped: dict[tuple[str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
+        grouped: dict[tuple[tuple[str, str, str, str], str], list[dict[str, Any]]] = defaultdict(list)
         for el in elements or []:
             if not isinstance(el, dict):
                 continue
-            if not is_opening_default_sill(el):
+            if is_opening_default_sill(el):
+                bucket_status = "unknown_default"
+            elif include_inferred_sills and is_opening_inferred_or_default_sill(el):
+                bucket_status = "inferred"
+            else:
                 continue
             raw_sid = str(el.get("storey_id") or "")
             sid_key = raw_sid.strip().upper() or "UNKNOWN"
@@ -625,7 +691,7 @@ class RelationLedger:
                 s_walls = wbs.get(raw_sid) or wbs.get(sid_key) or []
                 storey_index_cache[sid_key] = _build_storey_wall_spatial_index(s_walls)
             gkey = build_opening_group_key(el, wbs, _storey_index=storey_index_cache[sid_key])
-            grouped[gkey].append(el)
+            grouped[(gkey, bucket_status)].append(el)
 
         existing_issue_ids = {
             str(it.get("issue_id") or "") for it in self.field_evidence_issues if isinstance(it, dict)
@@ -633,16 +699,19 @@ class RelationLedger:
         existing_conflict_ids = {c.conflict_id for c in self.conflicts}
 
         issues_out: list[dict[str, Any]] = []
-        for gkey in sorted(grouped.keys()):
+        for gkey, bucket_status in sorted(grouped.keys()):
             sid, norm_mark, orient, encl = gkey
-            members = grouped[gkey]
+            members = grouped[(gkey, bucket_status)]
             eids = sorted(str(m.get("element_id") or "") for m in members if m.get("element_id"))
             sill_vals: list[float] = []
             bboxes: list[tuple[float, float, float, float]] = []
+            sill_sources: set[str] = set()
             for m in members:
                 prov = m.get("provenance") if isinstance(m.get("provenance"), dict) else {}
                 fe = prov.get("field_evidence") if isinstance(prov.get("field_evidence"), dict) else {}
                 sill_fe = fe.get("sill_height_mm") if isinstance(fe.get("sill_height_mm"), dict) else {}
+                if sill_fe.get("source"):
+                    sill_sources.add(str(sill_fe["source"]))
                 sv = sill_fe.get("value") if sill_fe.get("value") is not None else m.get("sill_mm")
                 if _is_finite_number(sv):
                     sill_vals.append(float(sv))
@@ -654,7 +723,12 @@ class RelationLedger:
                             bboxes.append(pg.bounds)
                     except Exception:
                         pass
-            cur_sill = round(sill_vals[0], 2) if sill_vals else 900.0
+            if sill_vals:
+                cur_sill: float | None = round(sill_vals[0], 2)
+            elif bucket_status == "unknown_default":
+                cur_sill = 900.0
+            else:
+                cur_sill = None
             group_bbox = (
                 [
                     round(min(b[0] for b in bboxes), 2),
@@ -666,25 +740,52 @@ class RelationLedger:
                 else None
             )
 
-            issue_id = f"OPENING_SILL_DEFAULT-{sid}-{norm_mark}-{orient}-{encl}"
-            req_id = f"REQ-SILL-{sid}-{norm_mark}-{orient}-{encl}"
+            if bucket_status == "unknown_default":
+                code = "OPENING_SILL_DEFAULT"
+                issue_id = f"OPENING_SILL_DEFAULT-{sid}-{norm_mark}-{orient}-{encl}"
+                req_id = f"REQ-SILL-{sid}-{norm_mark}-{orient}-{encl}"
+                msg = (
+                    f"Group ({sid}, {norm_mark}, {orient}, {encl}) has {len(eids)} window(s) "
+                    f"using unverified default sill height ({cur_sill:.0f} mm)"
+                )
+            else:
+                code = "OPENING_SILL_INFERRED"
+                issue_id = f"OPENING_SILL_INFERRED-{sid}-{norm_mark}-{orient}-{encl}"
+                req_id = f"REQ-SILL-INF-{sid}-{norm_mark}-{orient}-{encl}"
+                sill_label = f"{cur_sill:.0f} mm" if cur_sill is not None else "unknown"
+                msg = (
+                    f"Group ({sid}, {norm_mark}, {orient}, {encl}) has {len(eids)} window(s) "
+                    f"using inferred sill rule {sorted(sill_sources)} ({sill_label})"
+                )
+
             issue_doc: dict[str, Any] = {
                 "issue_id": issue_id,
-                "code": "OPENING_SILL_DEFAULT",
+                "code": code,
                 "storey_id": sid,
                 "group_key": [sid, norm_mark, orient, encl],
                 "affected_element_ids": eids,
                 "field": "sill_height_mm",
                 "current_value_mm": cur_sill,
-                "evidence_status": "unknown_default",
+                "evidence_status": bucket_status,
+                "bbox_mm": group_bbox,
                 "count": len(eids),
                 "req_id": req_id,
             }
+            if bucket_status == "inferred":
+                issue_doc["sources"] = sorted(sill_sources)
             issues_out.append(issue_doc)
             if issue_id not in existing_issue_ids:
                 self.field_evidence_issues.append(issue_doc)
                 existing_issue_ids.add(issue_id)
 
+            req_evidence: dict[str, Any] = {
+                "issue_id": issue_id,
+                "group_key": [sid, norm_mark, orient, encl],
+                "current_value_mm": cur_sill,
+                "evidence_status": bucket_status,
+            }
+            if bucket_status == "inferred":
+                req_evidence["sources"] = sorted(sill_sources)
             self.register_requirement(
                 RelationRequirement(
                     req_id=req_id,
@@ -693,43 +794,203 @@ class RelationLedger:
                     authorized_scope={"sill_mm", "sill_height_mm", "z_bottom_mm", "z_top_mm"},
                     depends_on=[],
                     target_element_ids=list(eids),
-                    evidence={
-                        "issue_id": issue_id,
-                        "group_key": [sid, norm_mark, orient, encl],
-                        "current_value_mm": cur_sill,
-                        "evidence_status": "unknown_default",
-                    },
+                    evidence=req_evidence,
                 )
             )
 
             conflict_id = f"C_anno-{issue_id}"
             if conflict_id not in existing_conflict_ids:
+                details: dict[str, Any] = {
+                    "issue_id": issue_id,
+                    "group_key": [sid, norm_mark, orient, encl],
+                    "affected_element_ids": eids,
+                    "field": "sill_height_mm",
+                    "current_value_mm": cur_sill,
+                    "evidence_status": bucket_status,
+                }
+                if bucket_status == "inferred":
+                    details["sources"] = sorted(sill_sources)
                 self.conflicts.append(
                     ConflictItem(
                         conflict_id=conflict_id,
                         validator_family="C_anno",
-                        code="OPENING_SILL_DEFAULT",
+                        code=code,
                         severity="MEDIUM",
                         storey_id=sid,
                         element_ids=eids,
                         bbox_mm=group_bbox,
                         metric_mm=cur_sill,
-                        message=(
-                            f"Group ({sid}, {norm_mark}, {orient}, {encl}) has {len(eids)} window(s) "
-                            f"using unverified default sill height ({cur_sill:.0f} mm)"
-                        ),
+                        message=msg,
                         req_id=req_id,
-                        details={
-                            "issue_id": issue_id,
-                            "group_key": [sid, norm_mark, orient, encl],
-                            "affected_element_ids": eids,
-                            "field": "sill_height_mm",
-                            "current_value_mm": cur_sill,
-                            "evidence_status": "unknown_default",
-                        },
+                        details=details,
                     )
                 )
                 existing_conflict_ids.add(conflict_id)
+
+        # Revision-scope per-window review issues (strictly excluding retained floors).
+        for rev in revision_scopes or []:
+            if not isinstance(rev, dict):
+                continue
+            rev_id = str(rev.get("revision_id") or "REV").strip() or "REV"
+            scope_floors = {
+                str(f).strip().upper()
+                for f in (rev.get("scope_floors") or [])
+                if str(f).strip()
+            }
+            retains_raw = list(rev.get("retains_floors") or [])
+            retains_scope = rev.get("retains_scope")
+            if isinstance(retains_scope, dict):
+                retains_raw.extend(retains_scope.get("floors") or [])
+            retains_floors = {
+                str(f).strip().upper()
+                for f in retains_raw
+                if str(f).strip()
+            }
+            effective_floors = scope_floors - retains_floors
+            if not effective_floors:
+                continue
+
+            raw_bbox = rev.get("axis_bbox_xy_mm")
+            axis_bbox: tuple[float, float, float, float] | None = None
+            if raw_bbox is not None:
+                if (
+                    not isinstance(raw_bbox, (list, tuple))
+                    or len(raw_bbox) != 4
+                    or not all(_is_finite_number(v) for v in raw_bbox)
+                ):
+                    continue
+                bx0, by0, bx1, by1 = (float(v) for v in raw_bbox)
+                if bx0 >= bx1 or by0 >= by1:
+                    continue
+                axis_bbox = (bx0, by0, bx1, by1)
+
+            raw_codes = rev.get("target_codes")
+            target_codes: set[str] | None = None
+            if raw_codes is not None:
+                target_codes = {
+                    str(c).replace(" ", "").replace("\u3000", "").strip().upper()
+                    for c in raw_codes
+                    if str(c).strip()
+                }
+            # Explicit empty target_codes=[] means match NONE.
+            if target_codes is not None and not target_codes:
+                continue
+
+            allow_full_storey = bool(rev.get("allow_full_storey", False))
+            if axis_bbox is None and not target_codes and not allow_full_storey:
+                continue
+
+            for el in elements or []:
+                if not isinstance(el, dict):
+                    continue
+                if el.get("ifc_class") == "IfcCurtainWall":
+                    continue
+                cat = str(el.get("category") or "").lower()
+                if cat != "window" and el.get("ifc_class") != "IfcWindow":
+                    continue
+                eid = str(el.get("element_id") or "").strip()
+                if not eid:
+                    continue
+                sid = str(el.get("storey_id") or "").strip().upper()
+                if sid not in effective_floors:
+                    continue
+
+                prov = el.get("provenance") if isinstance(el.get("provenance"), dict) else {}
+                raw_mark = el.get("code") or prov.get("code") or el.get("mark") or prov.get("mark") or ""
+                norm_mark = str(raw_mark).replace(" ", "").replace("\u3000", "").strip().upper()
+                if target_codes is not None and norm_mark not in target_codes:
+                    continue
+
+                center, poly_bbox = _extract_opening_xy_and_bbox(el)
+                if axis_bbox is not None:
+                    if center is None:
+                        continue
+                    bx0, by0, bx1, by1 = axis_bbox
+                    if not (bx0 <= center[0] <= bx1 and by0 <= center[1] <= by1):
+                        continue
+
+                fe = prov.get("field_evidence") if isinstance(prov.get("field_evidence"), dict) else {}
+                sill_fe = fe.get("sill_height_mm") if isinstance(fe.get("sill_height_mm"), dict) else {}
+                sv = sill_fe.get("value") if sill_fe.get("value") is not None else el.get("sill_mm")
+                cur_sill = round(float(sv), 2) if _is_finite_number(sv) else None
+                cur_status = str(
+                    sill_fe.get("status")
+                    or ("unknown_default" if is_opening_default_sill(el) else "unverified")
+                )
+                eff_bbox = poly_bbox if poly_bbox is not None else (
+                    [round(v, 2) for v in axis_bbox] if axis_bbox is not None else None
+                )
+
+                issue_id = f"REVISION_SCOPE_REVIEW-{rev_id}-{sid}-{eid}"
+                req_id = f"REQ-REV-{rev_id}-{sid}-{eid}"
+                issue_doc = {
+                    "issue_id": issue_id,
+                    "code": "REVISION_SCOPE_REVIEW",
+                    "revision_id": rev_id,
+                    "storey_id": sid,
+                    "affected_element_ids": [eid],
+                    "mark": norm_mark or "UNMARKED",
+                    "field": "sill_height_mm",
+                    "current_value_mm": cur_sill,
+                    "evidence_status": cur_status,
+                    "bbox_mm": eff_bbox,
+                    "count": 1,
+                    "req_id": req_id,
+                }
+                issues_out.append(issue_doc)
+                if issue_id not in existing_issue_ids:
+                    self.field_evidence_issues.append(issue_doc)
+                    existing_issue_ids.add(issue_id)
+
+                self.register_requirement(
+                    RelationRequirement(
+                        req_id=req_id,
+                        kind="revision_scope_verify",
+                        status="pending",
+                        authorized_scope={"sill_mm", "sill_height_mm", "z_bottom_mm", "z_top_mm"},
+                        depends_on=[],
+                        target_element_ids=[eid],
+                        evidence={
+                            "issue_id": issue_id,
+                            "revision_id": rev_id,
+                            "storey_id": sid,
+                            "mark": norm_mark or "UNMARKED",
+                            "current_value_mm": cur_sill,
+                            "evidence_status": cur_status,
+                            "bbox_mm": eff_bbox,
+                        },
+                    )
+                )
+
+                conflict_id = f"C_anno-{issue_id}"
+                if conflict_id not in existing_conflict_ids:
+                    self.conflicts.append(
+                        ConflictItem(
+                            conflict_id=conflict_id,
+                            validator_family="C_anno",
+                            code="REVISION_SCOPE_REVIEW",
+                            severity="HIGH",
+                            storey_id=sid,
+                            element_ids=[eid],
+                            bbox_mm=eff_bbox,
+                            metric_mm=cur_sill,
+                            message=(
+                                f"Window {eid} ({norm_mark or 'UNMARKED'}) on {sid} falls inside "
+                                f"revision {rev_id} scope and requires scoped verification"
+                            ),
+                            req_id=req_id,
+                            details={
+                                "issue_id": issue_id,
+                                "revision_id": rev_id,
+                                "affected_element_ids": [eid],
+                                "mark": norm_mark or "UNMARKED",
+                                "field": "sill_height_mm",
+                                "current_value_mm": cur_sill,
+                                "evidence_status": cur_status,
+                            },
+                        )
+                    )
+                    existing_conflict_ids.add(conflict_id)
 
         return issues_out
 

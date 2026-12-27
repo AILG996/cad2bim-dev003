@@ -22,7 +22,13 @@ import zipfile
 from pathlib import Path
 
 from cad2bim.adapters.codex_bridge import EVIDENCE_POLICIES
+from cad2bim.agent import (
+    VALID_AI_COMMIT_POLICIES,
+    VALID_MODES as VALID_AI_MODES,
+)
+from cad2bim.agent.disambiguator import scrub_secrets
 from cad2bim.defaults import IGNORED_REFERENCE_FILENAME
+from cad2bim.ifc_engine.builder import VALID_WALL_OPENING_MODES
 from cad2bim.io.manifest import scan_case_dirs
 from cad2bim.pipeline.run_registry import (
     BATCH_SUMMARY_FILENAME,
@@ -41,6 +47,11 @@ def _run_one(payload: dict) -> dict:
     out_path = Path(payload["out_path"])
     do_eval = payload["do_eval"]
     evidence_policy = payload.get("evidence_policy", "balanced")
+    ai_mode = payload.get("ai_mode", "offline_deterministic")
+    ai_commit_policy = payload.get("ai_commit_policy", "off")
+    wall_opening_mode = payload.get("wall_opening_mode", "elevation_extrusion")
+    consolidate_walls = bool(payload.get("consolidate_walls", True))
+    max_visual_rechecks = int(payload.get("max_visual_rechecks", 0))
     run_id = payload.get("run_id")
     cid = entry["case_id"]
     cdir = Path(entry["case_dir"])
@@ -50,6 +61,9 @@ def _run_one(payload: dict) -> dict:
         "case_key": entry["case_key"],
         "status": "failed",
         "evidence_policy": evidence_policy,
+        "ai_mode": ai_mode,
+        "ai_commit_policy": ai_commit_policy,
+        "wall_opening_mode": wall_opening_mode,
         "run_id": run_id,
     }
     t0 = time.perf_counter()
@@ -59,6 +73,11 @@ def _run_one(payload: dict) -> dict:
             odir,
             evidence_policy=evidence_policy,
             run_id=run_id,
+            ai_mode=ai_mode,
+            ai_commit_policy=ai_commit_policy,
+            wall_opening_mode=wall_opening_mode,
+            consolidate_walls=consolidate_walls,
+            max_visual_rechecks=max_visual_rechecks,
         )
         row.update({
             "status": "ok",
@@ -74,6 +93,9 @@ def _run_one(payload: dict) -> dict:
             "f1_spacing_checks": summary.get("f1_spacing_checks", []),
             "anti_hallucination": summary.get("anti_hallucination", {}),
             "held_count": summary.get("held_count", 0),
+            "contract_passed": summary.get("contract_passed"),
+            "contract_violation_count": summary.get("contract_violation_count", 0),
+            "envelope_rescued_count": summary.get("envelope_rescued_count", 0),
             "valid_element_count": summary["verify_readback"]["valid_element_count"],
             "failed_element_count": summary["verify_readback"]["failed_element_count"],
             "total_watertight_volume_m3": summary["verify_readback"]["total_watertight_volume_m3"],
@@ -112,8 +134,9 @@ def _run_one(payload: dict) -> dict:
                 }
             row["category_counts"] = summary.get("category_counts", {})
     except Exception as exc:
-        row["error"] = f"{type(exc).__name__}: {exc}"
-        row["traceback"] = traceback.format_exc()
+        row["status"] = "failed"
+        row["error"] = scrub_secrets(f"{type(exc).__name__}: {exc}")
+        row["traceback"] = scrub_secrets(traceback.format_exc())
     row["wall_seconds"] = round(time.perf_counter() - t0, 2)
     return row
 
@@ -150,9 +173,24 @@ def run_batch_v01(
     evidence_policy: str = "balanced",
     timestamped: bool = True,
     run_prefix: str = "run",
+    ai_mode: str = "offline_deterministic",
+    ai_commit_policy: str = "off",
+    wall_opening_mode: str = "elevation_extrusion",
+    consolidate_walls: bool = True,
+    max_visual_rechecks: int = 0,
 ) -> dict:
     if evidence_policy not in EVIDENCE_POLICIES:
         raise ValueError(f"不支持的证据策略: {evidence_policy!r}，仅允许 {EVIDENCE_POLICIES}")
+    if ai_mode not in VALID_AI_MODES:
+        raise ValueError(f"不支持的 AI 模式: {ai_mode!r}，仅允许 {sorted(VALID_AI_MODES)}")
+    if ai_commit_policy not in VALID_AI_COMMIT_POLICIES:
+        raise ValueError(
+            f"不支持的 AI 提交策略: {ai_commit_policy!r}，仅允许 {sorted(VALID_AI_COMMIT_POLICIES)}"
+        )
+    if wall_opening_mode not in VALID_WALL_OPENING_MODES:
+        raise ValueError(
+            f"不支持的墙洞口导出模式: {wall_opening_mode!r}，仅允许 {sorted(VALID_WALL_OPENING_MODES)}"
+        )
     pack_path = Path(pack_dir).resolve()
     base_out_root = Path(out_root).resolve()
     start_ts = make_run_timestamp()
@@ -179,6 +217,11 @@ def run_batch_v01(
             "out_path": str(run_dir),
             "do_eval": do_eval,
             "evidence_policy": evidence_policy,
+            "ai_mode": ai_mode,
+            "ai_commit_policy": ai_commit_policy,
+            "wall_opening_mode": wall_opening_mode,
+            "consolidate_walls": consolidate_walls,
+            "max_visual_rechecks": int(max_visual_rechecks),
             "run_id": batch_run_id,
         }
         for entry in case_entries
@@ -208,7 +251,7 @@ def run_batch_v01(
                         "case_key": entry["case_key"],
                         "status": "failed",
                         "run_id": batch_run_id,
-                        "error": f"{type(exc).__name__}: {exc}",
+                        "error": scrub_secrets(f"{type(exc).__name__}: {exc}"),
                         "wall_seconds": 0.0,
                     }
                 results[idx] = row
@@ -239,6 +282,8 @@ def run_batch_v01(
         "out_root": str(run_dir),
         "timestamped": bool(timestamped),
         "evidence_policy": evidence_policy,
+        "ai_mode": ai_mode,
+        "ai_commit_policy": ai_commit_policy,
         "total_cases": len(results),
         "ok_cases": len(ok_rows),
         "failed_cases": len(results) - len(ok_rows),
@@ -276,6 +321,8 @@ def run_batch_v01(
         "out_root": str(run_dir),
         "timestamped": bool(timestamped),
         "evidence_policy": evidence_policy,
+        "ai_mode": ai_mode,
+        "ai_commit_policy": ai_commit_policy,
         "total_cases": len(results),
         "ok_cases": len(ok_rows),
         "failed_cases": len(results) - len(ok_rows),
@@ -375,6 +422,35 @@ def main(argv: list[str] | None = None) -> int:
         default="run",
         help="时间戳批次子目录前缀（默认 'run'，生成 <prefix>_YYYYMMDD_HHMMSS）",
     )
+    parser.add_argument(
+        "--ai-mode",
+        choices=sorted(VALID_AI_MODES),
+        default="offline_deterministic",
+        help="AI 消歧模式：offline_deterministic（默认离线零网络）或 openai_compatible",
+    )
+    parser.add_argument(
+        "--ai-commit-policy",
+        choices=sorted(VALID_AI_COMMIT_POLICIES),
+        default="off",
+        help="AI 闭环消融策略：off（基线 B）、shadow（对照 C 只记日志不改几何）、commit（对照 D 试建校验提交/回滚）",
+    )
+    parser.add_argument(
+        "--wall-opening-mode",
+        choices=sorted(VALID_WALL_OPENING_MODES),
+        default="elevation_extrusion",
+        help="整墙多洞 IFC 导出模式：elevation_extrusion（立面净轮廓拉伸，默认）、ifc_native_void（原生 IfcOpeningElement+Voids/Fills）或 split_legacy（旧拆分模式）",
+    )
+    parser.add_argument(
+        "--no-consolidate-walls",
+        action="store_true",
+        help="禁用等几何整墙多洞整合（用于基线前后对照实验）",
+    )
+    parser.add_argument(
+        "--max-visual-rechecks",
+        type=int,
+        default=0,
+        help="多轮视觉定向补查上限（0=单轮 D1，1-2=多轮 D2）",
+    )
     args = parser.parse_args(argv)
 
     summary_doc = run_batch_v01(
@@ -387,6 +463,11 @@ def main(argv: list[str] | None = None) -> int:
         evidence_policy=args.evidence_policy,
         timestamped=not args.flat,
         run_prefix=args.run_prefix,
+        ai_mode=args.ai_mode,
+        ai_commit_policy=args.ai_commit_policy,
+        wall_opening_mode=args.wall_opening_mode,
+        consolidate_walls=not args.no_consolidate_walls,
+        max_visual_rechecks=args.max_visual_rechecks,
     )
     _print_table(summary_doc)
     return 0 if summary_doc["failed_cases"] == 0 else 1

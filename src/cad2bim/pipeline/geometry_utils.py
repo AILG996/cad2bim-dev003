@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import copy
 import math
 import re
 
@@ -310,24 +311,36 @@ def filter_elements_by_envelope(elems: list[dict], env_poly: Polygon | None) -> 
     return kept
 
 
+def _is_infill_wall(wall: dict) -> bool:
+    prov = wall.get("provenance") or {}
+    if prov.get("source_detail") == "opening_infill_wall" or prov.get("source_type") == "opening_infill_wall":
+        return True
+    wid = str(wall.get("element_id") or "")
+    return ("-SL" in wid) or ("-LN" in wid)
+
+
 def rebind_opening_hosts(openings: list[dict], walls: list[dict]) -> int:
-    """在标准层展开与墙体留洞切分后，确保门窗/幕墙 host_id 指向当层真实墙体。"""
+    """
+    在标准层展开与墙体留洞切分后，确保门窗/幕墙 host_id 指向当层真实、几何贴合的宿主墙。
+
+    关键防线：
+    - 绝不因 `hid in id_set` 就盲目信任旧 host_id：必须同时校验目标墙与洞口距离 <= 50 mm，
+      彻底阻断切墙重编号造成的跨区撞号（如 10–90 m 远端无关墙）。
+    - 优先按血缘（logical_wall_id / split_candidate_wall_ids）绑定贴合的实墙端（dist <= 20 mm）；
+      若洞口夹在双柱/T形墙间无侧实墙，则优先绑定属于该洞口自身的过梁/窗台墙带，避免吸附到百毫米外无关墙。
+    """
     if not openings or not walls:
         return 0
     wall_by_storey: dict[str, list[dict]] = {}
     for w in walls:
         wall_by_storey.setdefault(str(w.get("storey_id", "")), []).append(w)
 
-    tree_cache: dict[str, tuple[list[dict], list[Polygon], STRtree]] = {}
+    tree_cache: dict[str, tuple[list[dict], list[Polygon], STRtree, dict[str, tuple[dict, Polygon]]]] = {}
     rebound = 0
     for op in openings:
         sid = str(op.get("storey_id", ""))
         swalls = wall_by_storey.get(sid)
         if not swalls:
-            continue
-        id_set = {w["element_id"] for w in swalls}
-        hid = op.get("host_id")
-        if hid in id_set:
             continue
         prof = op.get("void_profile_mm") or op.get("profile_mm")
         if not prof or len(prof) < 3:
@@ -340,29 +353,66 @@ def rebind_opening_hosts(openings: list[dict], walls: list[dict]) -> int:
         if sid not in tree_cache:
             w_list: list[dict] = []
             w_polys: list[Polygon] = []
+            by_id_map: dict[str, tuple[dict, Polygon]] = {}
             for w in swalls:
                 wp = Polygon(w["profile_mm"]) if w.get("profile_mm") else None
                 if wp is not None and wp.is_valid and wp.area > 0:
                     w_list.append(w)
                     w_polys.append(wp)
+                    by_id_map[str(w["element_id"])] = (w, wp)
             if not w_polys:
                 op["host_id"] = None
                 continue
-            tree_cache[sid] = (w_list, w_polys, STRtree(w_polys))
-        w_list, w_polys, w_tree = tree_cache[sid]
+            tree_cache[sid] = (w_list, w_polys, STRtree(w_polys), by_id_map)
+        w_list, w_polys, w_tree, by_id_map = tree_cache[sid]
+
+        hid = op.get("host_id")
+        if hid and str(hid) in by_id_map:
+            cur_w, cur_wp = by_id_map[str(hid)]
+            if op_poly.distance(cur_wp) <= 50.0:
+                continue
+
+        op_id = str(op.get("element_id") or "")
+        op_prov = op.get("provenance") or {}
+        op_logical = str(op_prov.get("logical_host_wall_id") or "")
+        split_cands = set(str(x) for x in (op_prov.get("split_candidate_wall_ids") or []) if x)
+
         query_geom = op_poly.buffer(80.0)
+        cand_indices = set(int(idx) for idx in w_tree.query(query_geom))
+        if split_cands:
+            for idx_w, w_item in enumerate(w_list):
+                if str(w_item.get("element_id") or "") in split_cands:
+                    cand_indices.add(idx_w)
+
         best_id = None
         best_score = None
-        for idx in w_tree.query(query_geom):
-            idx = int(idx)
+        for idx in cand_indices:
+            w_item = w_list[idx]
             wp = w_polys[idx]
             inter_a = op_poly.buffer(30.0).intersection(wp).area
             dist_v = op_poly.distance(wp)
             if dist_v > 150.0 and inter_a <= 0.0:
                 continue
-            wid = w_list[idx]["element_id"]
-            is_infill = 1 if ("-SL" in wid or "-LN" in wid) else 0
-            score = (is_infill, -inter_a, dist_v)
+            wid = str(w_item["element_id"])
+            w_prov = w_item.get("provenance") or {}
+            is_infill = _is_infill_wall(w_item)
+            is_own_infill = bool(is_infill and op_id and str(w_prov.get("opening_id") or "") == op_id)
+            w_logical = str(w_prov.get("logical_wall_id") or "")
+            same_lineage = bool(
+                (wid in split_cands)
+                or (op_logical and w_logical and op_logical == w_logical)
+            )
+            if (not is_infill) and dist_v <= 20.0:
+                tier = 0
+            elif is_own_infill and dist_v <= 20.0:
+                tier = 1
+            elif is_infill and dist_v <= 20.0:
+                tier = 2
+            elif not is_infill:
+                tier = 3
+            else:
+                tier = 4
+            score = (tier, 0 if same_lineage else 1, round(dist_v, 3), -inter_a)
             if best_score is None or score < best_score:
                 best_score = score
                 best_id = wid
@@ -382,18 +432,126 @@ def clone_to_storey(
     base_zb: float,
     view_id: str,
     is_expanded: bool,
+    *,
+    id_map_out: dict[str, str] | None = None,
 ) -> list[dict]:
-    """将标准层识别出的构件平移复制到指定楼层标高并分配全局唯一 element_id。"""
+    """将标准层识别出的构件平移复制到指定楼层标高并分配全局唯一 element_id，保留可逆旧号映射。"""
     dz = float(elev["z_bottom_mm"]) - base_zb
     cloned: list[dict] = []
     for idx, el in enumerate(elems, start=1):
+        old_id = str(el.get("element_id") or "")
+        new_id = f"{prefix}-{sid}-{idx:03d}"
         ce = dict(el)
-        ce["element_id"] = f"{prefix}-{sid}-{idx:03d}"
+        ce["element_id"] = new_id
         ce["storey_id"] = sid
         ce["storey_name"] = elev["storey_name"]
         ce["z_bottom_mm"] = round(float(el["z_bottom_mm"]) + dz, 2)
         ce["z_top_mm"] = round(float(el["z_top_mm"]) + dz, 2)
+        prov = copy.deepcopy(el.get("provenance") or {})
+        if old_id:
+            prov["pre_clone_element_id"] = old_id
+            if id_map_out is not None:
+                id_map_out[old_id] = new_id
         if is_expanded:
-            ce["provenance"] = {**el.get("provenance", {}), "expanded_from_view": view_id}
+            prov["expanded_from_view"] = view_id
+        ce["provenance"] = prov
         cloned.append(ce)
     return cloned
+
+
+def remap_storey_clone_relations(
+    cloned_walls: list[dict],
+    cloned_openings: list[dict],
+    wall_id_map: dict[str, str],
+    opening_id_map: dict[str, str],
+    *,
+    split_lineage: list[dict] | None = None,
+    storey_id: str = "",
+    lineage_edges_out: list[dict] | None = None,
+) -> dict[str, int]:
+    """
+    在单层克隆与重编号完成后，精确重映射门窗宿主、补墙 opening_id 与切墙血缘边：
+    1. 补墙（opening_infill_wall）的 `opening_id` 同步更新为最终门窗编号，并保留 `source_opening_id`；
+    2. 门窗的 `host_id` 若指向被切分前的旧墙，清空旧号防撞号，写入 `logical_host_wall_id` 与
+       `split_candidate_wall_ids`，交由 `rebind_opening_hosts` 绑定到真正的切分子墙；
+    3. 产出真实可追溯的 `lineage_edges_out` 供 `EvidenceGraph.record_lineage` 持久化。
+    """
+    split_old_to_final: dict[str, list[str]] = {}
+    split_old_handles: dict[str, list[str]] = {}
+    for edge in (split_lineage or []):
+        old_wid = str(edge.get("old_id") or "").strip()
+        if not old_wid:
+            continue
+        mapped_children = [
+            wall_id_map[cid]
+            for cid in (edge.get("new_ids") or [])
+            if cid in wall_id_map
+        ]
+        if mapped_children:
+            split_old_to_final[old_wid] = mapped_children
+            split_old_handles[old_wid] = list(edge.get("handles") or [])
+
+    infill_remapped = 0
+    host_remapped = 0
+    host_cleared_for_split = 0
+    sid_prefix = f"{storey_id}:" if storey_id else ""
+
+    for w in cloned_walls:
+        prov = w.setdefault("provenance", {})
+        raw_logical = str(prov.get("logical_wall_id") or prov.get("parent_wall_id") or prov.get("pre_clone_element_id") or "")
+        if raw_logical:
+            prov["logical_wall_id"] = f"{sid_prefix}{raw_logical}"
+        raw_parent = str(prov.get("parent_wall_id") or "")
+        if raw_parent and raw_parent in wall_id_map and raw_parent not in split_old_to_final:
+            prov["parent_wall_id"] = wall_id_map[raw_parent]
+        if _is_infill_wall(w):
+            old_op = str(prov.get("opening_id") or prov.get("source_opening_id") or "")
+            if old_op and old_op in opening_id_map:
+                new_op = opening_id_map[old_op]
+                if old_op != new_op:
+                    prov.setdefault("source_opening_id", old_op)
+                prov["opening_id"] = new_op
+                infill_remapped += 1
+
+    for op in cloned_openings:
+        prov = op.setdefault("provenance", {})
+        raw_host = str(op.get("host_id") or "").strip()
+        if not raw_host:
+            continue
+        if raw_host in split_old_to_final:
+            prov["logical_host_wall_id"] = f"{sid_prefix}{raw_host}"
+            prov["split_candidate_wall_ids"] = list(split_old_to_final[raw_host])
+            op["host_id"] = None
+            host_cleared_for_split += 1
+        elif raw_host in wall_id_map:
+            prov["logical_host_wall_id"] = f"{sid_prefix}{raw_host}"
+            op["host_id"] = wall_id_map[raw_host]
+            host_remapped += 1
+        else:
+            prov["logical_host_wall_id"] = f"{sid_prefix}{raw_host}"
+            op["host_id"] = None
+            host_cleared_for_split += 1
+
+    if lineage_edges_out is not None:
+        for old_wid, final_ids in split_old_to_final.items():
+            lineage_edges_out.append({
+                "old_id": f"LOGICAL:{sid_prefix}{old_wid}",
+                "new_ids": list(final_ids),
+                "reason": "opening_split_and_clone",
+                "handles": list(split_old_handles.get(old_wid) or []),
+            })
+        for old_op, new_op in opening_id_map.items():
+            if old_op != new_op:
+                lineage_edges_out.append({
+                    "old_id": f"PRECLONE:{sid_prefix}{old_op}",
+                    "new_ids": [new_op],
+                    "reason": "storey_opening_renumber",
+                    "handles": [],
+                })
+
+    return {
+        "infill_remapped": infill_remapped,
+        "host_remapped": host_remapped,
+        "host_cleared_for_split": host_cleared_for_split,
+        "split_lineage_edges": len(split_old_to_final),
+    }

@@ -232,6 +232,145 @@
     border: 1px solid var(--border); border-radius: 4px;
     padding: 1px 5px; font-family: var(--mono); font-size: 10px; font-weight: 700;
   }
+
+  /* 3D 选点评价模式与锚点气泡 */
+  body.review-mode #canvas { cursor: crosshair; }
+  #btn-review-mode {
+    border-color: rgba(234, 88, 12, 0.45);
+    color: #c2410c;
+    font-weight: 600;
+  }
+  body.dark #btn-review-mode { color: #fb923c; border-color: rgba(251, 146, 60, 0.45); }
+  #btn-review-mode.active {
+    background: #ea580c; border-color: #ea580c; color: #fff;
+    box-shadow: 0 0 0 3px rgba(234, 88, 12, 0.25);
+  }
+  #review-pins-layer {
+    position: fixed; inset: 0; pointer-events: none; z-index: 7; overflow: hidden;
+  }
+  .review-pin-tag {
+    position: absolute; transform: translate(-50%, -100%);
+    pointer-events: auto; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 2px 7px; border-radius: 999px;
+    background: #ea580c; color: #fff;
+    font-family: var(--mono); font-size: 11px; font-weight: 700;
+    border: 2px solid #fff;
+    box-shadow: 0 4px 12px rgba(234, 88, 12, 0.42);
+    white-space: nowrap; transition: transform .12s, background .12s;
+  }
+  .review-pin-tag:hover { transform: translate(-50%, -108%) scale(1.06); z-index: 8; }
+  .review-pin-tag.sev-high { background: #dc2626; box-shadow: 0 4px 14px rgba(220, 38, 38, 0.48); }
+  .review-pin-tag.sev-low { background: #0284c7; box-shadow: 0 4px 12px rgba(2, 132, 199, 0.40); }
+  .review-pin-tag.resolved { background: #138a52; opacity: 0.78; }
+  .review-pin-tag.active-pin {
+    transform: translate(-50%, -110%) scale(1.12);
+    box-shadow: 0 0 0 3px rgba(251, 191, 36, 0.85), 0 6px 16px rgba(0, 0, 0, 0.35);
+    z-index: 9;
+  }
+  .review-pin-tag .pin-txt {
+    font-family: var(--font); font-weight: 600; font-size: 10px;
+    max-width: 110px; overflow: hidden; text-overflow: ellipsis;
+  }
+
+  /* 选点快捷评价浮窗 */
+  #review-popover {
+    display: none; position: fixed; z-index: 30; width: 324px; max-width: calc(100vw - 24px);
+    background: var(--panel-strong); backdrop-filter: blur(14px);
+    border: 1px solid rgba(234, 88, 12, 0.45); border-radius: 11px;
+    box-shadow: 0 14px 36px rgba(15, 23, 42, 0.28);
+    padding: 10px 12px; color: var(--text);
+  }
+  #review-popover.open { display: block; }
+  .rpop-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    margin-bottom: 6px; padding-bottom: 5px; border-bottom: 1px solid var(--border);
+  }
+  .rpop-head b { font-size: 12px; color: #ea580c; }
+  body.dark .rpop-head b { color: #fb923c; }
+  .rpop-loc {
+    font-family: var(--mono); font-size: 10px; color: var(--muted);
+    background: var(--accent-soft); padding: 4px 7px; border-radius: 6px;
+    margin-bottom: 7px; line-height: 1.45; word-break: break-all;
+  }
+  .rpop-tags { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 7px; }
+  .rtag-btn {
+    padding: 2px 7px; font-size: 10px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--panel); color: var(--text); cursor: pointer;
+  }
+  .rtag-btn.on { background: #ea580c; border-color: #ea580c; color: #fff; font-weight: 600; }
+  .rpop-sev { display: flex; align-items: center; gap: 6px; margin-bottom: 7px; font-size: 11px; }
+  .rpop-sev label { display: inline-flex; align-items: center; gap: 3px; cursor: pointer; }
+  #rpop-comment {
+    width: 100%; min-height: 68px; max-height: 160px; resize: vertical;
+    font-family: var(--font); font-size: 12px; line-height: 1.45;
+    padding: 6px 8px; border-radius: 7px; border: 1px solid var(--border);
+    background: var(--bg); color: var(--text); outline: none;
+  }
+  #rpop-comment:focus { border-color: #ea580c; }
+  .rpop-actions {
+    display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-top: 8px;
+  }
+  .rpop-actions .btn-save {
+    background: #ea580c; border-color: #ea580c; color: #fff; font-weight: 700; padding: 5px 11px;
+  }
+  .rpop-actions .btn-save:hover { background: #c2410c; border-color: #c2410c; }
+
+  /* 右栏反馈清单区 */
+  .review-toolbar { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 6px; }
+  .review-toolbar button.primary-copy {
+    background: #ea580c; border-color: #ea580c; color: #fff; font-weight: 600; flex: 1;
+  }
+  .review-toolbar button.primary-copy:hover { background: #c2410c; border-color: #c2410c; }
+  #review-list {
+    border: 1px solid var(--border); border-radius: 7px; background: var(--panel-strong);
+    max-height: 220px; overflow-y: auto; display: flex; flex-direction: column;
+  }
+  .rev-card {
+    padding: 6px 8px; border-bottom: 1px solid var(--border); cursor: pointer;
+    transition: background .12s;
+  }
+  .rev-card:last-child { border-bottom: none; }
+  .rev-card:hover { background: var(--accent-soft); }
+  .rev-card.active { background: rgba(234, 88, 12, 0.12); border-left: 3px solid #ea580c; }
+  .rev-card-top {
+    display: flex; align-items: center; justify-content: space-between; gap: 4px; margin-bottom: 3px;
+  }
+  .rev-card-meta { font-family: var(--mono); font-size: 10px; color: var(--muted); }
+  .rev-card-text { font-size: 11px; line-height: 1.45; color: var(--text); margin: 3px 0; white-space: pre-wrap; word-break: break-word; }
+  .rev-card-acts { display: flex; gap: 4px; margin-top: 4px; }
+  .rev-card-acts button { padding: 1px 6px; font-size: 10px; }
+  .rev-pill {
+    display: inline-block; padding: 1px 5px; border-radius: 999px; font-size: 10px; font-weight: 700;
+    font-family: var(--mono); color: #fff; background: #ea580c;
+  }
+  .rev-pill.sev-high { background: #dc2626; }
+  .rev-pill.sev-low { background: #0284c7; }
+  .rev-pill.resolved { background: #138a52; }
+
+  /* 提示 Toast & 复制回退弹窗 */
+  #review-toast {
+    display: none; position: fixed; bottom: 62px; left: 50%; transform: translateX(-50%);
+    z-index: 40; background: #182230; color: #fff; padding: 7px 14px;
+    border-radius: 999px; font-size: 12px; font-weight: 600;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3); border: 1px solid rgba(255, 255, 255, 0.16);
+  }
+  #review-toast.show { display: block; }
+  #copy-fallback-modal {
+    display: none; position: fixed; inset: 0; z-index: 50;
+    background: rgba(15, 23, 42, 0.65); align-items: center; justify-content: center; padding: 16px;
+  }
+  #copy-fallback-modal.open { display: flex; }
+  .copy-modal-box {
+    width: min(720px, 94vw); background: var(--panel-strong); border: 1px solid var(--border);
+    border-radius: 12px; padding: 12px 14px; box-shadow: 0 18px 48px rgba(0, 0, 0, 0.38);
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .copy-modal-box textarea {
+    width: 100%; height: 320px; font-family: var(--mono); font-size: 11px;
+    padding: 8px; border-radius: 7px; border: 1px solid var(--border);
+    background: var(--bg); color: var(--text); resize: vertical;
+  }
   #legend {
     display: flex; flex-wrap: wrap; gap: 6px; font-size: 10px; color: var(--muted);
   }
@@ -250,6 +389,52 @@
 <div id="badge-left" class="split-badge">我方转换模型</div>
 <div id="badge-right" class="split-badge">标准答案模型</div>
 <div id="labels-layer"></div>
+<div id="review-pins-layer"></div>
+
+<div id="review-popover" role="dialog" aria-label="空间位置评价">
+  <div class="rpop-head">
+    <b id="rpop-title">📍 新增位置评价</b>
+    <button id="rpop-close" type="button" class="mini" title="关闭 (Esc)">✕</button>
+  </div>
+  <div id="rpop-loc" class="rpop-loc">正在定位...</div>
+  <div id="rpop-tags" class="rpop-tags">
+    <button type="button" class="rtag-btn" data-issue="漏建/缺失">漏建/缺失</button>
+    <button type="button" class="rtag-btn" data-issue="多建/多余">多建/多余</button>
+    <button type="button" class="rtag-btn" data-issue="位置/标高偏">位置/标高偏</button>
+    <button type="button" class="rtag-btn" data-issue="尺寸/厚度错">尺寸/厚度错</button>
+    <button type="button" class="rtag-btn" data-issue="穿插/碰撞">穿插/碰撞</button>
+    <button type="button" class="rtag-btn" data-issue="分段/造型差">分段/造型差</button>
+    <button type="button" class="rtag-btn" data-issue="其他建议">其他建议</button>
+  </div>
+  <div class="rpop-sev">
+    <span style="color:var(--muted)">严重度：</span>
+    <label><input type="radio" name="rpop-sev" value="high" /> 高(必改)</label>
+    <label><input type="radio" name="rpop-sev" value="medium" checked /> 中(优化)</label>
+    <label><input type="radio" name="rpop-sev" value="low" /> 低(建议)</label>
+  </div>
+  <textarea id="rpop-comment" placeholder="直接描述这里看到的问题或修改期望（例如：这里屋顶女儿墙太高了 / 楼梯底部少了一步 / 这块板缺了）..."></textarea>
+  <div class="rpop-actions">
+    <span style="font-size:10px;color:var(--muted)">Ctrl+Enter 保存 · Esc 取消</span>
+    <div style="display:flex;gap:5px">
+      <button id="rpop-cancel" type="button" class="mini">取消</button>
+      <button id="rpop-save" type="button" class="mini btn-save">保存评价</button>
+    </div>
+  </div>
+</div>
+
+<div id="review-toast"></div>
+<div id="copy-fallback-modal">
+  <div class="copy-modal-box">
+    <div style="display:flex;justify-content:space-between;align-items:center">
+      <b style="font-size:13px">📋 反馈报告（可直接全选复制发给 AI 定位修改）</b>
+      <button id="copy-modal-close" type="button" class="mini">关闭</button>
+    </div>
+    <textarea id="copy-fallback-text" readonly></textarea>
+    <div style="display:flex;justify-content:flex-end;gap:6px">
+      <button id="copy-modal-btn" type="button" class="mini active">再次尝试复制到剪贴板</button>
+    </div>
+  </div>
+</div>
 
 <div id="topbar">
   <div class="bar-group title-box">
@@ -268,6 +453,7 @@
     <button id="btn-diff" class="mini" title="在叠合模式下按尺寸误差着色">差异着色</button>
   </div>
   <div class="bar-group">
+    <button id="btn-review-mode" class="mini" title="开启后点击模型任意大概位置即可插针评价 (快捷键 C，或随时 Alt+单击)">📍 选点评价</button>
     <button id="btn-rail-hi" class="mini" title="高对比突出全部栏杆与扶手">栏杆高亮</button>
     <button id="btn-edges" class="mini active" title="显示建筑棱线与窗框">轮廓线</button>
     <button id="btn-grid-mode" class="mini" title="把筛选后的所有构件按类别矩阵摊开检视">平铺拆解</button>
@@ -360,10 +546,32 @@
       <div id="part-list"></div>
     </div>
 
+    <div class="sec" id="sec-review">
+      <div class="sec-title">
+        <span>📍 人工选点评价与反馈</span>
+        <span id="review-count" style="font-family:var(--mono);font-size:10px">0 条</span>
+      </div>
+      <div class="review-toolbar">
+        <button id="btn-review-copy" type="button" class="mini primary-copy" title="生成含精确坐标、楼层、命中及邻近构件的 Markdown 报告，直接粘贴发给 AI 寻找修改意见">📋 一键复制发给AI</button>
+        <button id="btn-review-export" type="button" class="mini" title="导出结构化 JSON 反馈包（可供 AI 自动回溯 CAD 句柄）">导出JSON</button>
+        <button id="btn-review-import" type="button" class="mini" title="导入历史 JSON 反馈包">导入</button>
+        <button id="btn-review-clear" type="button" class="mini" title="清空当前题全部评价">清空</button>
+        <input id="review-import-file" type="file" accept=".json,application/json" style="display:none" />
+      </div>
+      <div id="review-list">
+        <div style="padding:8px;color:var(--muted);font-size:11px;line-height:1.5">
+          点击顶部 <b>「📍 选点评价」</b>（或按 <b>C</b> 键 / <b>Alt+单击</b>），直接点三维模型上任意大概位置即可留下问题反馈。
+        </div>
+      </div>
+    </div>
+
     <div class="sec" id="sec-inspector">
       <div class="sec-title">
         <span>当前构件具体尺寸与对比</span>
-        <button id="btn-ghost-ref" class="mini">答案对照框</button>
+        <div style="display:flex;gap:4px">
+          <button id="btn-review-selected" class="mini" title="直接对当前选中构件添加问题评价" style="border-color:rgba(234,88,12,.45);color:#c2410c;font-weight:600">📍 评价此件</button>
+          <button id="btn-ghost-ref" class="mini">答案对照框</button>
+        </div>
       </div>
       <div id="inspector-body" style="color:var(--muted);line-height:1.6">
         点击任意三维构件，或使用底部「上一个 / 下一个」逐个拆开检视；选中后会在模型周围自动画出长、宽、高毫米尺寸线。
@@ -372,7 +580,7 @@
   </div>
 </div>
 
-<div id="hint">左键旋转 · 右键平移 · 滚轮缩放 · ←/→ 切换上下件 · I 独显 · R 重置</div>
+<div id="hint">左键旋转 · 右键平移 · 滚轮缩放 · C 或 Alt+单击选点评价 · ←/→ 切件 · I 独显 · R 重置</div>
 
 <div id="bottom-bar">
   <button id="btn-prev" title="上一个构件 (←)">⏮ 上一个</button>

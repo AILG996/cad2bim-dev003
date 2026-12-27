@@ -34,7 +34,7 @@ from cad2bim.views.dxf_utils import (
 
 # 按最长前缀优先排序，支持可选连字符（如 KL-1(3)、L-2a(2A)、TCL-2P、CTL1、WL1）
 _BEAM_MARK_PREFIX_PATTERN = (
-    r"(?:WKL|AKL|PTL|CTL|BKL|KZL|JKL|JZL|TCL|KL|LL|XL|DL|JL|TL|WL|L)"
+    r"(?:WKL|AKL|PTL|CTL|BKL|KZL|JKL|JZL|TCL|KL|LG|Lg|LL|XL|DL|JL|TL|WL|L)"
 )
 _BEAM_MARK_TOKEN_PATTERN = rf"{_BEAM_MARK_PREFIX_PATTERN}-?\d+(?:-\d+)?[A-Za-z]?"
 
@@ -109,12 +109,38 @@ def _is_schedule_table_layer(layer_name: str) -> bool:
 def _is_leader_callout_layer(layer_name: str) -> bool:
     if not layer_name or _is_beam_layer(layer_name):
         return False
-    u = layer_name.upper()
-    if _is_beam_annotation_or_schedule_layer(layer_name):
+    dec = decode_dxf_escapes(layer_name)
+    u = dec.upper()
+    if _is_beam_annotation_or_schedule_layer(dec):
         return True
-    if any(k in layer_name for k in ("引线", "标注", "尺寸", "文字")):
+    if any(k in dec for k in ("引线", "标注", "尺寸", "文字")):
         return True
-    return any(k in u for k in ("LEADER", "DIM", "TEXT", "ANNO", "LABEL"))
+    return any(
+        k in u
+        for k in ("LEADER", "BEAM_LEAD", "BEAM-LEAD", "DIM_LEAD", "DIM-LEAD", "DIMLEAD", "DIM", "TEXT", "ANNO", "LABEL")
+    )
+
+
+def _is_beam_leader_line_layer(layer_name: str) -> bool:
+    """判定单线段 LINE 是否来自梁集中标注引线图层（严格排除非梁引线、原位钢筋、箍筋吊筋与表格线）。"""
+    if not layer_name or _is_beam_layer(layer_name) or _is_schedule_table_layer(layer_name):
+        return False
+    dec = decode_dxf_escapes(layer_name)
+    u = dec.upper()
+    if any(k in dec for k in ("原位", "箍筋", "吊筋", "索引", "详图", "大样")):
+        return False
+    if any(k in u for k in ("LOCAL", "HOOP", "HANGER", "DETAIL", "DDET", "BEAM_DE_")):
+        return False
+    if "梁" not in dec and "BEAM" not in u:
+        if any(k in dec for k in ("柱", "墙", "板", "基础", "桩", "钢筋", "负筋", "纵筋")):
+            return False
+        if any(k in u for k in ("COL", "WALL", "SLAB", "FOUND", "PILE", "STAIR")):
+            return False
+    if _is_beam_annotation_or_schedule_layer(dec):
+        return True
+    if "引线" in dec:
+        return True
+    return any(k in u for k in ("DIM_LEAD", "DIM-LEAD", "DIMLEAD", "BEAM_LEAD", "BEAM-LEAD", "LEADER"))
 
 
 def _get_any_text_content(ent) -> str:
@@ -189,14 +215,28 @@ def _clean_handles_list(*items) -> list[str]:
 
 def _is_beam_layer(layer_name: str) -> bool:
     u = layer_name.upper()
-    if any(s in u for s in ("TEXT", "DIM", "REIN", "HOOP", "HANGER", "DDET", "LOCAL", "MASS", "LABEL")):
+    if any(s in u for s in ("TEXT", "DIM", "REIN", "HOOP", "HANGER", "DDET", "LOCAL", "MASS", "LABEL", "LEAD")):
         return False
     if any(s in layer_name for s in ("标注", "箍筋", "文字", "编号", "引线", "说明")):
         return False
     return ("BEAM" in u) or ("梁" in layer_name)
 
 
-def _extract_beam_segments_global(all_beam_ents: list, bbox_mm: list[float], mat: list[list[float]]) -> list[dict]:
+def _in_excluded_bboxes(x: float, y: float, excluded_bboxes: list[list[float]] | None) -> bool:
+    if not excluded_bboxes:
+        return False
+    for bb in excluded_bboxes:
+        if len(bb) >= 4 and bb[0] <= x <= bb[2] and bb[1] <= y <= bb[3]:
+            return True
+    return False
+
+
+def _extract_beam_segments_global(
+    all_beam_ents: list,
+    bbox_mm: list[float],
+    mat: list[list[float]],
+    excluded_bboxes: list[list[float]] | None = None,
+) -> list[dict]:
     x0, y0, x1, y1 = bbox_mm
     segs: list[dict] = []
     for ent in all_beam_ents:
@@ -213,7 +253,7 @@ def _extract_beam_segments_global(all_beam_ents: list, bbox_mm: list[float], mat
         clean_h, ins_path = resolve_entity_handle_and_path(ent)
         for pa, pb in raw_pairs:
             mx, my = (pa[0] + pb[0]) * 0.5, (pa[1] + pb[1]) * 0.5
-            if not (x0 <= mx <= x1 and y0 <= my <= y1):
+            if not (x0 <= mx <= x1 and y0 <= my <= y1) or _in_excluded_bboxes(mx, my, excluded_bboxes):
                 continue
             ga, gb = apply_transform_2d(pa, mat), apply_transform_2d(pb, mat)
             if math.hypot(gb[0] - ga[0], gb[1] - ga[1]) < 200.0:
@@ -982,81 +1022,120 @@ def parse_beam_schedule_table(
     return table
 
 
-def _collect_leaders_in_bbox(doc, bbox_mm: list[float], mat: list[list[float]]) -> list[dict]:
-    """收集视图内 LEADER 引线与 2-3 顶点正交/折线引出 LWPOLYLINE，用于集中标注唯一归属。"""
+def _collect_leaders_in_bbox(
+    doc,
+    bbox_mm: list[float],
+    mat: list[list[float]],
+    precollected_leader_ents: list | None = None,
+) -> list[dict]:
+    """收集视图内 LEADER、2-3 顶点折线 LWPOLYLINE 及梁标注引线图层单线段 LINE（含 INSERT 块内实体）。"""
     x0, y0, x1, y1 = bbox_mm
     leaders: list[dict] = []
-    try:
-        leader_ents = list(doc.modelspace().query("LEADER"))
-    except Exception:
-        leader_ents = []
-    for ent in leader_ents:
+    if precollected_leader_ents is None:
+        source_ents = [
+            ent for ent in iter_filtered_entities(doc, _is_leader_callout_layer, max_depth=3)
+            if ent.dxftype() in ("LEADER", "LWPOLYLINE", "LINE")
+        ]
         try:
-            verts = list(ent.vertices)
+            for ent in doc.modelspace().query("LEADER"):
+                if not _is_leader_callout_layer(str(ent.dxf.get("layer", "") or "")):
+                    source_ents.append(ent)
         except Exception:
-            continue
-        if len(verts) < 2:
-            continue
-        ax, ay = float(verts[0][0]), float(verts[0][1])
-        tx, ty = float(verts[-1][0]), float(verts[-1][1])
-        if not ((x0 <= ax <= x1 and y0 <= ay <= y1) or (x0 <= tx <= x1 and y0 <= ty <= y1)):
-            continue
-        g_verts = [apply_transform_2d((float(v[0]), float(v[1])), mat) for v in verts]
-        clean_h = get_effective_handle(ent)
-        leaders.append({
-            "arrow_pt": g_verts[0],
-            "text_pt": g_verts[-1],
-            "vertices": g_verts,
-            "bidirectional": False,
-            "is_polyline_callout": False,
-            "handle": clean_h,
-        })
+            pass
+    else:
+        source_ents = precollected_leader_ents
 
-    # 同时解析标注/引线图层上的 2-3 顶点折线引出 LWPOLYLINE（如竖引线 + 文字底横线）
-    try:
-        poly_ents = list(doc.modelspace().query("LWPOLYLINE"))
-    except Exception:
-        poly_ents = []
-    for ent in poly_ents:
-        if ent.closed:
-            continue
-        ly = str(ent.dxf.get("layer", "") or "")
-        if not _is_leader_callout_layer(ly):
-            continue
-        try:
-            raw_pts = [(float(p[0]), float(p[1])) for p in ent.get_points()]
-        except Exception:
-            continue
-        # 去除连续重复顶点
-        pts: list[tuple[float, float]] = []
-        for p in raw_pts:
-            if not pts or math.hypot(p[0] - pts[-1][0], p[1] - pts[-1][1]) > 1e-3:
-                pts.append(p)
-        if len(pts) not in (2, 3):
-            continue
-        if not any(x0 <= px <= x1 and y0 <= py <= y1 for px, py in pts):
-            continue
-        seg_lens = [math.hypot(pts[k + 1][0] - pts[k][0], pts[k + 1][1] - pts[k][1]) for k in range(len(pts) - 1)]
-        total_len = sum(seg_lens)
-        if total_len < 150.0 or total_len > 5500.0 or any(sl < 80.0 or sl > 4500.0 for sl in seg_lens):
-            continue
-        if len(pts) == 3:
-            v1 = (pts[1][0] - pts[0][0], pts[1][1] - pts[0][1])
-            v2 = (pts[2][0] - pts[1][0], pts[2][1] - pts[1][1])
-            dot_u = (v1[0] * v2[0] + v1[1] * v2[1]) / (seg_lens[0] * seg_lens[1])
-            # 拒绝 180° 折返线
-            if dot_u < -0.95:
+    for ent in source_ents:
+        et = ent.dxftype()
+        if et == "LEADER":
+            try:
+                verts = list(ent.vertices)
+            except Exception:
                 continue
-        g_verts = [apply_transform_2d(p, mat) for p in pts]
-        clean_h = get_effective_handle(ent)
-        leaders.append({
-            "arrow_pt": g_verts[0],
-            "text_pt": g_verts[-1],
-            "vertices": g_verts,
-            "bidirectional": True,
-            "is_polyline_callout": True,
-            "handle": clean_h,
-        })
+            if len(verts) < 2:
+                continue
+            ax, ay = float(verts[0][0]), float(verts[0][1])
+            tx, ty = float(verts[-1][0]), float(verts[-1][1])
+            if not ((x0 <= ax <= x1 and y0 <= ay <= y1) or (x0 <= tx <= x1 and y0 <= ty <= y1)):
+                continue
+            g_verts = [apply_transform_2d((float(v[0]), float(v[1])), mat) for v in verts]
+            clean_h = get_effective_handle(ent)
+            leaders.append({
+                "arrow_pt": g_verts[0],
+                "text_pt": g_verts[-1],
+                "vertices": g_verts,
+                "bidirectional": False,
+                "is_polyline_callout": False,
+                "is_line_leader": False,
+                "handle": clean_h,
+            })
+        elif et == "LWPOLYLINE":
+            if ent.closed:
+                continue
+            ly = str(ent.dxf.get("layer", "") or "")
+            if not _is_leader_callout_layer(ly):
+                continue
+            try:
+                raw_pts = [(float(p[0]), float(p[1])) for p in ent.get_points()]
+            except Exception:
+                continue
+            # 去除连续重复顶点
+            pts: list[tuple[float, float]] = []
+            for p in raw_pts:
+                if not pts or math.hypot(p[0] - pts[-1][0], p[1] - pts[-1][1]) > 1e-3:
+                    pts.append(p)
+            if len(pts) not in (2, 3):
+                continue
+            if not any(x0 <= px <= x1 and y0 <= py <= y1 for px, py in pts):
+                continue
+            seg_lens = [math.hypot(pts[k + 1][0] - pts[k][0], pts[k + 1][1] - pts[k][1]) for k in range(len(pts) - 1)]
+            total_len = sum(seg_lens)
+            if total_len < 150.0 or total_len > 5500.0 or any(sl < 80.0 or sl > 4500.0 for sl in seg_lens):
+                continue
+            if len(pts) == 3:
+                v1 = (pts[1][0] - pts[0][0], pts[1][1] - pts[0][1])
+                v2 = (pts[2][0] - pts[1][0], pts[2][1] - pts[1][1])
+                dot_u = (v1[0] * v2[0] + v1[1] * v2[1]) / (seg_lens[0] * seg_lens[1])
+                # 拒绝 180° 折返线
+                if dot_u < -0.95:
+                    continue
+            g_verts = [apply_transform_2d(p, mat) for p in pts]
+            clean_h = get_effective_handle(ent)
+            leaders.append({
+                "arrow_pt": g_verts[0],
+                "text_pt": g_verts[-1],
+                "vertices": g_verts,
+                "bidirectional": True,
+                "is_polyline_callout": True,
+                "is_line_leader": False,
+                "handle": clean_h,
+            })
+        elif et == "LINE":
+            ly = str(ent.dxf.get("layer", "") or "")
+            if not _is_beam_leader_line_layer(ly):
+                continue
+            try:
+                p0 = (float(ent.dxf.start.x), float(ent.dxf.start.y))
+                p1 = (float(ent.dxf.end.x), float(ent.dxf.end.y))
+            except Exception:
+                continue
+            if not ((x0 <= p0[0] <= x1 and y0 <= p0[1] <= y1) or (x0 <= p1[0] <= x1 and y0 <= p1[1] <= y1)):
+                continue
+            sl = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+            if sl < 150.0 or sl > 6000.0:
+                continue
+            g0 = apply_transform_2d(p0, mat)
+            g1 = apply_transform_2d(p1, mat)
+            clean_h = get_effective_handle(ent)
+            leaders.append({
+                "arrow_pt": g0,
+                "text_pt": g1,
+                "vertices": [g0, g1],
+                "bidirectional": True,
+                "is_polyline_callout": False,
+                "is_line_leader": True,
+                "handle": clean_h,
+            })
     return leaders
 
 
@@ -1085,8 +1164,12 @@ def _build_leader_index(leaders: list[dict]) -> dict | None:
             shelf_a = LineString([v0, (float(verts[1][0]), float(verts[1][1]))]) if len(verts) == 3 else None
             shelf_b = LineString([(float(verts[1][0]), float(verts[1][1])), v_last]) if len(verts) == 3 else None
             idx_g = LineString([(float(p[0]), float(p[1])) for p in verts])
+            is_line_ld = bool(ld.get("is_line_leader")) and len(verts) == 2
             entries.append({
                 "bidirectional": True,
+                "is_line_leader": is_line_ld,
+                "line_geom": idx_g if is_line_ld else None,
+                "line_len": math.hypot(v_last[0] - v0[0], v_last[1] - v0[1]) if is_line_ld else 0.0,
                 "v0": v0,
                 "v_last": v_last,
                 "end_a": end_a,
@@ -1144,25 +1227,51 @@ def _resolve_leader_for_label(
         if ent["bidirectional"]:
             d_a = min(ap.distance(ent["end_a"]) for ap in anchor_pts)
             d_b = min(ap.distance(ent["end_b"]) for ap in anchor_pts)
-            if ent["shelf_a"] is not None:
-                d_a = min(d_a, min(ap.distance(ent["shelf_a"]) for ap in anchor_pts))
-                d_b = min(d_b, min(ap.distance(ent["shelf_b"]) for ap in anchor_pts))
-            if d_b <= d_a and d_b <= max_text_dist_mm:
-                cand = (d_b, ent["v0"], ent["handle"])
-            elif d_a < d_b and d_a <= max_text_dist_mm:
-                cand = (d_a, ent["v_last"], ent["handle"])
+            if ent.get("is_line_leader") and ent.get("line_geom") is not None:
+                d_seg = min(ap.distance(ent["line_geom"]) for ap in anchor_pts)
+                d_min_end = min(d_a, d_b)
+                line_len = float(ent["line_len"])
+                # 单线段引线（PKPM/TSSD）：对短线（L <= 1333mm）也按 0.49*L 与 |d_a-d_b| 收紧，拒绝正中二义区。
+                end_limit = min(max(600.0, 0.45 * line_len), 0.49 * line_len)
+                not_ambiguous_mid = abs(d_a - d_b) > max(20.0, 0.05 * line_len)
+                seg_ok = (
+                    d_seg <= min(max_text_dist_mm, 350.0)
+                    and d_min_end <= end_limit
+                    and not_ambiguous_mid
+                )
+                end_ok = (
+                    d_min_end <= max_text_dist_mm
+                    and d_min_end <= end_limit
+                    and not_ambiguous_mid
+                )
+                if seg_ok or end_ok:
+                    score_d = d_seg if seg_ok else d_min_end
+                    # 惩罚中段命中的 LINE 引线，避免遮蔽真正的端点 LEADER 实体。
+                    rank_d = min(d_min_end, d_seg + 100.0) if seg_ok else d_min_end
+                    arrow_pt = ent["v0"] if d_b <= d_a else ent["v_last"]
+                    cand = (rank_d, 1, score_d, arrow_pt, ent["handle"])
+                else:
+                    continue
             else:
-                continue
+                if ent["shelf_a"] is not None:
+                    d_a = min(d_a, min(ap.distance(ent["shelf_a"]) for ap in anchor_pts))
+                    d_b = min(d_b, min(ap.distance(ent["shelf_b"]) for ap in anchor_pts))
+                if d_b <= d_a and d_b <= max_text_dist_mm:
+                    cand = (d_b, 0, d_b, ent["v0"], ent["handle"])
+                elif d_a < d_b and d_a <= max_text_dist_mm:
+                    cand = (d_a, 0, d_a, ent["v_last"], ent["handle"])
+                else:
+                    continue
         else:
             d_t = min(ap.distance(ent["text_pt"]) for ap in anchor_pts)
             if d_t > max_text_dist_mm:
                 continue
-            cand = (d_t, ent["arrow_pt"], ent["handle"])
-        if best is None or cand[0] < best[0]:
+            cand = (d_t, 0, d_t, ent["arrow_pt"], ent["handle"])
+        if best is None or cand[:3] < best[:3]:
             best = cand
     if best is None:
         return None
-    return best[1], best[2], best[0]
+    return best[3], best[4], best[2]
 
 
 def extract_beam_annotations(
@@ -1170,6 +1279,7 @@ def extract_beam_annotations(
     bbox_mm: list[float],
     mat: list[list[float]],
     precollected_text_ents: list | None = None,
+    precollected_leader_ents: list | None = None,
 ) -> dict[str, list[dict]]:
     """
     一次性抽取三类梁标注与引线（均已变换到对齐坐标系，并执行双行分离平法标注自动配对）：
@@ -1277,7 +1387,9 @@ def extract_beam_annotations(
         b for b in rem_bare
         if (b["h_mm"] > b["b_mm"]) or (b["h_mm"] >= b["b_mm"] and _is_beam_annotation_or_schedule_layer(b.get("layer", "")))
     ]
-    out["leaders"] = _collect_leaders_in_bbox(doc, bbox_mm, mat)
+    out["leaders"] = _collect_leaders_in_bbox(
+        doc, bbox_mm, mat, precollected_leader_ents=precollected_leader_ents
+    )
     return out
 
 
@@ -2693,6 +2805,242 @@ def _collect_support_polys_for_targets(
     return polys or None
 
 
+def _is_sloped_roof_beam_plan(plan: dict) -> bool:
+    """判定是否为坡屋面折梁/斜梁计划（与 Phase 1B struct_splitter.py 共享契约）。"""
+    explicit = plan.get("is_sloped_roof_beam_plan")
+    if explicit is not None:
+        return bool(explicit)
+    raw_titles = [str(t) for t in (plan.get("titles") or [])]
+    if not raw_titles:
+        return False
+    # 与 struct_splitter.py 一致：剥离跨图引用并过滤说明/节点/详图等非图名行。
+    cleaned = [
+        re.sub(r"(?:配筋)?详闷顶[^，,。；;\s]*|同位置[^，,。；;\s]*", "", t).strip()
+        for t in raw_titles
+        if len(t) <= 32
+        and not any(n in t for n in ("构造柱", "女儿墙", "说明", "节点", "详图"))
+    ]
+    if not cleaned:
+        return False
+    if any(kw in t for t in cleaned for kw in ("折梁", "斜梁", "高度随坡", "随坡", "坡屋")):
+        return True
+    ref_joined = " ".join(
+        t for t in cleaned
+        if any(h in t for h in ("平面", "配筋图", "梁图", "布置图"))
+    )
+    if "闷顶" in ref_joined:
+        return False
+    target_sids = {str(s).upper() for s in (plan.get("target_storey_ids") or ())}
+    return ("ATTIC" in target_sids) and ("RF" not in target_sids) and ("屋面" in ref_joined)
+
+
+_COMPANION_SKIP_EN = (
+    "TEXT", "DIM", "REIN", "HOOP", "HANGER", "LABEL", "AXIS", "GRID",
+    "FRAME", "TITLE", "TK", "TABLE", "HATCH", "SLAB", "CTSLAB", "WALL",
+    "COLU", "COL", "FOUND", "PILE", "CAP", "STAIR", "NOTE", "MARK",
+    "CL", "SYM", "INDEX", "SECT", "PUB_", "DEFPOINTS", "VIEWPORT",
+    "INDICATOR", "LDX", "DDET",
+)
+_COMPANION_SKIP_CN = (
+    "标注", "文字", "箍筋", "吊筋", "纵筋", "编号", "引线", "说明",
+    "轴", "图框", "图名", "表", "剖切", "索引", "填充", "板", "墙",
+    "柱", "基础", "桩", "承台", "楼梯", "详图", "大样", "尺寸",
+)
+
+
+def _is_excluded_companion_beam_layer(layer_name: str) -> bool:
+    decoded = decode_dxf_escapes(layer_name or "")
+    u = decoded.upper()
+    if _is_beam_layer(decoded):
+        return True
+    if any(k in u for k in _COMPANION_SKIP_EN):
+        return True
+    if any(k in decoded for k in _COMPANION_SKIP_CN):
+        return True
+    return False
+
+
+def _discover_companion_beam_segments(
+    doc_struct,
+    bbox_mm: list[float],
+    mat: list[list[float]],
+    base_segs: list[dict],
+    base_paired: list[dict],
+) -> tuple[list[dict], list[str]]:
+    """
+    通用伴生隐藏梁图层发现（零图层名硬编码）：
+    当结构梁图中的主梁图层仅绘制了连续外边线，导致双线配对率异常偏低时
+    （例如部分设计院把虚线梁边 S_BEAMDASH 改放到任意数字图层），
+    自动在同视图内寻找非排除图层中满足以下证据的 LINE/LWPOLYLINE 图层：
+    - 与 >= max(4, 30%) 条未配对主梁边线形成平行双线配对（宽 150..800 mm，重叠 >= 350 mm，容差 1.5°）；
+    - 且具有虚线线型（非 CONTINUOUS），或与梁虚线图层同 ACI 色号，或直接配对 >= max(8, 50%) 条未配对边线。
+    """
+    if len(base_segs) < 4 or len(base_paired) >= max(4, int(0.35 * len(base_segs))):
+        return [], []
+
+    covered_intervals: dict[int, list[tuple[float, float]]] = {}
+    for p in base_paired:
+        ci, cj = p.get("i"), p.get("j")
+        if ci is not None and p.get("ti") is not None:
+            covered_intervals.setdefault(int(ci), []).append(p["ti"])
+        if cj is not None and p.get("tj") is not None:
+            covered_intervals.setdefault(int(cj), []).append(p["tj"])
+
+    unpaired_segs: list[dict] = []
+    for idx, seg in enumerate(base_segs):
+        (ax, ay), (bx, by) = seg["seg_mm"]
+        slen = math.hypot(bx - ax, by - ay)
+        if slen < 200.0:
+            continue
+        cov = _interval_covered_ratio(covered_intervals.get(idx, ()), 0.0, slen)
+        if cov < 0.40:
+            unpaired_segs.append(seg)
+    if len(unpaired_segs) < 4:
+        return [], []
+
+    dash_colors: set[int] = set()
+    layer_meta: dict[str, tuple[bool, bool]] = {}
+    try:
+        for ly_obj in doc_struct.layers:
+            nm = str(ly_obj.dxf.name or "")
+            dec = decode_dxf_escapes(nm)
+            du = dec.upper()
+            lt = str(ly_obj.dxf.get("linetype", "") or "").upper()
+            if any(k in du for k in ("BEAMDASH", "HIDDEN_BEAM", "SUBBEAM")) or ("梁虚线" in dec):
+                if lt not in ("", "CONTINUOUS") or "BEAMDASH" in du or "梁虚线" in dec:
+                    try:
+                        dash_colors.add(int(ly_obj.color))
+                    except Exception:
+                        pass
+        for ly_obj in doc_struct.layers:
+            nm = str(ly_obj.dxf.name or "")
+            lt = str(ly_obj.dxf.get("linetype", "") or "").upper()
+            is_dashed = lt not in ("", "CONTINUOUS", "BYLAYER", "BYBLOCK")
+            try:
+                c_match = int(ly_obj.color) in dash_colors if dash_colors else False
+            except Exception:
+                c_match = False
+            layer_meta[nm] = (is_dashed, c_match)
+    except Exception:
+        pass
+
+    x0, y0, x1, y1 = bbox_mm
+    by_layer: dict[str, list[dict]] = {}
+    for ent in doc_struct.modelspace():
+        et = ent.dxftype()
+        if et not in ("LINE", "LWPOLYLINE"):
+            continue
+        ly = str(ent.dxf.get("layer", "") or "")
+        if _is_excluded_companion_beam_layer(ly):
+            continue
+        raw_pairs = []
+        if et == "LINE":
+            s, t = ent.dxf.start, ent.dxf.end
+            raw_pairs.append(((float(s.x), float(s.y)), (float(t.x), float(t.y))))
+        else:
+            pts = [(float(p[0]), float(p[1])) for p in ent.get_points()]
+            raw_pairs.extend(zip(pts, pts[1:]))
+            if ent.closed and len(pts) >= 3:
+                raw_pairs.append((pts[-1], pts[0]))
+        clean_h, ins_path = resolve_entity_handle_and_path(ent)
+        for pa, pb in raw_pairs:
+            mx, my = (pa[0] + pb[0]) * 0.5, (pa[1] + pb[1]) * 0.5
+            if not (x0 <= mx <= x1 and y0 <= my <= y1):
+                continue
+            ga, gb = apply_transform_2d(pa, mat), apply_transform_2d(pb, mat)
+            if math.hypot(gb[0] - ga[0], gb[1] - ga[1]) < 200.0:
+                continue
+            by_layer.setdefault(ly, []).append({
+                "handle": clean_h,
+                "insert_path": ins_path,
+                "layer": ly,
+                "seg_mm": (ga, gb),
+                "geom": LineString([ga, gb]),
+                "is_companion_layer": True,
+            })
+
+    if not by_layer:
+        return [], []
+
+    unpaired_tree = STRtree([s["geom"] for s in unpaired_segs])
+    min_req = max(4, int(0.30 * len(unpaired_segs)))
+    strong_req = max(8, int(0.50 * len(unpaired_segs)))
+    extra_segs: list[dict] = []
+    accepted_layers: list[str] = []
+
+    for ly, cand_segs in sorted(by_layer.items(), key=lambda kv: -len(kv[1])):
+        if len(cand_segs) < 6:
+            continue
+        is_dashed, color_match = layer_meta.get(ly, (False, False))
+        matched_unpaired: set[int] = set()
+        for cseg in cand_segs:
+            for ui_raw in unpaired_tree.query(cseg["geom"].buffer(820.0)):
+                ui = int(ui_raw)
+                if ui in matched_unpaired:
+                    continue
+                res = pair_wall_edges(
+                    unpaired_segs[ui]["seg_mm"],
+                    cseg["seg_mm"],
+                    angle_tol_deg=1.5,
+                    min_thick_mm=150.0,
+                    max_thick_mm=800.0,
+                    min_overlap_mm=350.0,
+                )
+                if res is not None:
+                    matched_unpaired.add(ui)
+        hit_cnt = len(matched_unpaired)
+        if hit_cnt >= min_req and (is_dashed or color_match or hit_cnt >= strong_req):
+            accepted_layers.append(ly)
+            extra_segs.extend(cand_segs)
+
+    return extra_segs, accepted_layers
+
+
+def _resolve_plan_zone_beam_overrides(
+    plan: dict,
+    struct_info: dict,
+    all_text_ents: list,
+) -> list[tuple[str, float, float, float, dict]]:
+    """
+    解析并定位梁图内按轴线区间指定的梁顶标高覆写（如 `E ~ G 轴范围的梁顶标高为 9.55m`）。
+    返回 `[(axis_dir, min_coord_mm, max_coord_mm, override_z_top_mm, raw_rule)]`。
+    """
+    raw_ovs = plan.get("zone_beam_elev_overrides")
+    if raw_ovs is None:
+        from cad2bim.views.struct_splitter import extract_zone_beam_elev_overrides
+
+        x0, y0, x1, y1 = plan["bbox_mm"]
+        txts_xy: list[tuple[str, float, float]] = []
+        for ent in all_text_ents:
+            tx, ty = _get_any_text_anchor_xy(ent)
+            if x0 <= tx <= x1 and y0 <= ty <= y1:
+                t = _get_any_text_content(ent)
+                if t:
+                    txts_xy.append((t, tx, ty))
+        raw_ovs = extract_zone_beam_elev_overrides(txts_xy, extra_texts=list(plan.get("titles") or []))
+    if not raw_ovs:
+        return []
+
+    frame = plan.get("frame") or {}
+    raw_gx = frame.get("global_x_axes_mm") or struct_info.get("global_x_axes_mm") or {}
+    raw_gy = frame.get("global_y_axes_mm") or struct_info.get("global_y_axes_mm") or {}
+    gx = {str(k).strip().upper(): float(v) for k, v in raw_gx.items()}
+    gy = {str(k).strip().upper(): float(v) for k, v in raw_gy.items()}
+
+    resolved: list[tuple[str, float, float, float, dict]] = []
+    for ov in raw_ovs:
+        a0 = str(ov.get("axis_start") or "").strip().upper()
+        a1 = str(ov.get("axis_end") or "").strip().upper()
+        if not a0 or not a1 or ov.get("z_top_mm") is None:
+            continue
+        z_ov = float(ov["z_top_mm"])
+        if a0 in gx and a1 in gx:
+            resolved.append(("x", min(gx[a0], gx[a1]), max(gx[a0], gx[a1]), z_ov, ov))
+        elif a0 in gy and a1 in gy:
+            resolved.append(("y", min(gy[a0], gy[a1]), max(gy[a0], gy[a1]), z_ov, ov))
+    return resolved
+
+
 def detect_beams_from_struct(
     doc_struct,
     struct_info: dict,
@@ -2709,14 +3057,14 @@ def detect_beams_from_struct(
     - 顶层/屋面层梁配筋图画的是顶板标高（`RF`/`ATTIC`）下的梁。
     """
     all_beams: list[dict] = []
-    accepted_polys_by_z: dict[int, list[Polygon]] = {}
+    accepted_polys_by_z: dict[tuple[int, bool], list[Polygon]] = {}
     plans = list(struct_info.get("beam_plans", []))
     if not plans:
         return all_beams
     # 专用梁配筋/结构梁图优先，带平法标注多的优先；一般结构平面图仅做同标高缺漏补位
     def _is_dedicated_beam_plan(p: dict) -> bool:
         t0 = " ".join(p.get("titles", [])[:3])
-        return any(k in t0 for k in ("梁配筋", "梁结构", "系梁", "地梁"))
+        return any(k in t0 for k in ("梁配筋", "梁结构", "系梁", "地梁", "基础梁"))
 
     plans.sort(
         key=lambda p: (
@@ -2724,7 +3072,7 @@ def detect_beams_from_struct(
             -int(p.get("beam_label_count", 0)),
         )
     )
-    dedicated_covered_sids: dict[str, int] = {}
+    dedicated_covered_sids: dict[tuple[str, bool], int] = {}
 
     # 一次性按层过滤展开结构图中含梁图层的底图 INSERT 块（仅遍历一遍）
     all_beam_ents = [
@@ -2734,6 +3082,16 @@ def detect_beams_from_struct(
     if not all_beam_ents:
         return all_beams
     all_text_ents = _collect_all_beam_label_entities(doc_struct)
+    all_leader_ents = [
+        ent for ent in iter_filtered_entities(doc_struct, _is_leader_callout_layer, max_depth=3)
+        if ent.dxftype() in ("LEADER", "LWPOLYLINE", "LINE")
+    ]
+    try:
+        for ent in doc_struct.modelspace().query("LEADER"):
+            if not _is_leader_callout_layer(str(ent.dxf.get("layer", "") or "")):
+                all_leader_ents.append(ent)
+    except Exception:
+        pass
     schedule_table = parse_beam_schedule_table(doc_struct, precollected_text_ents=all_text_ents)
 
     # 预抽取所有已对齐梁图（含仅含标注、缺双线的平法图）的注释，按楼层 / 显式标高池化互补
@@ -2771,7 +3129,11 @@ def detect_beams_from_struct(
     pooled_anns_by_key: dict[tuple, list[dict]] = {}
     for p in plans:
         p_ann = extract_beam_annotations(
-            doc_struct, p["bbox_mm"], p["frame"]["transform_2d"], precollected_text_ents=all_text_ents
+            doc_struct,
+            p["bbox_mm"],
+            p["frame"]["transform_2d"],
+            precollected_text_ents=all_text_ents,
+            precollected_leader_ents=all_leader_ents,
         )
         raw_ann_by_vid[p["view_id"]] = p_ann
         for key in _plan_ann_keys(p):
@@ -2783,18 +3145,30 @@ def detect_beams_from_struct(
         if not target_sids and explicit_z is None:
             continue
         is_dedicated = _is_dedicated_beam_plan(plan)
+        is_sloped_plan = _is_sloped_roof_beam_plan(plan)
         if not is_dedicated and target_sids:
-            # 若目标楼层已被专用梁图充分覆盖（≥8 根梁），跳过通用结构平面图防板图/杂线重复提取
-            remaining_sids = [sid for sid in target_sids if dedicated_covered_sids.get(sid, 0) < 8]
+            # 若目标楼层同坡向类型已被专用梁图充分覆盖（≥8 根梁），跳过通用结构平面图防重复提取
+            remaining_sids = [sid for sid in target_sids if dedicated_covered_sids.get((sid, is_sloped_plan), 0) < 8]
             if not remaining_sids:
                 continue
             target_sids = remaining_sids
 
         mat = plan["frame"]["transform_2d"]
-        segs = _extract_beam_segments_global(all_beam_ents, plan["bbox_mm"], mat)
+        segs = _extract_beam_segments_global(
+            all_beam_ents,
+            plan["bbox_mm"],
+            mat,
+            excluded_bboxes=plan.get("excluded_sub_bboxes_mm"),
+        )
         if len(segs) < 2:
             continue
         paired = _pair_beams_in_plan(segs)
+        extra_segs, companion_layers = _discover_companion_beam_segments(
+            doc_struct, plan["bbox_mm"], mat, segs, paired
+        )
+        if extra_segs:
+            segs = segs + extra_segs
+            paired = _pair_beams_in_plan(segs)
         if not paired:
             continue
 
@@ -2889,14 +3263,31 @@ def detect_beams_from_struct(
             )
             targets.append((fallback_sid, storey_elev_map[fallback_sid]["storey_name"], ez_f, [], "beam_plan_explicit_z"))
 
+        resolved_zone_overrides = _resolve_plan_zone_beam_overrides(plan, struct_info, all_text_ents)
         for sid, sname, z_top, t_fb, z_src in targets:
-            z_key = int(round(z_top / 50.0)) * 50
-            exist_polys = accepted_polys_by_z.setdefault(z_key, [])
-            exist_tree = STRtree(exist_polys) if exist_polys else None
+            trees_by_z_key: dict[tuple[int, bool], tuple[list[Polygon], STRtree | None]] = {}
             added_this_target = 0
 
             for cand in paired:
                 poly = cand["poly"]
+                beam_z_top = z_top
+                zone_ov_applied: dict | None = None
+                if resolved_zone_overrides:
+                    c_pt = poly.centroid
+                    cx, cy = float(c_pt.x), float(c_pt.y)
+                    for ax_dir, lo_c, hi_c, z_ov, ov_rule in resolved_zone_overrides:
+                        coord = cx if ax_dir == "x" else cy
+                        if (lo_c - 300.0) <= coord <= (hi_c + 300.0):
+                            beam_z_top = z_ov
+                            zone_ov_applied = ov_rule
+                            break
+
+                beam_z_key = (int(round(beam_z_top / 50.0)) * 50, is_sloped_plan)
+                if beam_z_key not in trees_by_z_key:
+                    ep_list = accepted_polys_by_z.setdefault(beam_z_key, [])
+                    trees_by_z_key[beam_z_key] = (ep_list, STRtree(ep_list) if ep_list else None)
+                exist_polys, exist_tree = trees_by_z_key[beam_z_key]
+
                 dup = False
                 if exist_tree is not None:
                     for ei in exist_tree.query(poly):
@@ -2915,7 +3306,7 @@ def detect_beams_from_struct(
                     lbl_handle = msec.get("label_handle")
                 else:
                     h_mm, lbl_text, lbl_source, lbl_handle = default_h, None, None, None
-                z_bot = z_top - h_mm
+                z_bot = beam_z_top - h_mm
                 exist_polys.append(poly)
                 added_this_target += 1
                 beam_fb = list(t_fb)
@@ -2930,6 +3321,13 @@ def detect_beams_from_struct(
                     "label_source": lbl_source,
                     "source_type": "struct_double_line_beam",
                 }
+                if zone_ov_applied is not None:
+                    prov["zone_beam_elev_override_mm"] = round(beam_z_top, 2)
+                    prov["zone_beam_elev_rule"] = f"{zone_ov_applied['axis_start']}~{zone_ov_applied['axis_end']}"
+                if is_sloped_plan:
+                    prov["is_sloped_roof_beam"] = True
+                if companion_layers:
+                    prov["companion_beam_layers"] = list(companion_layers)
                 if z_src:
                     prov["z_source"] = z_src
                 if lbl_handle:
@@ -2965,7 +3363,7 @@ def detect_beams_from_struct(
                     "width_mm": res["thickness_mm"],
                     "height_mm": round(h_mm, 2),
                     "z_bottom_mm": round(z_bot, 2),
-                    "z_top_mm": round(z_top, 2),
+                    "z_top_mm": round(beam_z_top, 2),
                     "host_id": None,
                     "parent_id": None,
                     "provenance": prov,
@@ -2974,5 +3372,598 @@ def detect_beams_from_struct(
                     "warnings": [],
                 })
             if is_dedicated and added_this_target > 0:
-                dedicated_covered_sids[sid] = dedicated_covered_sids.get(sid, 0) + added_this_target
+                dedicated_covered_sids[(sid, is_sloped_plan)] = dedicated_covered_sids.get((sid, is_sloped_plan), 0) + added_this_target
+
+    _apply_local_rel_elev_notes_to_beams(all_beams, struct_info, all_text_ents)
     return all_beams
+
+
+_BEAM_LOCAL_REL_ELEV_RE = re.compile(r"^[\(\（]\s*[Hh]\s*([+-])\s*(\d+(?:\.\d+)?)\s*[\)\）]$")
+
+
+def _apply_local_rel_elev_notes_to_beams(
+    all_beams: list[dict],
+    struct_info: dict,
+    all_text_ents: list,
+) -> int:
+    """
+    应用结构板图/梁图内贴近单根梁的局部相对标高注记（如 `(H-0.10)`、`(H-0.05)`、`(H+0.30)`）：
+    仅匹配独立括号式 `(H±x.xx)` 短注记，避免误读长说明段中的板顶标高通则；
+    按点到梁中心线垂距（<= 420 mm）与沿梁向投影范围（[-200, L+200]）精准归属最近同层梁。
+    """
+    if not all_beams or not struct_info or not all_text_ents:
+        return 0
+
+    plans_to_scan: list[dict] = []
+    seen_vids: set[str] = set()
+    for grp_key in ("slab_plans", "beam_plans"):
+        for p in struct_info.get(grp_key) or []:
+            vid = str(p.get("view_id") or "")
+            if not vid or vid in seen_vids:
+                continue
+            if not (p.get("frame") or {}).get("transform_2d") or not p.get("bbox_mm"):
+                continue
+            if not (p.get("target_storey_ids") or []):
+                continue
+            seen_vids.add(vid)
+            plans_to_scan.append(p)
+    if not plans_to_scan:
+        return 0
+
+    # 按楼层收集全局坐标下的局部相对标高注记
+    notes_by_sid: dict[str, list[tuple[float, float, float, str, str | None, str]]] = {}
+    for p in plans_to_scan:
+        x0, y0, x1, y1 = p["bbox_mm"]
+        mat = p["frame"]["transform_2d"]
+        vid = str(p.get("view_id") or "")
+        t_sids = [str(s) for s in (p.get("target_storey_ids") or [])]
+        for ent in all_text_ents:
+            tx, ty = _get_any_text_anchor_xy(ent)
+            if not (x0 <= tx <= x1 and y0 <= ty <= y1):
+                continue
+            raw_t = _get_any_text_content(ent).strip()
+            if not raw_t or len(raw_t) > 16:
+                continue
+            m = _BEAM_LOCAL_REL_ELEV_RE.match(raw_t)
+            if not m:
+                continue
+            sign = -1.0 if m.group(1) == "-" else 1.0
+            val = float(m.group(2))
+            dz_mm = sign * (val * 1000.0 if val < 20.0 else val)
+            if not (-1500.0 <= dz_mm <= 1500.0) or abs(dz_mm) < 10.0:
+                continue
+            gx, gy = apply_transform_2d((tx, ty), mat)
+            hdl = str(getattr(ent.dxf, "handle", "") or "") or None
+            for sid in t_sids:
+                notes_by_sid.setdefault(sid, []).append((gx, gy, dz_mm, raw_t, hdl, vid))
+
+    if not notes_by_sid:
+        return 0
+
+    beams_by_sid: dict[str, list[dict]] = {}
+    for b in all_beams:
+        sid = str(b.get("storey_id") or "")
+        if sid in notes_by_sid:
+            beams_by_sid.setdefault(sid, []).append(b)
+
+    adjusted_ids: set[str] = set()
+    for sid, notes in notes_by_sid.items():
+        s_beams = beams_by_sid.get(sid) or []
+        if not s_beams:
+            continue
+        for gx, gy, dz_mm, raw_t, hdl, vid in notes:
+            best_cand: tuple[float, dict] | None = None
+            for b in s_beams:
+                bid = str(b.get("element_id") or "")
+                if bid in adjusted_ids:
+                    continue
+                cl = b.get("centerline_mm")
+                if not cl or len(cl) != 2:
+                    continue
+                (bx1, by1), (bx2, by2) = cl
+                dx, dy = float(bx2) - float(bx1), float(by2) - float(by1)
+                blen = math.hypot(dx, dy)
+                if blen < 100.0:
+                    continue
+                ux, uy = dx / blen, dy / blen
+                proj_s = (gx - float(bx1)) * ux + (gy - float(by1)) * uy
+                if proj_s < -200.0 or proj_s > blen + 200.0:
+                    continue
+                half_w = 0.5 * float(b.get("width_mm") or 250.0)
+                perp_center = abs((gx - float(bx1)) * (-uy) + (gy - float(by1)) * ux)
+                edge_dist = max(0.0, perp_center - half_w)
+                if edge_dist > 420.0:
+                    continue
+                if best_cand is None or edge_dist < best_cand[0]:
+                    best_cand = (edge_dist, b)
+            if best_cand is not None:
+                tb = best_cand[1]
+                tb["z_top_mm"] = round(float(tb["z_top_mm"]) + dz_mm, 2)
+                tb["z_bottom_mm"] = round(float(tb["z_bottom_mm"]) + dz_mm, 2)
+                prov = tb.setdefault("provenance", {})
+                prov["rel_elev_note"] = {
+                    "text": raw_t,
+                    "dz_mm": round(dz_mm, 1),
+                    "handle": hdl,
+                    "view_id": vid,
+                }
+                adjusted_ids.add(str(tb.get("element_id") or ""))
+    return len(adjusted_ids)
+
+
+def _ensure_ccw_ring_2d(pts: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    if len(pts) < 3:
+        return pts
+    area2 = sum(pts[i][0] * pts[(i + 1) % len(pts)][1] - pts[(i + 1) % len(pts)][0] * pts[i][1] for i in range(len(pts)))
+    return list(reversed(pts)) if area2 < 0.0 else list(pts)
+
+
+def _point_on_seg_2d(px: float, py: float, ax: float, ay: float, bx: float, by: float, tol: float = 0.5) -> float | None:
+    dx, dy = bx - ax, by - ay
+    ln2 = dx * dx + dy * dy
+    if ln2 < 1e-6:
+        return None
+    t = ((px - ax) * dx + (py - ay) * dy) / ln2
+    if t <= 1e-4 or t >= 1.0 - 1e-4:
+        return None
+    proj_x, proj_y = ax + t * dx, ay + t * dy
+    if math.hypot(px - proj_x, py - proj_y) <= tol:
+        return t
+    return None
+
+
+def _ear_clip_ccw_allowing_collinear(ring: list[tuple[float, float]]) -> list[tuple[int, int, int]]:
+    """
+    安全 CCW 简单多边形耳切三角化（保留边上共线顶点避免 T-junction，同时避免零面积退化三角形）。
+    若出现极少数复杂退化情况，返回空列表由调用方安全回退。
+    """
+    n = len(ring)
+    if n < 3:
+        return []
+    if n == 3:
+        ax, ay = ring[0]
+        bx, by = ring[1]
+        cx, cy = ring[2]
+        return [(0, 1, 2)] if ((bx - ax) * (cy - ay) - (by - ay) * (cx - ax)) > 1e-3 else []
+
+    def _cross(i: int, j: int, k: int) -> float:
+        ax, ay = ring[i]
+        bx, by = ring[j]
+        cx, cy = ring[k]
+        return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+
+    def _pt_in_tri(p: int, i: int, j: int, k: int) -> bool:
+        c1 = _cross(i, j, p)
+        c2 = _cross(j, k, p)
+        c3 = _cross(k, i, p)
+        return c1 >= -1e-6 and c2 >= -1e-6 and c3 >= -1e-6
+
+    idx = list(range(n))
+    tris: list[tuple[int, int, int]] = []
+    guard = 0
+    while len(idx) > 3 and guard < n * n + 20:
+        guard += 1
+        m = len(idx)
+        clipped = False
+        # 先优先切严格正面积耳，避免先切共线退化耳
+        for allow_zero in (False, True):
+            for pos in range(m):
+                i_prev = idx[(pos - 1) % m]
+                i_cur = idx[pos]
+                i_next = idx[(pos + 1) % m]
+                cr = _cross(i_prev, i_cur, i_next)
+                if allow_zero:
+                    if cr < -1e-6:
+                        continue
+                else:
+                    if cr <= 1e-3:
+                        continue
+                if any(
+                    cand not in (i_prev, i_cur, i_next) and _pt_in_tri(cand, i_prev, i_cur, i_next)
+                    for cand in idx
+                ):
+                    continue
+                if cr > 1e-3:
+                    tris.append((i_prev, i_cur, i_next))
+                idx.pop(pos)
+                clipped = True
+                break
+            if clipped:
+                break
+        if not clipped:
+            return []
+    if len(idx) == 3 and _cross(idx[0], idx[1], idx[2]) > 1e-3:
+        tris.append((idx[0], idx[1], idx[2]))
+    return tris
+
+
+def _verify_and_orient_closed_mesh(
+    verts_mm: list[list[float]],
+    faces: list[list[int]],
+) -> tuple[bool, list[list[int]], float]:
+    """校验网格为闭合水密 2-流形（无边界边、无退化面、定向一致），并保证有符号体积 > 0。"""
+    if len(verts_mm) < 4 or len(faces) < 4:
+        return False, faces, 0.0
+    v_arr = np.asarray(verts_mm, dtype=float)
+    f_arr = np.asarray(faces, dtype=int)
+    if np.any(f_arr[:, 0] == f_arr[:, 1]) or np.any(f_arr[:, 1] == f_arr[:, 2]) or np.any(f_arr[:, 2] == f_arr[:, 0]):
+        return False, faces, 0.0
+
+    edge_counts: dict[tuple[int, int], int] = {}
+    dir_counts: dict[tuple[int, int], int] = {}
+    for a, b, c in f_arr:
+        ai, bi, ci = int(a), int(b), int(c)
+        for u, v in ((ai, bi), (bi, ci), (ci, ai)):
+            uk = (u, v) if u < v else (v, u)
+            edge_counts[uk] = edge_counts.get(uk, 0) + 1
+            dir_counts[(u, v)] = dir_counts.get((u, v), 0) + 1
+    if not edge_counts or any(cnt != 2 for cnt in edge_counts.values()):
+        return False, faces, 0.0
+    if any(cnt != 1 or dir_counts.get((v, u), 0) != 1 for (u, v), cnt in dir_counts.items()):
+        return False, faces, 0.0
+
+    tris = v_arr[f_arr]
+    signed_vol = float(np.sum(np.einsum("ij,ij->i", tris[:, 0], np.cross(tris[:, 1], tris[:, 2]))) / 6.0)
+    if abs(signed_vol) < 1e3:
+        return False, faces, 0.0
+    if signed_vol < 0.0:
+        faces = [[a, c, b] for a, b, c in faces]
+        signed_vol = -signed_vol
+    return True, faces, signed_vol
+
+
+def _extract_roof_top_triangles(all_slabs: list[dict]) -> list[dict]:
+    """从 IfcRoof 三角网格提取所有向上法向的顶面三角片及其精确平面方程 z(x, y)。"""
+    tris_out: list[dict] = []
+    for sl in all_slabs or ():
+        if sl.get("ifc_class") != "IfcRoof" or sl.get("geometry_type") != "triangulated_mesh":
+            continue
+        verts = sl.get("vertices_mm") or []
+        faces = sl.get("faces") or []
+        if len(verts) < 4 or len(faces) < 4:
+            continue
+        v_arr = np.asarray(verts, dtype=float)
+        f_arr = np.asarray(faces, dtype=int)
+        if np.any(f_arr < 0) or np.any(f_arr >= len(v_arr)):
+            continue
+        raw_tris = v_arr[f_arr]
+        signed_vol = float(np.sum(np.einsum("ij,ij->i", raw_tris[:, 0], np.cross(raw_tris[:, 1], raw_tris[:, 2]))) / 6.0)
+        flip = -1.0 if signed_vol < 0.0 else 1.0
+        roof_id = str(sl.get("element_id") or "")
+
+        for tri in raw_tris:
+            p0, p1, p2 = tri[0], tri[1], tri[2]
+            n = flip * np.cross(p1 - p0, p2 - p0)
+            n_len = float(np.linalg.norm(n))
+            if n_len < 1e-6 or (n[2] / n_len) <= 0.25:
+                continue
+            cross2d = abs((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]))
+            if cross2d <= 100.0:
+                continue
+            poly2d = Polygon([(float(p0[0]), float(p0[1])), (float(p1[0]), float(p1[1])), (float(p2[0]), float(p2[1]))])
+            if not poly2d.is_valid or poly2d.is_empty or poly2d.area <= 50.0:
+                continue
+            nx_u, ny_u, nz_u = float(n[0] / n_len), float(n[1] / n_len), float(n[2] / n_len)
+            a_coef = -nx_u / nz_u
+            b_coef = -ny_u / nz_u
+            c_coef = float(p0[2]) - a_coef * float(p0[0]) - b_coef * float(p0[1])
+            tris_out.append({
+                "poly": poly2d,
+                "plane": (a_coef, b_coef, c_coef),
+                "roof_id": roof_id,
+                "z_min": float(min(p0[2], p1[2], p2[2])),
+                "z_max": float(max(p0[2], p1[2], p2[2])),
+            })
+    return tris_out
+
+
+def project_sloped_roof_beams_to_facets(
+    all_beams: list[dict],
+    all_slabs: list[dict],
+) -> int:
+    """
+    将标注为 `provenance.is_sloped_roof_beam=True` 的屋面折梁/斜梁按重合的 `IfcRoof` 坡面三角网
+    切分并投影为单一闭合水密 3D 三角网格（`geometry_type="triangulated_mesh"`）：
+    - 在屋脊/屋谷坡向突变线处自动折转，顶面严格贴合各坡面方程 Z(x, y)，底面竖直下移 `beam_h_mm`；
+    - 通过全局共线顶点细分消除 T-junction，焊接 3D 共享顶点并剔除相邻子棱柱的内部贴合面，
+      保证输出为单一无边界边、定向一致且正有符号体积的水密闭合流形；
+    - 若梁与屋面无有效重叠（面积比 < 15%）或网格构建/校验失败，原样保留不产出破损网格。
+    返回成功投影替换的梁数量。
+    """
+    roof_tris = _extract_roof_top_triangles(all_slabs)
+    if not roof_tris or not all_beams:
+        return 0
+    roof_z_min = min(t["z_min"] for t in roof_tris)
+    roof_z_max = max(t["z_max"] for t in roof_tris)
+    roof_span_z = max(0.0, roof_z_max - roof_z_min)
+    tri_tree = STRtree([t["poly"] for t in roof_tris])
+    projected = 0
+
+    for beam in all_beams:
+        prov = beam.get("provenance")
+        if not isinstance(prov, dict) or not prov.get("is_sloped_roof_beam"):
+            continue
+        if beam.get("geometry_type", "vertical_extrusion") != "vertical_extrusion":
+            continue
+        prof = beam.get("profile_mm") or []
+        if len(prof) < 3:
+            continue
+        zb_raw = beam.get("z_bottom_mm")
+        zt_raw = beam.get("z_top_mm")
+        # Z 接近度硬守卫：严禁误标的下层平梁被 2D 重叠投影到坡屋面上
+        if zt_raw is not None:
+            zt_f = float(zt_raw)
+            sid_b = str(beam.get("storey_id") or "")
+            z_tol = max(2000.0, roof_span_z + 1500.0) if sid_b in ("ATTIC", "RF") else 1500.0
+            if zt_f < roof_z_min - z_tol or zt_f > roof_z_max + z_tol:
+                beam.setdefault("warnings", []).append("sloped_roof_projection_skipped_z_mismatch")
+                continue
+        beam_h = float(beam.get("height_mm") or (float(zt_raw) - float(zb_raw) if (zb_raw is not None and zt_raw is not None) else 0.0))
+        if beam_h < 50.0:
+            continue
+
+        try:
+            bpoly = Polygon(prof)
+            if not bpoly.is_valid:
+                bpoly = bpoly.buffer(0)
+            if bpoly.geom_type != "Polygon" or bpoly.is_empty or bpoly.area < 1000.0:
+                continue
+        except Exception:
+            continue
+
+        # 1. 与屋面顶面三角片求无重叠子分区（按覆盖面积分配，防止共面重叠双计）
+        pieces: list[tuple[Polygon, tuple[float, float, float], str]] = []
+        used_roof_ids: set[str] = set()
+        covered = Polygon()
+        for ti_raw in tri_tree.query(bpoly):
+            ti = int(ti_raw)
+            tr = roof_tris[ti]
+            if not bpoly.intersects(tr["poly"]):
+                continue
+            inter = bpoly.intersection(tr["poly"])
+            if not covered.is_empty:
+                inter = inter.difference(covered)
+            for sub in _iter_geom_components(inter):
+                if sub.geom_type != "Polygon" or sub.is_empty or sub.area < 200.0:
+                    continue
+                if not sub.is_valid:
+                    sub = sub.buffer(0)
+                for s2 in _iter_geom_components(sub):
+                    if s2.geom_type == "Polygon" and s2.area >= 200.0:
+                        pieces.append((s2, tr["plane"], tr["roof_id"]))
+                        if tr["roof_id"]:
+                            used_roof_ids.add(tr["roof_id"])
+                        covered = s2 if covered.is_empty else covered.union(s2)
+
+        if not pieces or covered.is_empty or (covered.area / bpoly.area) < 0.15:
+            continue
+
+        # 挑出屋面外的悬挑短段：按最近屋面三角片高程水平延续，避免截断梁长
+        if (covered.area / bpoly.area) < 0.99:
+            rem = bpoly.difference(covered)
+            for sub in _iter_geom_components(rem):
+                if sub.geom_type != "Polygon" or sub.is_empty or sub.area < 200.0:
+                    continue
+                c_pt = sub.centroid
+                nearest_idx = min(
+                    (int(idx) for idx in tri_tree.query(sub.buffer(3000.0))),
+                    key=lambda idx: roof_tris[idx]["poly"].distance(c_pt),
+                    default=None,
+                )
+                if nearest_idx is not None:
+                    ntr = roof_tris[nearest_idx]
+                    if ntr["poly"].distance(c_pt) <= 2500.0:
+                        # 外伸悬挑段取边界最近点 Z 做水平延伸，避免斜平面外推骤降或骤升
+                        np_xy = ntr["poly"].exterior.interpolate(ntr["poly"].exterior.project(c_pt))
+                        a_c, b_c, c_c = ntr["plane"]
+                        z_const = a_c * float(np_xy.x) + b_c * float(np_xy.y) + c_c
+                        pieces.append((sub, (0.0, 0.0, z_const), ntr["roof_id"]))
+                        if ntr["roof_id"]:
+                            used_roof_ids.add(ntr["roof_id"])
+
+        # 2. 提取子多边形 2D 外环并执行全局共线顶点细分（彻底消除 T-junction）
+        raw_rings: list[tuple[list[tuple[float, float]], tuple[float, float, float]]] = []
+        global_pts: list[tuple[float, float]] = []
+        seen_2d: set[tuple[int, int]] = set()
+        for pg, plane, _rid in pieces:
+            coords = [(float(x), float(y)) for x, y in list(pg.exterior.coords)[:-1]]
+            dedup_c: list[tuple[float, float]] = []
+            for px, py in coords:
+                if not dedup_c or math.hypot(px - dedup_c[-1][0], py - dedup_c[-1][1]) > 0.5:
+                    dedup_c.append((px, py))
+            if len(dedup_c) >= 2 and math.hypot(dedup_c[0][0] - dedup_c[-1][0], dedup_c[0][1] - dedup_c[-1][1]) <= 0.5:
+                dedup_c.pop()
+            if len(dedup_c) < 3:
+                continue
+            ccw = _ensure_ccw_ring_2d(dedup_c)
+            raw_rings.append((ccw, plane))
+            for px, py in ccw:
+                key = (int(round(px * 2.0)), int(round(py * 2.0)))
+                if key not in seen_2d:
+                    seen_2d.add(key)
+                    global_pts.append((px, py))
+
+        if not raw_rings:
+            continue
+
+        # 3. 逐子棱柱构面、焊接 3D 顶点，并抵消相邻子棱柱间的反向内侧墙面
+        vert_map: dict[tuple[int, int, int], int] = {}
+        verts_mm: list[list[float]] = []
+
+        def _get_vid(x: float, y: float, z: float) -> int:
+            # 0.2 mm 量化容差焊接屋脊/屋谷共享顶点
+            key = (int(round(x * 5.0)), int(round(y * 5.0)), int(round(z * 5.0)))
+            vid = vert_map.get(key)
+            if vid is None:
+                vid = len(verts_mm)
+                vert_map[key] = vid
+                verts_mm.append([round(x, 2), round(y, 2), round(z, 2)])
+            return vid
+
+        directed_tris: list[tuple[int, int, int]] = []
+        tri_ok = True
+        for ring, (a_c, b_c, c_c) in raw_rings:
+            sub_ring: list[tuple[float, float]] = []
+            rn = len(ring)
+            for idx_e in range(rn):
+                pa = ring[idx_e]
+                pb = ring[(idx_e + 1) % rn]
+                sub_ring.append(pa)
+                splits: list[tuple[float, tuple[float, float]]] = []
+                for gp in global_pts:
+                    if math.hypot(gp[0] - pa[0], gp[1] - pa[1]) <= 0.5 or math.hypot(gp[0] - pb[0], gp[1] - pb[1]) <= 0.5:
+                        continue
+                    t_pos = _point_on_seg_2d(gp[0], gp[1], pa[0], pa[1], pb[0], pb[1], tol=0.5)
+                    if t_pos is not None:
+                        splits.append((t_pos, gp))
+                if splits:
+                    splits.sort(key=lambda it: it[0])
+                    for _, gp in splits:
+                        if math.hypot(gp[0] - sub_ring[-1][0], gp[1] - sub_ring[-1][1]) > 0.5:
+                            sub_ring.append(gp)
+
+            top_vids = [_get_vid(x, y, a_c * x + b_c * y + c_c) for x, y in sub_ring]
+            bot_vids = [_get_vid(x, y, a_c * x + b_c * y + c_c - beam_h) for x, y in sub_ring]
+            ear_tris = _ear_clip_ccw_allowing_collinear(sub_ring)
+            if not ear_tris:
+                tri_ok = False
+                break
+            for ia, ib, ic in ear_tris:
+                va, vb, vc = top_vids[ia], top_vids[ib], top_vids[ic]
+                if len({va, vb, vc}) == 3:
+                    directed_tris.append((va, vb, vc))
+                ba, bb, bc = bot_vids[ia], bot_vids[ic], bot_vids[ib]
+                if len({ba, bb, bc}) == 3:
+                    directed_tris.append((ba, bb, bc))
+            sn = len(sub_ring)
+            for idx_e in range(sn):
+                nxt = (idx_e + 1) % sn
+                t0, t1 = top_vids[idx_e], top_vids[nxt]
+                b0, b1 = bot_vids[idx_e], bot_vids[nxt]
+                # 按顶点索引大小固定对角线剖分，保证相邻子棱柱共享内墙三角片完全成对反向抵消
+                if t0 < t1:
+                    side_pair = ((t0, b0, b1), (t0, b1, t1))
+                else:
+                    side_pair = ((t0, b0, t1), (t1, b0, b1))
+                for st in side_pair:
+                    if len({st[0], st[1], st[2]}) == 3:
+                        directed_tris.append(st)
+
+        if not tri_ok or not directed_tris:
+            continue
+
+        # 抵消成对反向三角形（相邻子棱柱在屋脊/屋谷处的内部零厚度隔墙）
+        face_bag: dict[tuple[int, int, int], int] = {}
+        for tri in directed_tris:
+            # 规范循环移位以保留有向绕序
+            m_pos = min(range(3), key=lambda k: tri[k])
+            canon = (tri[m_pos], tri[(m_pos + 1) % 3], tri[(m_pos + 2) % 3])
+            rev = (canon[0], canon[2], canon[1])
+            if face_bag.get(rev, 0) > 0:
+                face_bag[rev] -= 1
+                if face_bag[rev] == 0:
+                    del face_bag[rev]
+            else:
+                face_bag[canon] = face_bag.get(canon, 0) + 1
+
+        final_faces_raw = [list(tri) for tri, cnt in face_bag.items() for _ in range(cnt)]
+        # 紧致化未使用顶点索引
+        used_vids = sorted({vi for fc in final_faces_raw for vi in fc})
+        remap = {old: new for new, old in enumerate(used_vids)}
+        compact_verts = [verts_mm[old] for old in used_vids]
+        compact_faces = [[remap[a], remap[b], remap[c]] for a, b, c in final_faces_raw]
+
+        ok, oriented_faces, _vol = _verify_and_orient_closed_mesh(compact_verts, compact_faces)
+        if not ok:
+            beam.setdefault("warnings", []).append("sloped_projection_skipped:non_manifold")
+            continue
+
+        zs = [v[2] for v in compact_verts]
+        beam["geometry_type"] = "triangulated_mesh"
+        beam["vertices_mm"] = compact_verts
+        beam["faces"] = oriented_faces
+        beam["z_bottom_mm"] = round(min(zs), 2)
+        beam["z_top_mm"] = round(max(zs), 2)
+        prov["sloped_projected_to_roof"] = True
+        prov["sloped_facet_count"] = len(raw_rings)
+        if used_roof_ids:
+            prov["roof_host_ids"] = sorted(used_roof_ids)
+        projected += 1
+
+    return projected
+
+
+def apply_scoped_beam_soffit_override(
+    beams: list[dict],
+    *,
+    beam_id: str,
+    beam_soffit_mm: float,
+    source_ref: str = "revision_override",
+    min_height_mm: float = 150.0,
+    max_height_mm: float = 3000.0,
+) -> tuple[bool, str | None]:
+    """
+    严格按单个 `beam_id` 覆写梁底标高（绝对禁止沿梁链传播到相邻跨段）。
+    校验 `z_top_mm - beam_soffit_mm` 落在 `[min_height_mm, max_height_mm]` 内且为有限数值，
+    仅更新该梁的 `z_bottom_mm`、`height_mm`（若含 `section_h_mm` 同步更新）与
+    `provenance["revision_soffit_override"]`。
+    """
+    target_id = str(beam_id or "").strip()
+    if not target_id:
+        return (False, "missing_beam_id")
+    if isinstance(beam_soffit_mm, bool) or not isinstance(beam_soffit_mm, (int, float)):
+        return (False, "invalid_beam_soffit_mm")
+    soffit = float(beam_soffit_mm)
+    if not math.isfinite(soffit):
+        return (False, "non_finite_beam_soffit_mm")
+    min_h = float(min_height_mm)
+    max_h = float(max_height_mm)
+    if not (math.isfinite(min_h) and math.isfinite(max_h) and 0.0 < min_h <= max_h):
+        return (False, "invalid_beam_height_bounds")
+
+    matches = [
+        b for b in (beams or [])
+        if isinstance(b, dict)
+        and str(b.get("element_id") or "").strip() == target_id
+        and (not b.get("category") or str(b.get("category")).lower() == "beam")
+    ]
+    if not matches:
+        return (False, f"beam_not_found:{target_id}")
+    if len(matches) > 1:
+        return (False, f"duplicate_beam_id:{target_id}")
+
+    beam = matches[0]
+    if str(beam.get("geometry_type") or "").strip().lower() == "triangulated_mesh":
+        return (False, "unsupported_triangulated_mesh")
+    raw_z_top = beam.get("z_top_mm")
+    if isinstance(raw_z_top, bool) or not isinstance(raw_z_top, (int, float)):
+        return (False, f"missing_beam_z_top_mm:{target_id}")
+    z_top = float(raw_z_top)
+    if not math.isfinite(z_top):
+        return (False, f"non_finite_beam_z_top_mm:{target_id}")
+
+    new_height = z_top - soffit
+    if new_height < min_h or new_height > max_h:
+        return (
+            False,
+            f"beam_height_out_of_range:{target_id}:{new_height:.2f}mm not in [{min_h:.2f}, {max_h:.2f}]",
+        )
+
+    old_zb = beam.get("z_bottom_mm")
+    old_h = beam.get("height_mm")
+    beam["z_bottom_mm"] = round(soffit, 2)
+    beam["height_mm"] = round(new_height, 2)
+    if "section_h_mm" in beam:
+        beam["section_h_mm"] = round(new_height, 2)
+    prov = beam.setdefault("provenance", {})
+    if not isinstance(prov, dict):
+        prov = {}
+        beam["provenance"] = prov
+    prov["revision_soffit_override"] = {
+        "source_ref": str(source_ref or "revision_override"),
+        "previous_z_bottom_mm": old_zb,
+        "previous_height_mm": old_h,
+        "z_bottom_mm": round(soffit, 2),
+        "height_mm": round(new_height, 2),
+    }
+    return (True, None)

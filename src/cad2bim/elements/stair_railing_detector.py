@@ -57,8 +57,21 @@ _INLINE_LANDING_ELEV_RE = re.compile(
 )
 _NON_STAIR_ELEV_KWS = (
     "窗", "门", "过梁", "女儿墙", "屋顶", "屋面", "室外", "地坪", "檐口", "顶标高", "梁底", "底标高",
+    "吊顶", "天花", "压顶", "门顶", "洞顶", "窗台",
 )
 _LANDING_ELEV_KWS = ("平台", "休息", "梯", "LANDING", "STAIR")
+_STAIR_RISE_DIM_RE = re.compile(
+    r"(\d+(?:\.\d+)?)\s*[xX×\*]\s*(\d{1,2})\s*=\s*(\d{3,4}(?:\.\d+)?)"
+)
+_GUARD_KWS = ("护窗栏杆", "护窗", "不锈钢护栏", "窗台不足900", "窗台净高低于900", "临空护栏")
+_GUARD_SILL_900_RE = re.compile(r"窗台[^0-9]{0,8}900|不足\s*900|低于\s*900|小于\s*900")
+_GUARD_GENERAL_NOTE_KWS = (
+    "做法表", "节点大样", "护窗栏杆做法", "大于", "不应低于", "应采用",
+    "均设护窗", "加设护窗", "增设护窗", "规范", "GB", "详参", "详见", "参见",
+)
+_GUARD_LEAD_FRAG_PREFIXES = ("的", "、", "，", "。", "；", "：", ",", ".", ";", ":", "）", ")")
+_NUMBERED_NOTE_RE = re.compile(r"^\s*\d+\s*[\.、．]")
+_ATRIUM_GUARD_KWS = ("中庭", "挑空", "采光井", "天井")
 
 
 def _merge_handles(*handle_lists) -> list[str]:
@@ -433,12 +446,12 @@ def _iter_section_and_note_texts(doc_arch, *, max_depth: int = 3) -> list[tuple[
     def _is_interesting_text(txt: str, layer: str) -> bool:
         if not txt:
             return False
-        if any(k in txt for k in ("剖面", "楼梯", "平台", "梯段", "护窗", "栏杆", "扶手", "护栏")):
+        if any(k in txt for k in ("剖面", "楼梯", "电梯", "平台", "梯段", "护窗", "栏杆", "扶手", "护栏", "吊顶", "天花")):
             return True
-        if _SEC_ELEV_MARK_RE.match(txt) or _INLINE_LANDING_ELEV_RE.search(txt):
+        if _SEC_ELEV_MARK_RE.match(txt) or _INLINE_LANDING_ELEV_RE.search(txt) or _STAIR_RISE_DIM_RE.search(txt):
             return True
         lu = decode_layer_name(layer).upper()
-        return any(k in lu for k in ("ELEV", "LEVL", "STAIR", "STRS", "RAIL"))
+        return any(k in lu for k in ("ELEV", "LEVL", "STAIR", "STRS", "RAIL", "DIM"))
 
     def _blk_has_interesting(blk_name: str, depth: int, active: set[str]) -> bool:
         if blk_name in blk_cache:
@@ -590,24 +603,49 @@ def extract_stair_landing_elevations_from_sections(
     if not intervals:
         return {}
 
-    # 2. 收集文字、剖面锚点、楼梯锚点与标高候选
+    # 2. 收集文字、剖面锚点、楼梯锚点、吊顶噪声锚点、标高候选与踢步尺寸标注
     all_texts = _iter_section_and_note_texts(doc_arch, max_depth=3)
-    section_anchors: list[tuple[float, float, str]] = []
+    section_anchors: list[tuple[float, float, str, bool, bool]] = []  # (x, y, txt, is_stair_sec, is_elev_only_sec)
     stair_anchors: list[tuple[float, float, str]] = []
+    ceiling_anchors: list[tuple[float, float]] = []
     elev_marks: list[dict] = []
+    rise_dim_marks: list[dict] = []
 
     for px, py, txt, ly in all_texts:
         t_clean = txt.strip()
         tu = t_clean.upper()
-        if len(t_clean) <= 30 and ("剖面" in t_clean or "SECTION" in tu) and not any(
-            sk in t_clean for sk in ("见", "详参", "详见", "施工图")
-        ):
-            section_anchors.append((px, py, t_clean))
-        if len(t_clean) <= 40 and (
+        if any(ck in t_clean for ck in ("吊顶", "天花")) and len(t_clean) <= 30:
+            ceiling_anchors.append((px, py))
+        is_sec_title = (
+            len(t_clean) <= 30
+            and ("剖面" in t_clean or "SECTION" in tu)
+            and not any(sk in t_clean for sk in ("见", "详参", "详见", "施工图"))
+        )
+        if is_sec_title:
+            is_stair_sec = any(k in t_clean for k in ("楼梯", "楼、电梯", "楼电梯", "楼/电梯")) or ("STAIR" in tu)
+            is_elev_only_sec = ("电梯" in t_clean) and (not is_stair_sec)
+            section_anchors.append((px, py, t_clean, is_stair_sec, is_elev_only_sec))
+        elif len(t_clean) <= 40 and (
             any(k in t_clean for k in ("楼梯", "休息平台", "中间平台", "梯段"))
             or any(k in tu for k in ("STAIR", "LANDING"))
         ):
             stair_anchors.append((px, py, t_clean))
+
+        # 解析楼梯剖面踢步汇总标注（如 `150X17=2550` / `164.5X15=2468`，排除踏步宽 `280X16=4480`）
+        m_rise = _STAIR_RISE_DIM_RE.search(t_clean)
+        if m_rise:
+            try:
+                riser_mm = float(m_rise.group(1))
+                cnt = int(m_rise.group(2))
+                tot_mm = float(m_rise.group(3))
+            except ValueError:
+                riser_mm, cnt, tot_mm = 0.0, 0, 0.0
+            if (
+                120.0 <= riser_mm <= 210.0
+                and 4 <= cnt <= 24
+                and abs(riser_mm * cnt - tot_mm) <= max(15.0, 0.008 * tot_mm)
+            ):
+                rise_dim_marks.append({"x": px, "y": py, "total_mm": tot_mm, "txt": t_clean})
 
         # 解析行内平台标高（如 `休息平台 +1.800`）
         m_in = _INLINE_LANDING_ELEV_RE.search(t_clean)
@@ -643,7 +681,7 @@ def extract_stair_landing_elevations_from_sections(
         if len(dec_part) < 2 and not (is_elev_layer or has_sign):
             continue
         is_explicit_landing = any(k in tag.upper() or k in tag for k in _LANDING_ELEV_KWS)
-        # 剔除显式非楼梯标高（如窗台/门/女儿墙/室外地坪），除非明确带平台/楼梯字样
+        # 剔除显式非楼梯标高（如窗台/门/女儿墙/室外地坪/吊顶），除非明确带平台/楼梯字样
         if not is_explicit_landing and any(nk in tag or nk in t_clean for nk in _NON_STAIR_ELEV_KWS):
             continue
         elev_marks.append({
@@ -653,7 +691,17 @@ def extract_stair_landing_elevations_from_sections(
             "has_sign_or_3dec": bool(has_sign or len(dec_part) == 3 or is_elev_layer),
         })
 
-    if not elev_marks:
+    # 剔除同行近邻“吊顶/天花”文字的非显式标高噪声（|dy|<=250mm 严格同行，避免误伤上方/下方楼梯平台标高）
+    if ceiling_anchors and elev_marks:
+        elev_marks = [
+            m for m in elev_marks
+            if m["is_explicit_landing"] or not any(
+                abs(m["x"] - cx) <= 2500.0 and abs(m["y"] - cy) <= 250.0
+                for cx, cy in ceiling_anchors
+            )
+        ]
+
+    if not elev_marks and not rise_dim_marks:
         return {}
 
     # 3. 逐楼层筛选中间平台标高
@@ -662,9 +710,21 @@ def extract_stair_landing_elevations_from_sections(
         h = z_hi - z_lo
         cand_scores: list[tuple[float, int]] = []  # (z_mm, priority_weight)
 
-        # 预收集各个剖面图区域内的主楼层标高 Y 坐标（用于验证剖面标高列有效性及 Y 单调性）
-        sec_regions: list[tuple[float, float, list[float], list[float], bool]] = []
-        for sx, sy, stxt in section_anchors:
+        # 将非标题楼梯锚点绑定至 X 向最近的剖面图，防止相邻楼梯剖面的关键词污染通用剖面权重
+        sec_has_stair_label: set[int] = set()
+        for ax, ay, _ in stair_anchors:
+            near_secs = [
+                (abs(ax - sx), s_i)
+                for s_i, (sx, sy, _stxt, _is_st, _is_el) in enumerate(section_anchors)
+                if abs(ax - sx) <= 25000.0 and -10000.0 <= (ay - sy) <= 45000.0
+            ]
+            if near_secs:
+                near_secs.sort(key=lambda item: item[0])
+                sec_has_stair_label.add(near_secs[0][1])
+
+        # 预收集各个剖面图区域内的主楼层标高 Y 坐标（区分楼梯专有剖面与电梯井剖面）
+        sec_regions: list[tuple[float, float, list[float], list[float], bool, bool]] = []
+        for s_i, (sx, sy, stxt, is_stair_sec, is_elev_only_sec) in enumerate(section_anchors):
             lo_ys = [
                 m["y"] for m in elev_marks
                 if abs(m["x"] - sx) <= 40000.0 and -15000.0 <= (m["y"] - sy) <= 50000.0
@@ -675,12 +735,10 @@ def extract_stair_landing_elevations_from_sections(
                 if abs(m["x"] - sx) <= 40000.0 and -15000.0 <= (m["y"] - sy) <= 50000.0
                 and abs(m["z_mm"] - z_hi) <= 100.0
             ]
-            has_stair_kw = ("楼梯" in stxt) or any(
-                abs(ax - sx) <= 25000.0 and -10000.0 <= (ay - sy) <= 45000.0
-                for ax, ay, _ in stair_anchors
-            )
-            sec_regions.append((sx, sy, lo_ys, hi_ys, has_stair_kw))
+            has_stair_kw = is_stair_sec or ((not is_elev_only_sec) and (s_i in sec_has_stair_label))
+            sec_regions.append((sx, sy, lo_ys, hi_ys, has_stair_kw, is_elev_only_sec))
 
+        explicit_sec_indices: set[int] = set()
         for m in elev_marks:
             zc = m["z_mm"]
             if not (z_lo + 400.0 < zc < z_hi - 400.0):
@@ -695,25 +753,37 @@ def extract_stair_landing_elevations_from_sections(
             if m["is_explicit_landing"] and 0.15 <= frac <= 0.85:
                 weight = max(weight, 5)
 
-            # 条件 2：位于剖面图区域且处于半层高带 (0.25..0.75)
+            # 条件 2：绑定至 X 向最近的剖面图锚点，区分楼梯专有剖面（6）> 通用剖面（3）> 纯电梯剖面（1）
             if 0.25 <= frac <= 0.75:
-                for sx, sy, lo_ys, hi_ys, has_stair_kw in sec_regions:
-                    if not (abs(m["x"] - sx) <= 40000.0 and -15000.0 <= (m["y"] - sy) <= 50000.0):
+                nearest_candidates: list[tuple[float, int, float, float, list[float], list[float], bool, bool]] = []
+                for sec_idx, (sx, sy, lo_ys, hi_ys, has_stair_kw, is_elev_only_sec) in enumerate(sec_regions):
+                    dx = abs(m["x"] - sx)
+                    if not (dx <= 40000.0 and -15000.0 <= (m["y"] - sy) <= 50000.0):
                         continue
                     if not (lo_ys or hi_ys or has_stair_kw):
                         continue
-                    # 若上下主楼层标高均在同剖面内，核验候选 Y 位于两层之间（允许 350 mm 标注避让）
+                    nearest_candidates.append((dx, sec_idx, sx, sy, lo_ys, hi_ys, has_stair_kw, is_elev_only_sec))
+                if nearest_candidates:
+                    nearest_candidates.sort(key=lambda item: item[0])
+                    _, sec_idx, sx, sy, lo_ys, hi_ys, has_stair_kw, is_elev_only_sec = nearest_candidates[0]
                     if lo_ys and hi_ys:
                         y_lo_min = min(lo_ys)
                         y_hi_max = max(hi_ys)
                         if y_hi_max > y_lo_min + 200.0:
-                            if not (y_lo_min - 350.0 <= m["y"] <= y_hi_max + 350.0):
-                                continue
-                            weight = max(weight, 4 if has_stair_kw else 3)
+                            if y_lo_min - 350.0 <= m["y"] <= y_hi_max + 350.0:
+                                if is_elev_only_sec:
+                                    weight = max(weight, 1)
+                                else:
+                                    weight = max(weight, 6 if has_stair_kw else 3)
+                                    explicit_sec_indices.add(sec_idx)
                         else:
-                            weight = max(weight, 2)
+                            weight = max(weight, 1 if is_elev_only_sec else 2)
                     elif has_stair_kw or m["has_sign_or_3dec"]:
-                        weight = max(weight, 3 if has_stair_kw else 2)
+                        if is_elev_only_sec:
+                            weight = max(weight, 1)
+                        else:
+                            weight = max(weight, 5 if has_stair_kw else 2)
+                            explicit_sec_indices.add(sec_idx)
 
             # 条件 3：楼梯大样/平面楼梯关键词近邻（<= 5000 mm）+ 半层高带
             if weight == 0 and 0.25 <= frac <= 0.75 and m["has_sign_or_3dec"]:
@@ -723,10 +793,82 @@ def extract_stair_landing_elevations_from_sections(
             if weight > 0:
                 cand_scores.append((zc, weight))
 
+        # 条件 4：仅在同剖面区域缺失显式中间平台标高时，按最近剖面锚点采信楼梯剖面踢步汇总标注
+        # （配对上下跑 `d1 + d2 ≈ h` 或按剖面内 Y 位置区分下跑 z_lo+d 与上跑 z_hi-d，避免产生幻象平台标高）
+        rise_by_sec: dict[int, list[dict]] = defaultdict(list)
+        for rd in rise_dim_marks:
+            frac = rd["total_mm"] / h
+            if not (0.25 <= frac <= 0.75):
+                continue
+            nearest_rd_secs: list[tuple[float, int]] = []
+            for sec_idx, (sx, sy, lo_ys, hi_ys, _has_stair_kw, _is_elev_only_sec) in enumerate(sec_regions):
+                dx = abs(rd["x"] - sx)
+                if not (dx <= 20000.0 and -10000.0 <= (rd["y"] - sy) <= 45000.0):
+                    continue
+                if not (lo_ys and hi_ys):
+                    continue
+                y_lo_min = min(lo_ys)
+                y_hi_max = max(hi_ys)
+                if y_hi_max > y_lo_min + 200.0 and (y_lo_min - 350.0 <= rd["y"] <= y_hi_max + 350.0):
+                    nearest_rd_secs.append((dx, sec_idx))
+            if not nearest_rd_secs:
+                continue
+            nearest_rd_secs.sort(key=lambda item: item[0])
+            pick_idx = nearest_rd_secs[0][1]
+            _, _, _, _, _, pick_elev_only = sec_regions[pick_idx]
+            if pick_elev_only or pick_idx in explicit_sec_indices:
+                continue
+            rise_by_sec[pick_idx].append(rd)
+
+        for sec_idx, sec_rds in rise_by_sec.items():
+            _, _, lo_ys, hi_ys, has_stair_kw, _ = sec_regions[sec_idx]
+            y_lo_min = min(lo_ys)
+            y_hi_max = max(hi_ys)
+            y_span = max(1.0, y_hi_max - y_lo_min)
+            rw = 4 if has_stair_kw else 3
+
+            # 优先贪心匹配同列上下跑踢步标注对（d_lower + d_upper ≈ h），输出一致平台标高
+            sum_tol = max(30.0, 0.02 * h)
+            pair_cands: list[tuple[float, float, int, int]] = []
+            for i in range(len(sec_rds)):
+                for j in range(i + 1, len(sec_rds)):
+                    a, b = sec_rds[i], sec_rds[j]
+                    if abs(a["y"] - b["y"]) < 200.0:
+                        continue
+                    dx_pair = abs(a["x"] - b["x"])
+                    if dx_pair > 4000.0:
+                        continue
+                    sum_err = abs((a["total_mm"] + b["total_mm"]) - h)
+                    if sum_err <= sum_tol:
+                        lo_i, hi_i = (i, j) if a["y"] < b["y"] else (j, i)
+                        pair_cands.append((sum_err, dx_pair, lo_i, hi_i))
+            pair_cands.sort(key=lambda t: (t[0], t[1]))
+            paired_indices: set[int] = set()
+            for _, _, lo_i, hi_i in pair_cands:
+                if lo_i in paired_indices or hi_i in paired_indices:
+                    continue
+                paired_indices.add(lo_i)
+                paired_indices.add(hi_i)
+                zc = round(0.5 * ((z_lo + sec_rds[lo_i]["total_mm"]) + (z_hi - sec_rds[hi_i]["total_mm"])), 1)
+                if (z_lo + 400.0 < zc < z_hi - 400.0) and not any(abs(zc - mz) <= 150.0 for mz in main_elevs_mm):
+                    cand_scores.append((zc, rw))
+
+            for idx_rd, rd in enumerate(sec_rds):
+                if idx_rd in paired_indices:
+                    continue
+                y_frac = (rd["y"] - y_lo_min) / y_span
+                # 上半区单条踢步标注视为上跑（z_hi - d），避免误作下跑生成幻象标高
+                zc = round((z_hi - rd["total_mm"]) if y_frac > 0.55 else (z_lo + rd["total_mm"]), 1)
+                if not (z_lo + 400.0 < zc < z_hi - 400.0):
+                    continue
+                if any(abs(zc - mz) <= 150.0 for mz in main_elevs_mm):
+                    continue
+                cand_scores.append((zc, rw))
+
         if not cand_scores:
             continue
 
-        # 按 ±20 mm 容差聚类投票，优先保留高权重/高频的真实平台标高
+        # 按 ±20 mm 容差聚类投票，优先保留高权重（楼梯专有剖面）与高频的真实平台标高
         cand_scores.sort(key=lambda t: t[0])
         clusters: list[list[tuple[float, int]]] = []
         for zc, w in cand_scores:
@@ -735,15 +877,23 @@ def extract_stair_landing_elevations_from_sections(
             else:
                 clusters[-1].append((zc, w))
 
-        # 汇总每簇加权均值与总权重
-        ranked: list[tuple[int, float]] = []
+        # 汇总每簇最高权重、总权重与加权均值
+        ranked: list[tuple[int, int, float]] = []
         for cl in clusters:
+            max_w = max(w for _, w in cl)
             tot_w = sum(w for _, w in cl)
             mean_z = round(sum(z * w for z, w in cl) / tot_w, 1)
-            ranked.append((tot_w, mean_z))
-        ranked.sort(key=lambda t: (-t[0], abs(t[1] - (z_lo + 0.5 * h))))
+            ranked.append((max_w, tot_w, mean_z))
+        best_max_w = max(mw for mw, _, _ in ranked)
+        if best_max_w >= 5:
+            # 存在楼梯专有剖面/显式平台高权重证据时，仅保留最高权重层，避免通用剖面靠中点距离反超
+            ranked = [item for item in ranked if item[0] == best_max_w]
+        elif best_max_w >= 3:
+            # 若存在楼梯/通用剖面证据（max_w >= 3），剔除纯电梯剖面低权噪声（max_w <= 1）
+            ranked = [item for item in ranked if item[0] > 1]
+        ranked.sort(key=lambda t: (-t[0], -t[1], abs(t[2] - (z_lo + 0.5 * h))))
         # 最多保留前 4 个互异候选并按标高升序输出
-        top_zs = sorted(z for _, z in ranked[:4])
+        top_zs = sorted(z for _, _, z in ranked[:4])
         if top_zs:
             result[sid] = top_zs
 
@@ -1159,7 +1309,189 @@ def _detect_flights_from_steps(segs: list[dict]) -> list[dict]:
                     break
         if not dup:
             kept.append(fl)
-    return kept
+    return _recover_short_turn_flights(segs, kept)
+
+
+def _recover_short_turn_flights(segs: list[dict], main_flights: list[dict]) -> list[dict]:
+    """
+    三跑/折返转角短梯段补检（零误报门禁）：
+    当已检出两段平行主梯段组成双跑骨架时，仅在两主跑端部的休息平台转角走廊内，
+    检索与主跑正交（<=8°）、包含 3..4 条等距踏步线（2..3 踏，踏距 200..340 mm、
+    总长 450..1150 mm、宽 750..2200 mm）且桥接两主跑宽度间隔的短转角梯段，
+    将误判为“双跑+超长平台”的真实三跑楼梯自动升格为完整三跑拓扑。
+    """
+    if len(main_flights) < 2 or len(segs) < 3:
+        return main_flights
+
+    # 查找所有平行成对的主梯段及其端部转角走廊
+    turn_corridors: list[tuple[Polygon, float, float, float, float]] = []  # (box_poly, main_ux, main_uy, main_u_lo, main_u_hi)
+    for i in range(len(main_flights)):
+        fa = main_flights[i]
+        for j in range(i + 1, len(main_flights)):
+            fb = main_flights[j]
+            if fa["poly"].distance(fb["poly"]) > 2500.0:
+                continue
+            dot = fa["ux"] * fb["ux"] + fa["uy"] * fb["uy"]
+            if abs(dot) < 0.96:
+                continue
+            # 统一投影到 fa 坐标系（u 沿踏步线，n 沿主跑上下方向）
+            ux, uy = float(fa["ux"]), float(fa["uy"])
+            nx, ny = float(fa["nx"]), float(fa["ny"])
+            fb_pts = list(fb["poly"].exterior.coords)
+            bu_vals = [px * ux + py * uy for px, py in fb_pts]
+            bn_vals = [px * nx + py * ny for px, py in fb_pts]
+            bu0, bu1 = min(bu_vals), max(bu_vals)
+            bn0, bn1 = min(bn_vals), max(bn_vals)
+            # 确认两跑并排错开（u 方向间隙 200..2200 mm），而非串联共线
+            u_gap = max(fa["u0"], bu0) - min(fa["u1"], bu1)
+            if not (150.0 <= u_gap <= 2200.0):
+                continue
+            u_lo = min(fa["u0"], bu0) - 200.0
+            u_hi = max(fa["u1"], bu1) + 200.0
+            n_lo = min(fa["n0"], bn0)
+            n_hi = max(fa["n1"], bn1)
+            depth = max(fa["width_mm"], fb["width_mm"]) + 600.0
+            for end_n0, end_n1 in ((n_hi - 150.0, n_hi + depth), (n_lo - depth, n_lo + 150.0)):
+                uc = 0.5 * (u_lo + u_hi)
+                nc = 0.5 * (end_n0 + end_n1)
+                c_prof = _rect_from_center(ux * uc + nx * nc, uy * uc + ny * nc, ux, uy, u_hi - u_lo, end_n1 - end_n0)
+                c_poly = Polygon(c_prof)
+                if c_poly.is_valid and c_poly.area > 0:
+                    turn_corridors.append((c_poly, ux, uy, min(fa["u1"], bu1), max(fa["u0"], bu0)))
+
+    if not turn_corridors:
+        return main_flights
+
+    by_ang: dict[int, list[dict]] = defaultdict(list)
+    for s in segs:
+        bucket = int(round(s["ang_deg"] / 2.0)) % 90
+        by_ang[bucket].append(s)
+
+    recovered: list[dict] = []
+    for bucket_segs in by_ang.values():
+        if len(bucket_segs) < 3:
+            continue
+        used = [False] * len(bucket_segs)
+        for i in range(len(bucket_segs)):
+            if used[i]:
+                continue
+            ref = bucket_segs[i]
+            group = [ref]
+            used[i] = True
+            for j in range(i + 1, len(bucket_segs)):
+                if used[j]:
+                    continue
+                cand = bucket_segs[j]
+                ov = min(ref["u1"], cand["u1"]) - max(ref["u0"], cand["u0"])
+                min_l = min(ref["len"], cand["len"])
+                if min_l > 0 and (ov / min_l) >= 0.75 and abs(cand["len"] - ref["len"]) <= 250.0:
+                    group.append(cand)
+                    used[j] = True
+            if len(group) < 3:
+                continue
+
+            group.sort(key=lambda g: g["n"])
+            dedup_g: list[dict] = [group[0]]
+            for g in group[1:]:
+                if abs(g["n"] - dedup_g[-1]["n"]) >= 80.0:
+                    dedup_g.append(g)
+
+            runs: list[list[dict]] = [[dedup_g[0]]]
+            for g in dedup_g[1:]:
+                gap = g["n"] - runs[-1][-1]["n"]
+                if 200.0 <= gap <= 340.0:
+                    runs[-1].append(g)
+                else:
+                    runs.append([g])
+
+            for run in runs:
+                if not (3 <= len(run) <= 4):
+                    continue
+                gaps = [run[k + 1]["n"] - run[k]["n"] for k in range(len(run) - 1)]
+                if max(gaps) - min(gaps) > 25.0:
+                    continue
+                ux = sum(g["ux"] for g in run) / len(run)
+                uy = sum(g["uy"] for g in run) / len(run)
+                ulen = math.hypot(ux, uy)
+                ux, uy = ux / ulen, uy / ulen
+                nx, ny = -uy, ux
+
+                u0 = float(sorted(g["u0"] for g in run)[len(run) // 2])
+                u1 = float(sorted(g["u1"] for g in run)[len(run) // 2])
+                n0 = run[0]["n"]
+                n1 = run[-1]["n"]
+                flight_w = u1 - u0
+                flight_len = n1 - n0
+                if not (750.0 <= flight_w <= 2200.0 and 450.0 <= flight_len <= 1150.0):
+                    continue
+
+                uc = 0.5 * (u0 + u1)
+                nc = 0.5 * (n0 + n1)
+                cx = ux * uc + nx * nc
+                cy = uy * uc + ny * nc
+                poly_pts = _rect_from_center(cx, cy, ux, uy, flight_w, flight_len)
+                poly = Polygon(poly_pts)
+                if not poly.is_valid or poly.area < 300_000.0:
+                    continue
+
+                # 严禁与任何既有主梯段重叠
+                if any(
+                    poly.intersects(mf["poly"])
+                    and poly.intersection(mf["poly"]).area / min(poly.area, mf["poly"].area) > 0.15
+                    for mf in main_flights
+                ):
+                    continue
+
+                # 必须严格落入平行主跑端部的正交转角走廊并桥接两跑间缝隙
+                matched_corridor = False
+                for c_poly, m_ux, m_uy, gap_u0, gap_u1 in turn_corridors:
+                    if abs(ux * m_ux + uy * m_uy) > 0.15:
+                        continue
+                    if not poly.intersects(c_poly) or (poly.intersection(c_poly).area / poly.area) < 0.70:
+                        continue
+                    # 校验短跑沿主跑 u 方向（即短跑自身 n 方向）覆盖两主跑间隔
+                    p_us = [px * m_ux + py * m_uy for px, py in poly_pts]
+                    p_u0, p_u1 = min(p_us), max(p_us)
+                    ov_gap = min(p_u1, gap_u1) - max(p_u0, gap_u0)
+                    if ov_gap >= 0.45 * max(1.0, gap_u1 - gap_u0):
+                        matched_corridor = True
+                        break
+                if not matched_corridor:
+                    continue
+
+                run_handles = _merge_handles([g.get("handle") for g in run])[:12]
+                run_insert_path: list[str] = []
+                for g in run:
+                    if g.get("insert_path"):
+                        run_insert_path = list(g["insert_path"])
+                        break
+                recovered.append({
+                    "ux": ux, "uy": uy, "nx": nx, "ny": ny,
+                    "u0": u0, "u1": u1, "n0": n0, "n1": n1,
+                    "uc": uc, "nc": nc,
+                    "width_mm": flight_w,
+                    "length_mm": flight_len,
+                    "tread_mm": float(sorted(gaps)[len(gaps) // 2]),
+                    "step_count": len(run) - 1,
+                    "is_short_turn": True,
+                    "profile_mm": poly_pts,
+                    "poly": poly,
+                    "handles": run_handles,
+                    "insert_path": run_insert_path,
+                })
+
+    if not recovered:
+        return main_flights
+
+    out = list(main_flights)
+    for rfl in recovered:
+        if not any(
+            rfl["poly"].intersects(ef["poly"])
+            and rfl["poly"].intersection(ef["poly"]).area / min(rfl["poly"].area, ef["poly"].area) > 0.35
+            for ef in out
+        ):
+            out.append(rfl)
+    return out
 
 
 def _dedupe_group_flights(grp: list[dict]) -> list[dict]:
@@ -1268,37 +1600,44 @@ def _resolve_landing_elevations(
             return [min(valid_sec, key=lambda z: abs(z - mid_default))]
         return [round(zb + total_h * 0.5, 2)]
 
-    # >= 3 跑：先按踏步数（若合理）或等分构造理想目标标高
+    # >= 3 跑：按踢面数（N 个踏面对应 N+1 个踢面）构造等踢高目标标高，避免短转角跑踢步过矮
     n_land = n_runs - 1
     if step_counts and len(step_counts) == n_runs and all(c > 0 for c in step_counts):
-        tot_s = float(sum(step_counts))
+        riser_counts = [float(c) + 1.0 for c in step_counts]
+        tot_s = float(sum(riser_counts))
         cum = 0.0
         targets = []
         for k in range(n_land):
-            cum += float(step_counts[k])
+            cum += riser_counts[k]
             targets.append(zb + total_h * (cum / tot_s))
     else:
         targets = [zb + total_h * ((k + 1) / float(n_runs)) for k in range(n_land)]
 
     chosen: list[float] = []
     used_sec: set[int] = set()
-    for tgt in targets:
+    match_tol = min(300.0, total_h * 0.12)
+    for k, tgt in enumerate(targets):
         prev_z = chosen[-1] if chosen else zb
+        prev_tgt = targets[k - 1] if k > 0 else zb
+        min_z = prev_z + max(250.0, 0.50 * max(250.0, tgt - prev_tgt))
+        rem_runs = n_land - k
+        max_z = zt - 250.0 * rem_runs
         best_s = None
         for si, sz in enumerate(valid_sec):
             if si in used_sec:
                 continue
-            if sz <= prev_z + 350.0 or sz >= zt - 350.0:
+            if sz < min_z or sz > max_z:
                 continue
             err = abs(sz - tgt)
-            if err <= max(450.0, total_h * 0.18):
+            if err <= match_tol:
                 if best_s is None or err < best_s[0]:
                     best_s = (err, si, sz)
         if best_s is not None:
             used_sec.add(best_s[1])
             chosen.append(round(best_s[2], 2))
         else:
-            chosen.append(round(tgt, 2))
+            clamped_t = max(min_z, min(max_z, tgt))
+            chosen.append(round(clamped_t, 2))
     return chosen
 
 
@@ -1319,11 +1658,14 @@ def _build_transition_landing_profile(
     exit_a = 1 if dir_a == 1 else 0
     entry_b = 0 if dir_b == 1 else 1
     pts = _edge_pts(fl_a, exit_a) + _edge_pts(fl_b, entry_b)
-    # 沿 fl_a 出口外扩一个平台深度，确保相邻两跑平行或正交转折都能形成面积 >= 900x900 的平台
-    out_sign = 1.0 if dir_a == 1 else -1.0
-    depth_min = min(1300.0, max(900.0, float(fl_a["width_mm"]) * 0.9))
-    for px, py in _edge_pts(fl_a, exit_a):
-        pts.append((px + fl_a["nx"] * out_sign * depth_min, py + fl_a["ny"] * out_sign * depth_min))
+    # 正交转角（如三跑楼梯的 90° 角平台）的真实外框由两梯段端边严格锁定，无需盲目外扩越出楼梯井墙；
+    # 仅平行 180° 折返时沿出口外扩平台深度。
+    is_orthogonal = abs(fl_a["ux"] * fl_b["ux"] + fl_a["uy"] * fl_b["uy"]) <= 0.25
+    if not is_orthogonal:
+        out_sign = 1.0 if dir_a == 1 else -1.0
+        depth_min = min(1300.0, max(900.0, float(fl_a["width_mm"]) * 0.9))
+        for px, py in _edge_pts(fl_a, exit_a):
+            pts.append((px + fl_a["nx"] * out_sign * depth_min, py + fl_a["ny"] * out_sign * depth_min))
     xs = [p[0] for p in pts]
     ys = [p[1] for p in pts]
     minx, maxx = min(xs), max(xs)
@@ -1342,6 +1684,140 @@ def _build_transition_landing_profile(
     ]
 
 
+def _extract_stair_span_lines(doc, bbox_mm: list[float], mat: list[list[float]]) -> list[dict]:
+    """提取楼梯图层中跨整个楼梯间宽度的通长首/末踏步边界线（1500..7000 mm），供梯段两端完整起止边界恢复。"""
+    x0, y0, x1, y1 = bbox_mm
+    spans: list[dict] = []
+    for pa, pb, _dec_ly, eff_h, eff_path in _iter_nested_line_records(
+        doc, _is_stair_layer, _is_stair_block_name, cache_tag="stair_steps", max_depth=3, min_hits=2
+    ):
+        mx, my = (pa[0] + pb[0]) * 0.5, (pa[1] + pb[1]) * 0.5
+        if not (x0 <= mx <= x1 and y0 <= my <= y1):
+            continue
+        ga, gb = apply_transform_2d(pa, mat), apply_transform_2d(pb, mat)
+        ln = math.hypot(gb[0] - ga[0], gb[1] - ga[1])
+        if not (1500.0 <= ln <= 7000.0):
+            continue
+        ang = math.atan2(gb[1] - ga[1], gb[0] - ga[0])
+        if ang < 0:
+            ang += math.pi
+        if ang >= math.pi - 1e-4:
+            ang -= math.pi
+        ux, uy = math.cos(ang), math.sin(ang)
+        nx, ny = -uy, ux
+        u0 = ga[0] * ux + ga[1] * uy
+        u1 = gb[0] * ux + gb[1] * uy
+        if u0 > u1:
+            u0, u1 = u1, u0
+        n_val = ((ga[0] + gb[0]) * 0.5) * nx + ((ga[1] + gb[1]) * 0.5) * ny
+        spans.append({
+            "ux": ux, "uy": uy, "nx": nx, "ny": ny,
+            "u0": u0, "u1": u1, "n": n_val, "len": ln,
+            "handle": eff_h,
+            "insert_path": list(eff_path),
+        })
+    return spans
+
+
+def _extend_flights_with_boundary_risers(
+    flights: list[dict],
+    span_lines: list[dict],
+    *,
+    tread_tol_mm: float = 25.0,
+) -> list[dict]:
+    """
+    恢复天正/国标楼梯块中被画成“跨双跑通长直线”的首/末踏步边界线：
+    当某梯段 n0 - tread 或 n1 + tread 处（±25 mm）存在平行（<= 3.6°）、长度大于单跑宽 + 350 mm
+    且覆盖该梯段 >= 85% 宽度的楼梯层通长边界线时，沿该端补回 1 步踏面并同步递增 step_count。
+    """
+    if not flights or not span_lines:
+        return flights
+    out: list[dict] = []
+    for idx, fl in enumerate(flights):
+        tread = float(fl.get("tread_mm") or 0.0)
+        fw = float(fl.get("width_mm") or 0.0)
+        if not (180.0 <= tread <= 360.0) or fw < 600.0:
+            out.append(fl)
+            continue
+        ux, uy = float(fl["ux"]), float(fl["uy"])
+        nx, ny = float(fl["nx"]), float(fl["ny"])
+        u0, u1 = float(fl["u0"]), float(fl["u1"])
+        n0, n1 = float(fl["n0"]), float(fl["n1"])
+
+        best_lo: tuple[float, float, str | None] | None = None
+        best_hi: tuple[float, float, str | None] | None = None
+        for sl in span_lines:
+            if sl["len"] <= fw + 350.0:
+                continue
+            dot = ux * sl["ux"] + uy * sl["uy"]
+            if abs(dot) < 0.998:
+                continue
+            sgn = 1.0 if dot >= 0.0 else -1.0
+            su0 = sl["u0"] if sgn > 0.0 else -sl["u1"]
+            su1 = sl["u1"] if sgn > 0.0 else -sl["u0"]
+            sn = sl["n"] if sgn > 0.0 else -sl["n"]
+            ov = min(u1, su1) - max(u0, su0)
+            if ov / fw < 0.85:
+                continue
+            err_lo = abs((n0 - sn) - tread)
+            if err_lo <= tread_tol_mm:
+                if best_lo is None or err_lo < best_lo[0]:
+                    best_lo = (err_lo, sn, sl.get("handle"))
+            err_hi = abs((sn - n1) - tread)
+            if err_hi <= tread_tol_mm:
+                if best_hi is None or err_hi < best_hi[0]:
+                    best_hi = (err_hi, sn, sl.get("handle"))
+
+        if best_lo is None and best_hi is None:
+            out.append(fl)
+            continue
+
+        n0_new = best_lo[1] if best_lo is not None else n0
+        n1_new = best_hi[1] if best_hi is not None else n1
+        added_steps = (1 if best_lo is not None else 0) + (1 if best_hi is not None else 0)
+        new_len = n1_new - n0_new
+        if not (1000.0 <= new_len <= 7600.0):
+            out.append(fl)
+            continue
+
+        nc_new = 0.5 * (n0_new + n1_new)
+        cx_new = ux * float(fl["uc"]) + nx * nc_new
+        cy_new = uy * float(fl["uc"]) + ny * nc_new
+        prof_new = _rect_from_center(cx_new, cy_new, ux, uy, fw, new_len)
+        poly_new = Polygon(prof_new)
+        if not poly_new.is_valid or poly_new.area < 500000.0:
+            out.append(fl)
+            continue
+
+        # 防止延伸后侵占同层其它梯段
+        clash = False
+        for o_idx, other in enumerate(flights):
+            if o_idx == idx:
+                continue
+            op = other["poly"]
+            if poly_new.intersects(op):
+                ia = poly_new.intersection(op).area
+                if ia / max(min(poly_new.area, op.area), 1.0) > 0.35:
+                    clash = True
+                    break
+        if clash:
+            out.append(fl)
+            continue
+
+        extra_hdls = [h for h in (best_lo[2] if best_lo else None, best_hi[2] if best_hi else None) if h]
+        nf = dict(fl)
+        nf["n0"] = n0_new
+        nf["n1"] = n1_new
+        nf["nc"] = nc_new
+        nf["length_mm"] = new_len
+        nf["step_count"] = int(fl["step_count"]) + added_steps
+        nf["profile_mm"] = prof_new
+        nf["poly"] = poly_new
+        nf["handles"] = _merge_handles(fl.get("handles"), extra_hdls)[:14]
+        out.append(nf)
+    return out
+
+
 def detect_stairs_in_view(
     doc_arch,
     view: dict,
@@ -1355,6 +1831,9 @@ def detect_stairs_in_view(
     """
     segs = _extract_step_segments(doc_arch, view["bbox_mm"], frame["transform_2d"])
     flights = _detect_flights_from_steps(segs)
+    if flights:
+        span_lines = _extract_stair_span_lines(doc_arch, view["bbox_mm"], frame["transform_2d"])
+        flights = _extend_flights_with_boundary_risers(flights, span_lines)
     if not flights:
         return [], [], []
 
@@ -1702,6 +2181,29 @@ def _orient_and_build_shaft_floor(
 
     f1_asc = True  # 双跑/单跑：True: n0 -> n1，休息平台在 n1 端；False: n1 -> n0，平台在 n0 端
     if is_multi:
+        # 三跑楼梯若其中一条平行主跑因折断线被截短，先按另一条平行主跑对齐起止区间
+        main_idxs = [i for i, fl in enumerate(dedup_grp) if not fl.get("is_short_turn")]
+        if len(main_idxs) == 2:
+            ia, ib = main_idxs[0], main_idxs[1]
+            f_a, f_b = dedup_grp[ia], dedup_grp[ib]
+            if abs(f_a["ux"] * f_b["ux"] + f_a["uy"] * f_b["uy"]) >= 0.96 and (f_a["nx"] * f_b["nx"] + f_a["ny"] * f_b["ny"]) > 0.96:
+                full_n0 = min(f_a["n0"], f_b["n0"])
+                full_n1 = max(f_a["n1"], f_b["n1"])
+                full_len = full_n1 - full_n0
+                full_steps = max(f_a["step_count"], f_b["step_count"])
+                for idx_r in (ia, ib):
+                    rf = dict(dedup_grp[idx_r])
+                    if (full_len - rf["length_mm"]) >= 200.0 and rf["length_mm"] < 0.94 * full_len:
+                        rf["n0"] = full_n0
+                        rf["n1"] = full_n1
+                        rf["nc"] = 0.5 * (full_n0 + full_n1)
+                        rf["length_mm"] = full_len
+                        rf["step_count"] = full_steps
+                        rcx = rf["ux"] * rf["uc"] + rf["nx"] * rf["nc"]
+                        rcy = rf["uy"] * rf["uc"] + rf["ny"] * rf["nc"]
+                        rf["profile_mm"] = _rect_from_center(rcx, rcy, rf["ux"], rf["uy"], rf["width_mm"], full_len)
+                        rf["poly"] = Polygon(rf["profile_mm"])
+                        dedup_grp[idx_r] = rf
         ordered_runs = _order_multi_flights(dedup_grp, up_markers=up_markers)
         run_list = [fl for fl, _ in ordered_runs]
         run_dirs = [d for _, d in ordered_runs]
@@ -1767,12 +2269,15 @@ def _orient_and_build_shaft_floor(
         f_zb = z_levels[r_idx]
         f_zt = z_levels[r_idx + 1]
 
-        n_steps = max(4, min(int(fl["step_count"]), 18))
+        min_steps = 2 if fl.get("is_short_turn") else 4
+        n_steps = max(min_steps, min(int(fl["step_count"]), 18))
         # N 个踏面对应 N+1 个踢面（顶层踏面比平台/楼面低一个踢步高）
         step_h = (f_zt - f_zb) / (n_steps + 1)
         step_seq += 1
         fl_handles = _merge_handles(fl["handles"])
         fl_ipath = list(fl.get("insert_path") or [])
+        fl_from_tmpl = bool(fl.get("completed_from_template"))
+        fl_conf = min(0.75 if up_markers else 0.68, 0.55) if fl_from_tmpl else (0.75 if up_markers else 0.68)
         flight_mesh = _make_stepped_flight_mesh(
             element_id=f"ST-{storey_id}-{g_idx}-{r_idx + 1}-{step_seq:03d}",
             storey_id=storey_id,
@@ -1790,11 +2295,14 @@ def _orient_and_build_shaft_floor(
             z_top_mm=f_zt,
             n_steps=n_steps,
             handles=fl_handles,
-            confidence=0.75 if up_markers else 0.68,
+            confidence=fl_conf,
             waist_mm=150.0,
             insert_path=fl_ipath,
         )
         if flight_mesh is not None:
+            if fl_from_tmpl:
+                flight_mesh["provenance"]["completed_from_template"] = True
+                flight_mesh.setdefault("warnings", []).append("completed_from_shaft_template")
             elements.append(flight_mesh)
 
         # 计算朝向梯井内侧（双跑指向另一跑中心，多跑指向楼梯间质心）的内侧井口边
@@ -1877,6 +2385,17 @@ def _orient_and_build_shaft_floor(
         land_prof = _rect_from_center(lcx, lcy, f0["ux"], f0["uy"], l_w, l_depth)
         well_parts.append(Polygon(land_prof))
         land_seq += 1
+        land_from_tmpl = bool(f0.get("completed_from_template") or run_list[1].get("completed_from_template"))
+        land_prov = {
+            "file": "architecture.dxf",
+            "view_id": storey_id,
+            "handles": _merge_handles(f0["handles"], run_list[1]["handles"]),
+            "insert_path": list(f0.get("insert_path") or run_list[1].get("insert_path") or []),
+            "source_type": "stair_mid_landing",
+            "z_mid_from_section": bool(section_landing_zs),
+        }
+        if land_from_tmpl:
+            land_prov["completed_from_template"] = True
         elements.append({
             "element_id": f"LD-{storey_id}-{land_seq:02d}",
             "category": "stair",
@@ -1890,16 +2409,9 @@ def _orient_and_build_shaft_floor(
             "z_top_mm": round(z_mid, 2),
             "host_id": None,
             "parent_id": None,
-            "provenance": {
-                "file": "architecture.dxf",
-                "view_id": storey_id,
-                "handles": _merge_handles(f0["handles"], run_list[1]["handles"]),
-                "insert_path": list(f0.get("insert_path") or run_list[1].get("insert_path") or []),
-                "source_type": "stair_mid_landing",
-                "z_mid_from_section": bool(section_landing_zs),
-            },
-            "confidence": 0.65,
-            "warnings": [],
+            "provenance": land_prov,
+            "confidence": 0.55 if land_from_tmpl else 0.65,
+            "warnings": ["completed_from_shaft_template"] if land_from_tmpl else [],
         })
     elif is_multi:
         for k in range(n_runs - 1):
@@ -1909,6 +2421,17 @@ def _orient_and_build_shaft_floor(
             land_prof = _build_transition_landing_profile(fl_a, dir_a, fl_b, dir_b)
             well_parts.append(Polygon(land_prof))
             land_seq += 1
+            land_from_tmpl = bool(fl_a.get("completed_from_template") or fl_b.get("completed_from_template"))
+            land_prov = {
+                "file": "architecture.dxf",
+                "view_id": storey_id,
+                "handles": _merge_handles(fl_a["handles"], fl_b["handles"]),
+                "insert_path": list(fl_a.get("insert_path") or fl_b.get("insert_path") or []),
+                "source_type": "stair_mid_landing",
+                "z_mid_from_section": bool(section_landing_zs),
+            }
+            if land_from_tmpl:
+                land_prov["completed_from_template"] = True
             elements.append({
                 "element_id": f"LD-{storey_id}-{land_seq:02d}",
                 "category": "stair",
@@ -1922,16 +2445,9 @@ def _orient_and_build_shaft_floor(
                 "z_top_mm": round(z_lk, 2),
                 "host_id": None,
                 "parent_id": None,
-                "provenance": {
-                    "file": "architecture.dxf",
-                    "view_id": storey_id,
-                    "handles": _merge_handles(fl_a["handles"], fl_b["handles"]),
-                    "insert_path": list(fl_a.get("insert_path") or fl_b.get("insert_path") or []),
-                    "source_type": "stair_mid_landing",
-                    "z_mid_from_section": bool(section_landing_zs),
-                },
-                "confidence": 0.65,
-                "warnings": [],
+                "provenance": land_prov,
+                "confidence": 0.55 if land_from_tmpl else 0.65,
+                "warnings": ["completed_from_shaft_template"] if land_from_tmpl else [],
             })
 
     w_union = unary_union([p for p in well_parts if p.is_valid and p.area > 0])
@@ -2003,13 +2519,44 @@ def _seg_angle_and_frame(ga: tuple[float, float], gb: tuple[float, float]) -> tu
     return ux, uy, nx, ny, u0, u1, n_val, ln
 
 
+def _project_seg_to_frame(
+    ga: tuple[float, float],
+    gb: tuple[float, float],
+    ux: float,
+    uy: float,
+    nx: float,
+    ny: float,
+) -> tuple[float, float, float]:
+    """将线段 (ga, gb) 投影至局部坐标系 (ux, uy, nx, ny)，返回 (u0, u1, n_mid)。"""
+    ua = ga[0] * ux + ga[1] * uy
+    ub = gb[0] * ux + gb[1] * uy
+    u0, u1 = (ua, ub) if ua <= ub else (ub, ua)
+    n_mid = 0.5 * ((ga[0] + gb[0]) * nx + (ga[1] + gb[1]) * ny)
+    return u0, u1, n_mid
+
+
+def _is_seg_near_win(seg_line: LineString, win_union_buf: Polygon | None, min_ov_ratio: float = 0.50) -> bool:
+    """判定栏杆线段是否真实贴窗（中点落于窗洞缓冲内，或线段被窗洞缓冲覆盖比例 ≥ min_ov_ratio）。"""
+    if win_union_buf is None or seg_line.is_empty:
+        return False
+    if win_union_buf.contains(seg_line.centroid):
+        return True
+    ln = seg_line.length
+    if ln > 0.0 and win_union_buf.intersects(seg_line):
+        return (win_union_buf.intersection(seg_line).length / ln) >= min_ov_ratio
+    return False
+
+
 def _merge_double_line_railing_segs(
     raw_segs: list[tuple[tuple[float, float], tuple[float, float], str | None, str, list[str]]],
+    *,
+    wall_union=None,
 ) -> list[dict]:
     """
-    同图层平行双线预处理：
+    同图层平行双线预处理（全部距离与重叠均投影到参考线局部坐标系计算）：
     - 间距 15..110 mm 且沿线重叠 ≥60% -> 合并为中线单段（双线扶手居中去重）；
-    - 间距 200..400 mm 且沿线重叠 ≥60% -> 标记为 `is_parapet_pair=True`（实体栏板边线）。
+    - 间距 200..400 mm 且沿线重叠 ≥60% -> 标记为 `is_parapet_pair=True`（实体栏板边线）；
+    - 间距 200..360 mm 且双段 ≥600 mm、重叠 ≥70% -> 仅在同句柄或夹有实心墙体证据时居中合并。
     """
     items = []
     for entry in raw_segs:
@@ -2025,24 +2572,26 @@ def _merge_double_line_railing_segs(
             "insert_path": ipath,
         })
 
-    # 先标记 200..400 mm 实体栏板边线对
+    cos_3 = math.cos(math.radians(3.0))
+    # 先在参考线 a 的局部坐标架下标记 200..400 mm 实体栏板边线对
     for i in range(len(items)):
         a = items[i]
         for j in range(i + 1, len(items)):
             b = items[j]
             if a["layer"] != b["layer"]:
                 continue
-            if abs(a["ux"] * b["ux"] + a["uy"] * b["uy"]) < math.cos(math.radians(3.0)):
+            if abs(a["ux"] * b["ux"] + a["uy"] * b["uy"]) < cos_3:
                 continue
-            nd = abs(a["n"] - b["n"])
+            bu0, bu1, bn = _project_seg_to_frame(b["ga"], b["gb"], a["ux"], a["uy"], a["nx"], a["ny"])
+            nd = abs(a["n"] - bn)
             if 200.0 <= nd <= 400.0:
-                ov = min(a["u1"], b["u1"]) - max(a["u0"], b["u0"])
+                ov = min(a["u1"], bu1) - max(a["u0"], bu0)
                 min_l = min(a["len"], b["len"])
                 if min_l > 0 and (ov / min_l) >= 0.60:
                     a["is_parapet_pair"] = True
                     b["is_parapet_pair"] = True
 
-    # 再按长度降序合并 15..110 mm 平行双线
+    # 再按长度降序合并平行双线（全部投影到参考段 a 局部坐标系）
     items.sort(key=lambda s: -s["len"])
     used = [False] * len(items)
     merged: list[dict] = []
@@ -2051,28 +2600,53 @@ def _merge_double_line_railing_segs(
             continue
         used[i] = True
         group = [a]
+        group_proj: list[tuple[float, float, float, float]] = [(a["u0"], a["u1"], a["n"], a["len"])]
         for j in range(i + 1, len(items)):
             if used[j]:
                 continue
             b = items[j]
             if a["layer"] != b["layer"]:
                 continue
-            if abs(a["ux"] * b["ux"] + a["uy"] * b["uy"]) < math.cos(math.radians(3.0)):
+            if abs(a["ux"] * b["ux"] + a["uy"] * b["uy"]) < cos_3:
                 continue
-            nd = abs(a["n"] - b["n"])
+            bu0, bu1, bn = _project_seg_to_frame(b["ga"], b["gb"], a["ux"], a["uy"], a["nx"], a["ny"])
+            nd = abs(a["n"] - bn)
             if 15.0 <= nd <= 110.0:
-                ov = min(a["u1"], b["u1"]) - max(a["u0"], b["u0"])
+                ov = min(a["u1"], bu1) - max(a["u0"], bu0)
                 min_l = min(a["len"], b["len"])
                 if min_l > 0 and (ov / min_l) >= 0.60:
                     used[j] = True
                     group.append(b)
+                    group_proj.append((bu0, bu1, bn, b["len"]))
+            elif 200.0 <= nd <= 360.0 and a["len"] >= 600.0 and b["len"] >= 600.0:
+                ov0 = max(a["u0"], bu0)
+                ov1 = min(a["u1"], bu1)
+                ov = ov1 - ov0
+                min_l = min(a["len"], b["len"])
+                same_handle = bool(a.get("handle") and a.get("handle") == b.get("handle"))
+                if min_l > 0 and (ov / min_l) >= 0.70:
+                    has_parapet_wall = False
+                    if (not same_handle) and wall_union is not None and ov >= 100.0:
+                        uc_strip = 0.5 * (ov0 + ov1)
+                        nc_strip = 0.5 * (a["n"] + bn)
+                        strip_poly = Polygon(_rect_from_center(
+                            a["ux"] * uc_strip + a["nx"] * nc_strip,
+                            a["uy"] * uc_strip + a["ny"] * nc_strip,
+                            a["ux"], a["uy"], ov, max(50.0, nd),
+                        ))
+                        if strip_poly.is_valid and strip_poly.area > 0.0 and wall_union.intersects(strip_poly):
+                            has_parapet_wall = (wall_union.intersection(strip_poly).area / strip_poly.area) >= 0.30
+                    if same_handle or has_parapet_wall:
+                        used[j] = True
+                        group.append(b)
+                        group_proj.append((bu0, bu1, bn, b["len"]))
         if len(group) == 1:
             merged.append(a)
         else:
             ux, uy, nx, ny = a["ux"], a["uy"], a["nx"], a["ny"]
-            avg_n = sum(g["n"] * g["len"] for g in group) / max(1e-6, sum(g["len"] for g in group))
-            u0 = min(g["u0"] for g in group)
-            u1 = max(g["u1"] for g in group)
+            avg_n = sum(gn * gl for _, _, gn, gl in group_proj) / max(1e-6, sum(gl for _, _, _, gl in group_proj))
+            u0 = min(gu0 for gu0, _, _, _ in group_proj)
+            u1 = max(gu1 for _, gu1, _, _ in group_proj)
             p_a = (ux * u0 + nx * avg_n, uy * u0 + ny * avg_n)
             p_b = (ux * u1 + nx * avg_n, uy * u1 + ny * avg_n)
             grp_ipath: list[str] = []
@@ -2092,6 +2666,122 @@ def _merge_double_line_railing_segs(
     return merged
 
 
+def _is_railing_backed_by_wall(
+    rail_poly: Polygon,
+    wall_records: list[tuple[Polygon, float, float]],
+    *,
+    z_bot: float,
+    z_top: float,
+    buffer_mm: float = 0.0,
+    min_cov_ratio: float = 1.1,
+    max_overlap_ratio: float = 0.50,
+) -> bool:
+    """判断栏杆段是否侵入同标高带实体墙体内部（可选 buffer_mm 贴靠覆盖检测）。"""
+    if rail_poly is None or not rail_poly.is_valid or rail_poly.area <= 0.0 or not wall_records:
+        return False
+    z_lo = min(float(z_bot), float(z_top))
+    z_hi = max(float(z_bot), float(z_top))
+    rail_h = max(0.0, z_hi - z_lo)
+    active_walls: list[Polygon] = []
+    for wp, wz0, wz1 in wall_records:
+        w_lo, w_hi = min(float(wz0), float(wz1)), max(float(wz0), float(wz1))
+        wall_h = max(0.0, w_hi - w_lo)
+        min_h = min(wall_h, rail_h)
+        if min_h <= 0.0:
+            continue
+        if (min(w_hi, z_hi) - max(w_lo, z_lo)) >= 0.5 * min_h:
+            active_walls.append(wp)
+    if not active_walls:
+        return False
+    area = max(1.0, rail_poly.area)
+    # 1. 若直接侵入实体墙体超出容差，判定为墙冲突
+    max_ov = 0.0
+    near_polys: list[Polygon] = []
+    check_proximity = (min_cov_ratio < 1.0 and buffer_mm > 0.0)
+    search_buf = rail_poly.buffer((buffer_mm + 20.0) if check_proximity else 20.0)
+    for wp in active_walls:
+        if not wp.intersects(search_buf):
+            continue
+        if check_proximity:
+            near_polys.append(wp.buffer(buffer_mm))
+        if wp.intersects(rail_poly):
+            ov = wp.intersection(rail_poly).area / area
+            if ov > max_ov:
+                max_ov = ov
+    if max_ov > max_overlap_ratio:
+        return True
+    if not check_proximity or not near_polys:
+        return False
+    near_union = unary_union(near_polys)
+    cov = near_union.intersection(rail_poly).area / area
+    return cov >= min_cov_ratio
+
+
+def _is_valid_window_guard_callout(raw_txt: str) -> tuple[bool, float, bool]:
+    """判定短文本是否为真实护窗栏杆图面标注（剔除长说明断行片段、编号通则、做法标题与规范引述）。"""
+    txt = (raw_txt or "").strip()
+    if not txt or len(txt) > 40:
+        return False, 600.0, False
+    if not any(kw in txt for kw in _GUARD_KWS):
+        return False, 600.0, False
+    if txt.startswith(_GUARD_LEAD_FRAG_PREFIXES):
+        return False, 600.0, False
+    if _NUMBERED_NOTE_RE.match(txt):
+        return False, 600.0, False
+    if any(gn in txt for gn in _GUARD_GENERAL_NOTE_KWS):
+        return False, 600.0, False
+    sill_limit_mm = 890.0 if _GUARD_SILL_900_RE.search(txt) else 600.0
+    is_atrium = any(ak in txt for ak in _ATRIUM_GUARD_KWS)
+    return True, sill_limit_mm, is_atrium
+
+
+def _is_window_eligible_for_guardrail(
+    op: dict,
+    z_floor_mm: float,
+    z_ceil_mm: float,
+    sill_limit_mm: float,
+) -> tuple[bool, float]:
+    """判断窗户是否满足低窗台护窗栏杆安装条件（排除纯猜测/无证据窗台高、门联窗推断值与高窗台窗）。"""
+    if op.get("category") != "window" or op.get("ifc_class") == "IfcCurtainWall":
+        return False, 0.0
+    if op.get("z_bottom_mm") is not None:
+        sill = float(op["z_bottom_mm"]) - float(z_floor_mm)
+    elif op.get("sill_mm") is not None:
+        sill = float(op["sill_mm"])
+    else:
+        return False, 0.0
+    if sill >= sill_limit_mm if sill_limit_mm > 600.0 else sill > sill_limit_mm:
+        return False, 0.0
+    prov = op.get("provenance") or {}
+    code_u = str(prov.get("code") or "").upper()
+    sill_fe = (prov.get("field_evidence") or {}).get("sill_height_mm") or {}
+    sill_status = str(sill_fe.get("status") or "").lower()
+    sill_tier = str(sill_fe.get("tier") or "").upper()
+    sill_src = str(sill_fe.get("source") or "").lower()
+    is_inferred_sill = (
+        (not sill_fe)
+        or sill_status == "inferred"
+        or (not sill_status and not sill_tier and not sill_src)
+        or sill_tier == "T3"
+        or "default" in sill_src
+        or "code_full_height" in sill_src
+    )
+    if is_inferred_sill:
+        if code_u.startswith("MLC"):
+            return False, 0.0
+        # 跨层/高窗（原始门窗表窗高 > 单层层高）因防穿板被钳制至单层净高，绝不能反推其窗台实为 0 mm
+        if sill_fe.get("height_clamped_from_multi_storey") is True:
+            return False, 0.0
+        storey_h = float(z_ceil_mm) - float(z_floor_mm)
+        win_h = float(op.get("height_mm") or 0.0)
+        if win_h <= 0.0 and op.get("z_top_mm") is not None and op.get("z_bottom_mm") is not None:
+            win_h = float(op["z_top_mm"]) - float(op["z_bottom_mm"])
+        # 仅当层高与窗高在物理上迫使窗台低于限值时，才采信推断低窗台
+        if win_h <= 0.0 or storey_h <= 0.0 or (storey_h - win_h) >= sill_limit_mm:
+            return False, 0.0
+    return True, max(0.0, sill)
+
+
 def _build_railings_for_storey(
     doc_arch,
     view: dict,
@@ -2109,8 +2799,10 @@ def _build_railings_for_storey(
 ) -> list[dict]:
     """
     双通道高精度栏杆生成：
-    - 通道 A：显式栏杆/扶手图层（含 HDRL 及块内 0 层继承展开），平行双线居中、窗洞豁免、楼梯井平面投影去重；
-    - 通道 B：楼梯内侧水密真斜护栏（向梯井间隙方向贴边）+ 外侧靠墙顶部斜扶手条 + 中间休息平台内侧及墙体锚定外圈 U 形水平扶手。
+    - 通道 A：显式栏杆/扶手图层（含 HDRL 及块内 0 层继承展开），紧凑多翼墙包络过滤、
+      10 m 长度上限、同句柄或墙体证据双线居中、窗洞豁免与楼梯井平面投影去重；
+    - 通道 B：楼梯内侧水密真斜护栏 + 外侧靠墙/临空斜扶手与休息平台水平扶手（仅剔除墙体内实质碰撞）；
+    - 通道 C：仅限非首层/地下室（或显式中庭标注邻近 6 m 内）及真实短标注锚定的已核实/物理必低窗台护窗栏杆。
     """
     x0, y0, x1, y1 = view["bbox_mm"]
     mat = frame["transform_2d"]
@@ -2121,6 +2813,7 @@ def _build_railings_for_storey(
 
     wall_bufs: list[Polygon] = []
     wall_env_bufs: list[Polygon] = []
+    wall_records: list[tuple[Polygon, float, float]] = []
     if walls:
         for w in walls:
             prof = w.get("profile_mm")
@@ -2129,13 +2822,26 @@ def _build_railings_for_storey(
                 if wp.is_valid and wp.area > 0:
                     wall_bufs.append(wp.buffer(60.0))
                     wall_env_bufs.append(wp.buffer(300.0, join_style=2))
+                    wz0 = float(w["z_bottom_mm"]) if w.get("z_bottom_mm") is not None else float(z_bottom_mm)
+                    wz1 = float(w["z_top_mm"]) if w.get("z_top_mm") is not None else float(z_top_mm)
+                    wall_records.append((wp, wz0, wz1))
     wall_union = unary_union(wall_bufs) if wall_bufs else None
+    raw_wall_union = unary_union([wp for wp, _, _ in wall_records]) if wall_records else None
     tight_wall_env = None
     if wall_env_bufs:
         wu = unary_union(wall_env_bufs)
         if not wu.is_empty:
-            main_w = max(wu.geoms, key=lambda g: g.area) if wu.geom_type == "MultiPolygon" else wu
-            tight_wall_env = Polygon(main_w.exterior)
+            if wu.geom_type == "MultiPolygon":
+                max_area = max((g.area for g in wu.geoms), default=0.0)
+                min_wing_area = max(1_000_000.0, 0.05 * max_area)
+                sig_parts = [Polygon(g.exterior) for g in wu.geoms if g.area >= min_wing_area]
+                tight_wall_env = (
+                    unary_union(sig_parts)
+                    if sig_parts
+                    else Polygon(max(wu.geoms, key=lambda g: g.area).exterior)
+                )
+            else:
+                tight_wall_env = Polygon(wu.exterior)
     elif wall_env is not None:
         tight_wall_env = wall_env
 
@@ -2162,7 +2868,8 @@ def _build_railings_for_storey(
     for pa, pb, lay, eff_h, eff_path in _iter_nested_line_records(
         doc_arch, _is_railing_layer, _is_railing_block_name, cache_tag="railing_lines", max_depth=3, min_hits=1
     ):
-        min_len = 1000.0 if ("无障碍" in lay) else 300.0
+        is_barrier_free = "无障碍" in lay
+        min_len = 1000.0 if is_barrier_free else 300.0
         mx, my = (pa[0] + pb[0]) * 0.5, (pa[1] + pb[1]) * 0.5
         if not (x0 <= mx <= x1 and y0 <= my <= y1):
             continue
@@ -2170,18 +2877,19 @@ def _build_railings_for_storey(
         ln = math.hypot(gb[0] - ga[0], gb[1] - ga[1])
         if ln < min_len or ln > 10000.0:
             continue
-        mid_pt = LineString([(ga[0], ga[1]), (gb[0], gb[1])]).centroid
+        raw_line = LineString([(ga[0], ga[1]), (gb[0], gb[1])])
+        mid_pt = raw_line.centroid
         near_op = (op_union_buf is not None and op_union_buf.contains(mid_pt))
         if tight_wall_env is not None and (not tight_wall_env.contains(mid_pt)) and (not near_op):
             continue
-        near_win = (win_union_buf is not None and win_union_buf.contains(mid_pt))
-        if "无障碍" not in lay and (not near_win) and ln < 500.0:
+        near_win = _is_seg_near_win(raw_line, win_union_buf)
+        if (not is_barrier_free) and (not near_win) and ln < 500.0:
             continue
         if stair_mask is not None and stair_mask.contains(mid_pt) and (not near_win):
             continue
         raw_segs.append((ga, gb, eff_h, lay, eff_path))
 
-    merged_segs = _merge_double_line_railing_segs(raw_segs)
+    merged_segs = _merge_double_line_railing_segs(raw_segs, wall_union=raw_wall_union)
     kept_polys: list[Polygon] = []
     railings: list[dict] = []
 
@@ -2192,7 +2900,7 @@ def _build_railings_for_storey(
             continue
         ux, uy = seg["ux"], seg["uy"]
         cx, cy = (ga[0] + gb[0]) * 0.5, (ga[1] + gb[1]) * 0.5
-        near_win = (win_union_buf is not None and win_union_buf.intersects(LineString([ga, gb])))
+        near_win = _is_seg_near_win(LineString([ga, gb]), win_union_buf)
         if "无障碍" not in seg["layer"] and (not near_win) and ln < 500.0:
             continue
         seg_thick = 50.0 if (seg["is_double"] or near_win) else 80.0
@@ -2280,7 +2988,7 @@ def _build_railings_for_storey(
         z_low = min(f_zt - 50.0, f_zb + step_h)
         z_high = f_zt
 
-        # 内侧临空斜护栏（单个水密斜棱柱）
+        # 内侧临空斜护栏（单个水密斜棱柱；仅在直接侵入实体隔墙 >30% 时抑制）
         fl_ipath = list(fl.get("insert_path") or [])
         in_s = (fl["ux"] * iu_use + fl["nx"] * n_low, fl["uy"] * iu_use + fl["ny"] * n_low)
         in_e = (fl["ux"] * iu_use + fl["nx"] * n_high, fl["uy"] * iu_use + fl["ny"] * n_high)
@@ -2300,9 +3008,14 @@ def _build_railings_for_storey(
             insert_path=fl_ipath,
         )
         if in_el is not None:
-            railings.append(in_el)
+            in_poly = Polygon(in_el["profile_mm"])
+            if not _is_railing_backed_by_wall(
+                in_poly, wall_records, z_bot=z_low, z_top=z_high + stair_rail_h,
+                buffer_mm=0.0, min_cov_ratio=1.1, max_overlap_ratio=0.30,
+            ):
+                railings.append(in_el)
 
-        # 外侧靠墙斜扶手（顶部纤细连续斜扶手条）
+        # 外侧斜扶手（保留贴墙靠墙扶手；仅在直接嵌入实体墙体内部 >50% 时抑制）
         out_s = (fl["ux"] * ou_use + fl["nx"] * n_low, fl["uy"] * ou_use + fl["ny"] * n_low)
         out_e = (fl["ux"] * ou_use + fl["nx"] * n_high, fl["uy"] * ou_use + fl["ny"] * n_high)
         out_el = _make_sloped_prism_railing(
@@ -2321,9 +3034,14 @@ def _build_railings_for_storey(
             insert_path=fl_ipath,
         )
         if out_el is not None:
-            railings.append(out_el)
+            out_poly = Polygon(out_el["profile_mm"])
+            if not _is_railing_backed_by_wall(
+                out_poly, wall_records, z_bot=z_low, z_top=z_high + stair_rail_h,
+                buffer_mm=0.0, min_cov_ratio=1.1, max_overlap_ratio=0.50,
+            ):
+                railings.append(out_el)
 
-    # 通道 B 补充：双跑楼梯休息平台内侧井口水平扶手 + 墙体锚定外圈 U 形水平扶手
+    # 通道 B 补充：双跑楼梯休息平台内侧井口水平扶手 + 仅非贴墙外圈水平扶手
     for g_idx, g_flights in flights_by_group.items():
         if len(g_flights) < 2:
             continue
@@ -2353,29 +3071,34 @@ def _build_railings_for_storey(
             rcx = ux * mid_u + nx * n_end
             rcy = uy * mid_u + ny * n_end
             land_rail_prof = _rect_from_center(rcx, rcy, ux, uy, gap_w + 40.0, 40.0)
-            railings.append({
-                "element_id": f"RL-{storey_id}-LD{g_idx:02d}",
-                "category": "railing",
-                "ifc_class": "IfcRailing",
-                "predefined_type": None,
-                "storey_id": storey_id,
-                "storey_name": storey_name,
-                "geometry_type": "vertical_extrusion",
-                "profile_mm": land_rail_prof,
-                "z_bottom_mm": round(z_mid, 2),
-                "z_top_mm": round(z_mid + stair_rail_h, 2),
-                "host_id": None,
-                "parent_id": None,
-                "provenance": {
-                    "file": "architecture.dxf",
-                    "view_id": storey_id,
-                    "handles": list(f0_handles),
-                    "insert_path": list(f0_ipath),
-                    "source_type": "stair_landing_balustrade",
-                },
-                "confidence": 0.72,
-                "warnings": [],
-            })
+            land_in_poly = Polygon(land_rail_prof)
+            if not _is_railing_backed_by_wall(
+                land_in_poly, wall_records, z_bot=z_mid, z_top=z_mid + stair_rail_h,
+                buffer_mm=0.0, min_cov_ratio=1.1, max_overlap_ratio=0.30,
+            ):
+                railings.append({
+                    "element_id": f"RL-{storey_id}-LD{g_idx:02d}",
+                    "category": "railing",
+                    "ifc_class": "IfcRailing",
+                    "predefined_type": None,
+                    "storey_id": storey_id,
+                    "storey_name": storey_name,
+                    "geometry_type": "vertical_extrusion",
+                    "profile_mm": land_rail_prof,
+                    "z_bottom_mm": round(z_mid, 2),
+                    "z_top_mm": round(z_mid + stair_rail_h, 2),
+                    "host_id": None,
+                    "parent_id": None,
+                    "provenance": {
+                        "file": "architecture.dxf",
+                        "view_id": storey_id,
+                        "handles": list(f0_handles),
+                        "insert_path": list(f0_ipath),
+                        "source_type": "stair_landing_balustrade",
+                    },
+                    "confidence": 0.72,
+                    "warnings": [],
+                })
 
         # 搜索休息平台外侧真实封堵后墙（距离 850..1950 mm，平行 ux,uy，u 向重叠 ≥40%）
         u_lo, u_hi = min(ou0_use, ou1_use), max(ou0_use, ou1_use)
@@ -2411,6 +3134,12 @@ def _build_railings_for_storey(
                     scx = ux * ou_val + nx * n_mid
                     scy = uy * ou_val + ny * n_mid
                     s_prof = _rect_from_center(scx, scy, nx, ny, side_len + 40.0, 40.0)
+                    s_poly = Polygon(s_prof)
+                    if _is_railing_backed_by_wall(
+                        s_poly, wall_records, z_bot=z_mid, z_top=z_mid + stair_rail_h,
+                        buffer_mm=0.0, min_cov_ratio=1.1, max_overlap_ratio=0.50,
+                    ):
+                        continue
                     railings.append({
                         "element_id": f"RL-{storey_id}-LD{g_idx:02d}-S{s_idx}",
                         "category": "railing",
@@ -2437,68 +3166,114 @@ def _build_railings_for_storey(
                 bcx = ux * (0.5 * (u_lo + u_hi)) + nx * n_back
                 bcy = uy * (0.5 * (u_lo + u_hi)) + ny * n_back
                 b_prof = _rect_from_center(bcx, bcy, ux, uy, (u_hi - u_lo) + 40.0, 40.0)
-                railings.append({
-                    "element_id": f"RL-{storey_id}-LD{g_idx:02d}-B",
-                    "category": "railing",
-                    "ifc_class": "IfcRailing",
-                    "predefined_type": None,
-                    "storey_id": storey_id,
-                    "storey_name": storey_name,
-                    "geometry_type": "vertical_extrusion",
-                    "profile_mm": b_prof,
-                    "z_bottom_mm": round(z_mid, 2),
-                    "z_top_mm": round(z_mid + stair_rail_h, 2),
-                    "host_id": None,
-                    "parent_id": None,
-                    "provenance": {
-                        "file": "architecture.dxf",
-                        "view_id": storey_id,
-                        "handles": list(f0_handles),
-                        "insert_path": list(f0_ipath),
-                        "source_type": "stair_outer_landing_back",
-                    },
-                    "confidence": 0.68,
-                    "warnings": [],
-                })
+                b_poly = Polygon(b_prof)
+                if not _is_railing_backed_by_wall(
+                    b_poly, wall_records, z_bot=z_mid, z_top=z_mid + stair_rail_h,
+                    buffer_mm=0.0, min_cov_ratio=1.1, max_overlap_ratio=0.50,
+                ):
+                    railings.append({
+                        "element_id": f"RL-{storey_id}-LD{g_idx:02d}-B",
+                        "category": "railing",
+                        "ifc_class": "IfcRailing",
+                        "predefined_type": None,
+                        "storey_id": storey_id,
+                        "storey_name": storey_name,
+                        "geometry_type": "vertical_extrusion",
+                        "profile_mm": b_prof,
+                        "z_bottom_mm": round(z_mid, 2),
+                        "z_top_mm": round(z_mid + stair_rail_h, 2),
+                        "host_id": None,
+                        "parent_id": None,
+                        "provenance": {
+                            "file": "architecture.dxf",
+                            "view_id": storey_id,
+                            "handles": list(f0_handles),
+                            "insert_path": list(f0_ipath),
+                            "source_type": "stair_outer_landing_back",
+                        },
+                        "confidence": 0.68,
+                        "warnings": [],
+                    })
 
-    # 通道 C：当本视图内存在护窗/护栏短注释（排除长篇设计总说明）时，为低窗台窗补建护窗栏杆
-    _guard_kws = ("护窗栏杆", "护窗", "不锈钢护栏", "窗台不足900", "窗台净高低于900", "临空护栏")
+    # 通道 C：仅在真实护窗短标注锚定且存在高空临空跌落风险时，为已核实/物理必低窗台窗补建护窗栏杆
     has_short_guard_note = False
+    guard_callouts: list[tuple[float, float, float, bool]] = []  # (gx, gy, sill_limit_mm, is_atrium)
+    atrium_guard_notes: list[tuple[float, float, float]] = []  # (gx, gy, sill_limit_mm)
     sill_limit_mm = 600.0
     for tx, ty, raw_txt, _ly in _iter_section_and_note_texts(doc_arch, max_depth=3):
         if not (x0 <= tx <= x1 and y0 <= ty <= y1):
             continue
-        txt = raw_txt.strip()
-        if txt and len(txt) <= 40 and any(kw in txt for kw in _guard_kws) and "、" not in txt[:4]:
-            has_short_guard_note = True
-            if "900" in txt:
-                sill_limit_mm = 890.0
-            break
+        ok, sl_lim, is_atr = _is_valid_window_guard_callout(raw_txt)
+        if not ok:
+            continue
+        has_short_guard_note = True
+        sill_limit_mm = max(sill_limit_mm, sl_lim)
+        gx, gy = apply_transform_2d((tx, ty), mat)
+        guard_callouts.append((gx, gy, sl_lim, is_atr))
+        if is_atr:
+            atrium_guard_notes.append((gx, gy, sl_lim))
 
-    if has_short_guard_note and openings:
+    sid_u = str(storey_id or "").upper()
+    is_ground_or_basement = (float(z_bottom_mm) <= 300.0) or (sid_u == "F1") or sid_u.startswith("B")
+
+    if has_short_guard_note and openings and ((not is_ground_or_basement) or bool(atrium_guard_notes)):
         c_seq = 0
         for op in openings:
-            if op.get("category") != "window" or op.get("ifc_class") == "IfcCurtainWall":
-                continue
-            if op.get("z_bottom_mm") is not None:
-                sill = float(op["z_bottom_mm"]) - float(z_bottom_mm)
-            else:
-                sill = float(op.get("sill_mm", 9999.0))
-            if sill >= sill_limit_mm if sill_limit_mm > 600.0 else sill > sill_limit_mm:
-                continue
             c_xy = op.get("center_mm")
             w_mm = float(op.get("width_mm", 0.0) or 0.0)
             if not c_xy or len(c_xy) != 2 or w_mm < 350.0:
+                continue
+            eff_sill_limit = sill_limit_mm
+            if is_ground_or_basement:
+                near_atrium_lims = [
+                    sl for ax, ay, sl in atrium_guard_notes
+                    if math.hypot(float(c_xy[0]) - ax, float(c_xy[1]) - ay) <= 6000.0
+                ]
+                if not near_atrium_lims:
+                    continue
+                eff_sill_limit = max(near_atrium_lims)
+            else:
+                # 对非 T1 实测（推断型）低窗台：校验护窗标注位于同一立面/空间作用域，
+                # 防止北立面局部护栏标注误跨整栋建筑触发对侧南立面推断窗（如 17.5 m 之外）
+                op_sill_fe = ((op.get("provenance") or {}).get("field_evidence") or {}).get("sill_height_mm") or {}
+                is_verified_sill = (
+                    str(op_sill_fe.get("status") or "").lower() == "verified"
+                    and str(op_sill_fe.get("tier") or "").upper() == "T1"
+                )
+                if (not is_verified_sill) and guard_callouts:
+                    ang_chk = float(op.get("angle_rad", 0.0) or 0.0)
+                    wnx, wny = -math.sin(ang_chk), math.cos(ang_chk)
+                    wx, wy = float(c_xy[0]), float(c_xy[1])
+                    c_perps = [gx * wnx + gy * wny for gx, gy, _, _ in guard_callouts]
+                    single_facade_cluster = (len(guard_callouts) >= 2) and ((max(c_perps) - min(c_perps)) <= 1500.0)
+                    max_perp = 6000.0 if single_facade_cluster else 12000.0
+                    local_lims = [
+                        sl for gx, gy, sl, _ in guard_callouts
+                        if math.hypot(wx - gx, wy - gy) <= 16000.0
+                        and abs((wx - gx) * wnx + (wy - gy) * wny) <= max_perp
+                    ]
+                    if not local_lims:
+                        continue
+                    eff_sill_limit = max(local_lims)
+            eligible, sill_mm = _is_window_eligible_for_guardrail(op, z_bottom_mm, z_top_mm, eff_sill_limit)
+            if not eligible:
                 continue
             ang = float(op.get("angle_rad", 0.0) or 0.0)
             prof = _rect_from_center(float(c_xy[0]), float(c_xy[1]), math.cos(ang), math.sin(ang), w_mm, 50.0)
             p = Polygon(prof)
             if not p.is_valid or p.area < 5000.0:
                 continue
-            if any(kp.intersects(p) and kp.intersection(p).area / p.area > 0.45 for kp in kept_polys):
+            # 与已检出显式栏杆（kept_polys 已含 60mm 缓冲）保持 300mm 去重带宽，防窗框内外双建
+            if any(
+                kp.buffer(240.0).intersects(p) and kp.buffer(240.0).intersection(p).area / p.area > 0.45
+                for kp in kept_polys
+            ):
                 continue
             kept_polys.append(p.buffer(60.0))
+            wg_zb = round(float(z_bottom_mm) + sill_mm, 2)
+            wg_zt = round(max(float(z_bottom_mm) + win_rail_h, wg_zb + 200.0), 2)
             c_seq += 1
+            op_prov = op.get("provenance") or {}
             railings.append({
                 "element_id": f"RL-{storey_id}-WG{c_seq:03d}",
                 "category": "railing",
@@ -2508,14 +3283,15 @@ def _build_railings_for_storey(
                 "storey_name": storey_name,
                 "geometry_type": "vertical_extrusion",
                 "profile_mm": prof,
-                "z_bottom_mm": round(float(z_bottom_mm), 2),
-                "z_top_mm": round(float(z_bottom_mm) + win_rail_h, 2),
+                "z_bottom_mm": wg_zb,
+                "z_top_mm": wg_zt,
                 "host_id": op.get("element_id"),
                 "parent_id": None,
                 "provenance": {
                     "file": "architecture.dxf",
                     "view_id": storey_id,
-                    "handles": op.get("provenance", {}).get("handles", []),
+                    "handles": _merge_handles(op_prov.get("handles")),
+                    "insert_path": list(op_prov.get("insert_path") or []),
                     "source_type": "text_anchored_window_guardrail",
                 },
                 "confidence": 0.66,
@@ -3276,6 +4052,9 @@ def build_stairs_and_railings_across_storeys(
         view, frame = ent["view"], ent["frame"]
         segs = _extract_step_segments(doc_arch, view["bbox_mm"], frame["transform_2d"])
         flights = _detect_flights_from_steps(segs)
+        if flights:
+            span_lines = _extract_stair_span_lines(doc_arch, view["bbox_mm"], frame["transform_2d"])
+            flights = _extend_flights_with_boundary_risers(flights, span_lines)
         markers = _extract_stair_dir_markers(doc_arch, view["bbox_mm"], frame["transform_2d"])
 
         groups: list[list[dict]] = []
@@ -3319,6 +4098,7 @@ def build_stairs_and_railings_across_storeys(
             "groups": groups,
             "markers": markers,
             "wall_env": wall_env,
+            "segs": segs,
         })
 
     # 2. 将各层楼梯组按 2D 空间距离 ≤ 2500 mm 聚成跨层竖向楼梯井筒（Shaft）
@@ -3369,6 +4149,21 @@ def build_stairs_and_railings_across_storeys(
             if any(sp.distance(Polygon([(m["x"] - 10, m["y"] - 10), (m["x"] + 10, m["y"] - 10), (m["x"] + 10, m["y"] + 10)])) <= 2500.0 for m in up_mks):
                 floor_groups_with_shaft[f_idx].append((sh_id, tmpl_grp))
 
+    # 构建相邻上层映射：若相邻上层平面图已绘出楼梯（groups 非空），用于核验本层楼梯井是否真实抵达上层
+    sorted_floor_idxs = sorted(
+        range(len(per_floor_data)),
+        key=lambda i: float(per_floor_data[i]["entry"]["z_bottom_mm"]),
+    )
+    next_floor_stair_info: dict[int, tuple[list[Polygon], list[dict]]] = {}
+    for pos in range(len(sorted_floor_idxs) - 1):
+        cur_i = sorted_floor_idxs[pos]
+        nxt_i = sorted_floor_idxs[pos + 1]
+        cur_zt = float(per_floor_data[cur_i]["entry"]["z_top_mm"])
+        nxt_zb = float(per_floor_data[nxt_i]["entry"]["z_bottom_mm"])
+        if abs(nxt_zb - cur_zt) <= 500.0 and per_floor_data[nxt_i]["groups"]:
+            nxt_gpolys = [unary_union([fl["poly"] for fl in ng]) for ng in per_floor_data[nxt_i]["groups"]]
+            next_floor_stair_info[cur_i] = (nxt_gpolys, per_floor_data[nxt_i]["markers"])
+
     for f_idx, fdata in enumerate(per_floor_data):
         ent = fdata["entry"]
         sid = ent["storey_id"]
@@ -3386,14 +4181,89 @@ def build_stairs_and_railings_across_storeys(
         sec_zs = landing_elevs_by_storey.get(sid, [])
 
         for g_idx, (sh_id, grp) in enumerate(floor_groups_with_shaft.get(f_idx, []), start=1):
+            # 跨层抵达一致性门禁：若紧邻上层平面图已绘制楼梯，但本井筒在上层既无梯段也无上/下标注，
+            # 说明该梯井已在本层终止（如顶层某梯井不出屋面，仅保留楼板洞口、严禁穿屋顶悬空上跑）
+            if f_idx in next_floor_stair_info:
+                nxt_gpolys, nxt_mks = next_floor_stair_info[f_idx]
+                grp_u = unary_union([f["poly"] for f in grp])
+                if grp_u.is_valid and not grp_u.is_empty:
+                    gcx, gcy = float(grp_u.centroid.x), float(grp_u.centroid.y)
+                    has_arrival = (
+                        any(grp_u.distance(ngp) <= 3000.0 for ngp in nxt_gpolys)
+                        or any(math.hypot(m["x"] - gcx, m["y"] - gcy) <= 4500.0 for m in nxt_mks)
+                    )
+                    if not has_arrival:
+                        gminx, gminy, gmaxx, gmaxy = grp_u.bounds
+                        f_wells.append(box(gminx - 100.0, gminy - 100.0, gmaxx + 100.0, gmaxy + 100.0))
+                        continue
+
             use_grp = grp
-            # F1 折断线补全：仅检出 1 跑但同井筒其它楼层有完整双跑/多跑时，继承缺失梯段
+            # F1 折断线补全：仅检出 1 跑但同井筒其它楼层有完整双跑/多跑时，继承缺失梯段；
+            # 若同跑数但全部梯段因折断线严重截短（踢步高 >220mm 且踏步数 <65% 模板），同步补全同井筒模板几何
             if len(grp) == 1 and sh_id in shaft_best_multi:
                 tmpl = sorted(shaft_best_multi[sh_id], key=lambda f: f["nc"])
                 g0 = grp[0]
                 matched_idx = min(range(len(tmpl)), key=lambda k: tmpl[k]["poly"].distance(g0["poly"]))
-                others = [tmpl[k] for k in range(len(tmpl)) if k != matched_idx]
+                others: list[dict] = []
+                for k, tf in enumerate(tmpl):
+                    if k == matched_idx:
+                        continue
+                    tf_copy = dict(tf)
+                    tf_copy["handles"] = _merge_handles(g0.get("handles"), tf.get("handles"))
+                    tf_copy["insert_path"] = list(tf.get("insert_path") or g0.get("insert_path") or [])
+                    tf_copy["completed_from_template"] = True
+                    others.append(tf_copy)
                 use_grp = [g0, *others]
+            elif sh_id in shaft_best_multi:
+                tmpl = shaft_best_multi[sh_id]
+                cur_max_steps = max(int(f["step_count"]) for f in grp)
+                tmpl_max_steps = max(int(f["step_count"]) for f in tmpl)
+                if (
+                    len(grp) == len(tmpl)
+                    and cur_max_steps < 0.65 * tmpl_max_steps
+                    and ((zt - zb) / float(len(grp)) / float(cur_max_steps + 1)) > 220.0
+                ):
+                    # 一对一最近邻配对，确保本地梯段与模板梯段句柄无重复合并
+                    pair_dists = sorted(
+                        (
+                            tmpl[ti]["poly"].distance(grp[ci]["poly"]),
+                            ti,
+                            ci,
+                        )
+                        for ti in range(len(tmpl))
+                        for ci in range(len(grp))
+                    )
+                    matched_t: dict[int, int] = {}
+                    used_c: set[int] = set()
+                    for _, ti, ci in pair_dists:
+                        if ti in matched_t or ci in used_c:
+                            continue
+                        matched_t[ti] = ci
+                        used_c.add(ci)
+                    merged_grp: list[dict] = []
+                    for ti, tf in enumerate(tmpl):
+                        local_cf = grp[matched_t[ti]]
+                        tf_copy = dict(tf)
+                        tf_copy["handles"] = _merge_handles(local_cf.get("handles"), tf.get("handles"))
+                        tf_copy["insert_path"] = list(local_cf.get("insert_path") or tf.get("insert_path") or [])
+                        tf_copy["completed_from_template"] = True
+                        merged_grp.append(tf_copy)
+                    use_grp = merged_grp
+
+            # 若该楼层通过井筒模板补齐了缺失主跑，用本层自身原始踏步线对中间短转角梯段做本地精化
+            # （例如本层自身具备完整 4 线 3 踏，优于邻层被折断线截短的 3 线 2 踏模板）
+            floor_segs = fdata.get("segs") or []
+            if floor_segs and len(use_grp) >= 2:
+                main_only = [f for f in use_grp if not f.get("is_short_turn")]
+                if len(main_only) >= 2:
+                    re_all = _recover_short_turn_flights(floor_segs, main_only)
+                    local_shorts = [f for f in re_all if f.get("is_short_turn")]
+                    if local_shorts:
+                        cur_shorts = [f for f in use_grp if f.get("is_short_turn")]
+                        best_local_s = max(int(f["step_count"]) for f in local_shorts)
+                        best_cur_s = max((int(f["step_count"]) for f in cur_shorts), default=0)
+                        if not cur_shorts or best_local_s >= best_cur_s:
+                            use_grp = main_only + local_shorts
 
             els, wpoly, finfos, step_seq, land_seq = _orient_and_build_shaft_floor(
                 use_grp, fdata["markers"], sid, sname, zb, zt, g_idx, step_seq, land_seq,
