@@ -13,8 +13,10 @@ from cad2bim.geo.column_sections import require
 from cad2bim.geo.p25_structure import to_component, validate_structure, verify_delta
 from cad2bim.p02 import dump, load
 
-DEFAULT_P07 = Path("artifacts/p07/sample/20261221-131153-721764/report.json")
-DEFAULT_P13 = Path("artifacts/p13/sample/20261222-123818-687302/report.json")
+# 批次不再写死某一次本机跑批的时间戳目录：留空即取该模块最新合法批次，
+# 题号只在该批次唯一时自动推断。详见 cad2bim.io.runs。
+DEFAULT_P07 = None
+DEFAULT_P13 = None
 
 
 def sha256(path):
@@ -87,16 +89,26 @@ def _export_framing(folder, items, refs, root, worker, p07_report, cid, sid, *, 
     )
 
 
-def process(p07_report=DEFAULT_P07, p13_report=DEFAULT_P13, cid="001", root=Path("artifacts")):
-    p07_report = Path(p07_report).resolve()
-    p13_report = Path(p13_report).resolve()
-    root = Path(root).resolve()
+def process(p07_report=None, p13_report=None, cid=None, root=Path("artifacts")):
+    """P25 结构合拢。批次留空取最新，`cid` 留空只在 P07∩P13 唯一时推断。"""
+    from cad2bim.io import runs
 
+    root = Path(root).resolve()
+    p07_report = (
+        Path(p07_report).resolve() if p07_report else runs.latest_report("p07", root=root)
+    )
+    p13_report = (
+        Path(p13_report).resolve() if p13_report else runs.latest_report("p13", root=root)
+    )
     p07_meta = load(p07_report)
     p13_meta = load(p13_report)
     require(p07_meta.get("version") == "P07.1" and p07_meta.get("unit") == "mm", "P07 批次无效")
     require(p13_meta.get("version") == "P13.1" and p13_meta.get("ok"), "P13 批次未放行")
     require(Path(p13_meta["p07"]).resolve() == p07_report, "串批: P13 与当前 P07 不一致")
+    p13_key = p13_meta.get("case_key") or ""
+    p13_cid = p13_key.split(":", 1)[1] if ":" in p13_key else None
+    cands = [c for c in runs.case_ids_from_report_meta(p07_meta) if p13_cid is None or c == p13_cid]
+    cid = runs.pick(cid, cands, "题号 cid", "P07 complete_cases 与 P13 case_key 的交集")
     case_key = p07_meta["pack_id"] + ":" + cid
     require(p13_meta["case_key"] == case_key, f"异题: P13 属于 {p13_meta['case_key']}，当前 {case_key}")
 
@@ -338,9 +350,9 @@ def process(p07_report=DEFAULT_P07, p13_report=DEFAULT_P13, cid="001", root=Path
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--p07", type=Path, default=DEFAULT_P07)
-    parser.add_argument("--p13", type=Path, default=DEFAULT_P13)
-    parser.add_argument("--case", default="001")
+    parser.add_argument("--p07", type=Path, default=None, help="P07 report.json，默认取最新 p07/sample 批次")
+    parser.add_argument("--p13", type=Path, default=None, help="P13 report.json，默认取最新 p13/sample 批次")
+    parser.add_argument("--case", default=None, help="题号；P07∩P13 仅一题时可省略，多题必须显式指定")
     parser.add_argument("--root", type=Path, default=Path("artifacts"))
     args = parser.parse_args()
     try:
