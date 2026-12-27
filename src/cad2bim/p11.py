@@ -201,9 +201,27 @@ def snap_test(folder, paths, record):
     return row["delta_min_mm"]
 
 
-def process(report, cid="001", sid="F2", root=Path("artifacts"), focus=None, *, extended=False):
+def _resolve_ids(report: Path, cid, sid) -> tuple[str, str]:
+    """把「忘传就静默跑 001/F2」改成显式解析。
+
+    规则（见 `cad2bim.io.runs.pick`）：传了就用（但必须在可用集合里）；
+    没传且候选唯一才自动；候选多于一个直接报错列出可选值。
+    """
+    from cad2bim.io import runs
+
+    meta = load(report)
+    cid = runs.pick(cid, runs.case_ids_from_report_meta(meta), "题号 cid", "P07 report.json 的 complete_cases")
+    elev = report.parent / cid / "elevations.json"
+    require(elev.is_file(), f"缺少 P07 层高表 {elev}")
+    sid = runs.pick(sid, runs.storey_ids_from_elevations(load(elev)), "层号 sid", "该题 P07 elevations.json 的 floors")
+    return cid, sid
+
+
+def process(report, cid=None, sid=None, root=Path("artifacts"), focus=None, *, extended=False):
+    """识别某题某层的实柱。`cid`/`sid` 不传时按上述规则解析，绝不静默挑一题一层。"""
     root = root.resolve()
     report = report.resolve()
+    cid, sid = _resolve_ids(report, cid, sid)
     rows, g, view, pair, levels, origin, dxf = sources(
         report, cid, sid, allow_base_xy_only=extended, allow_roof_kind=extended
     )
@@ -282,8 +300,8 @@ def process(report, cid="001", sid="F2", root=Path("artifacts"), focus=None, *, 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--report", type=Path, help="P07 report.json，默认最近的公开样题批次")
-    cli.add_argument("--case", default="001")
-    cli.add_argument("--storey", default="F2")
+    cli.add_argument("--case", default=None, help="题号；该批次仅一题时可省略，多题必须显式指定")
+    cli.add_argument("--storey", default=None, help="层号；该题仅一层时可省略，多层必须显式指定")
     cli.add_argument("--profile", help="指定柱轮廓的完整块路径与句柄")
     cli.add_argument("--root", type=Path, default=Path("artifacts"))
     cli.add_argument("--open", action="store_true")
