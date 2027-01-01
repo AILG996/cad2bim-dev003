@@ -875,7 +875,7 @@ def detect_beams_from_struct(
 
     # 一次性按层过滤展开结构图中含梁图层的底图 INSERT 块（仅遍历一遍）
     all_beam_ents = [
-        ent for ent in iter_filtered_entities(doc_struct, _is_beam_layer)
+        ent for ent in iter_filtered_entities(doc_struct, _is_beam_layer, cache_key="beam")
         if ent.dxftype() in ("LINE", "LWPOLYLINE")
     ]
     if not all_beam_ents:

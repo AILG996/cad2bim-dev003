@@ -13,6 +13,7 @@ P12 = Path("artifacts/p12/sample/20261221-185042-507947")
 P13 = Path("artifacts/p13/sample/20261222-123818-687302")
 
 
+from artifact_gate import needs_artifacts
 def model():
     return dict(
         case_key="sample:001",
@@ -76,6 +77,7 @@ def test_normalize():
     assert normalize([[0, 0]]) == [[0, 0]]
 
 
+@needs_artifacts(P11, P12, P13)
 def test_load_structure_counts():
     rows, sources = load(p11=P11, p12=P12, p13=P13, case_key="sample:001")
     assert len(rows) == 41
@@ -91,12 +93,14 @@ def test_load_structure_counts():
     assert ("P12", "drop") in excluded
 
 
+@needs_artifacts(P11, P12, P13)
 def test_structure_ids_unique():
     rows, _ = load(p11=P11, p12=P12, p13=P13, case_key="sample:001")
     assert len({row["component_id"] for row in rows}) == 41
     assert not any(row["component_id"].startswith(("TEST-", "DEMO-")) for row in rows)
 
 
+@needs_artifacts(P11, P12, P13)
 def test_structure_profiles_and_z():
     rows, _ = load(p11=P11, p12=P12, p13=P13, case_key="sample:001")
     for row in rows:
@@ -166,6 +170,7 @@ def test_merge_rejects_structure_parent():
         merge(model(), rows, 4)
 
 
+@needs_artifacts(P11, P12, P13)
 def test_structure_sources_exist():
     _, sources = load(p11=P11, p12=P12, p13=P13, case_key="sample:001")
     assert Path(sources["p11"]).is_file()
@@ -173,6 +178,7 @@ def test_structure_sources_exist():
     assert all(Path(path).is_file() for path in sources["p13"])
 
 
+@needs_artifacts(P11, P12, P13)
 def test_load_structure_excludes_test_and_requires_explicit_sources():
     """P23/P24 修复错例：禁止无参盲扫，显式绑定时须精确返回 41 件实图结构并保留几何与偏心属性。"""
     with pytest.raises((TypeError, ValueError)):
@@ -268,6 +274,7 @@ def test_review3d_rejects_bad_mesh_and_duplicate_structure():
         build_3d(dict(components=[dup_rows[0]], wall_runs=[], storeys=[]), dup_rows)
 
 
+@needs_artifacts("artifacts/codex_acceptance/20261222-180839-993344/p19/sample/20261222-180859-588111", "artifacts/antigravity_handoff_p23/p24_run/p12/sample/20261222-190133-340084", P11, P12, P13)
 def test_p23_rejects_mismatched_p12_against_p20(tmp_path):
     """复核补测：p23 显式传入的 P12 若与 P20 报告绑定路径不一致必须拦截。"""
     from cad2bim import p20, p23

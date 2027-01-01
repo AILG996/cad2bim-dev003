@@ -1135,7 +1135,7 @@ def detect_and_align_struct_views(
 
     # 使用 iter_filtered_entities 展开含梁/柱/基础图层的底图 INSERT 块，统计真实图元分布
     beam_line_pts: list[tuple[float, float]] = []
-    for ent in iter_filtered_entities(doc_struct, _is_beam_layer):
+    for ent in iter_filtered_entities(doc_struct, _is_beam_layer, cache_key="beam"):
         et = ent.dxftype()
         if et == "LINE":
             beam_line_pts.append(((ent.dxf.start.x + ent.dxf.end.x) * 0.5, (ent.dxf.start.y + ent.dxf.end.y) * 0.5))
@@ -1145,7 +1145,7 @@ def detect_and_align_struct_views(
                 beam_line_pts.append((float(pts[0][0]), float(pts[0][1])))
 
     col_pts: list[tuple[float, float]] = []
-    for ent in iter_filtered_entities(doc_struct, _is_col_layer):
+    for ent in iter_filtered_entities(doc_struct, _is_col_layer, cache_key="col_probe"):
         et = ent.dxftype()
         if et == "LINE":
             col_pts.append(((ent.dxf.start.x + ent.dxf.end.x) * 0.5, (ent.dxf.start.y + ent.dxf.end.y) * 0.5))
@@ -1155,7 +1155,7 @@ def detect_and_align_struct_views(
                 col_pts.append((float(pts[0][0]), float(pts[0][1])))
 
     found_pts: list[tuple[float, float]] = []
-    for ent in iter_filtered_entities(doc_struct, _is_found_layer):
+    for ent in iter_filtered_entities(doc_struct, _is_found_layer, cache_key="found_probe"):
         et = ent.dxftype()
         if et == "LWPOLYLINE":
             pts = list(ent.get_points())

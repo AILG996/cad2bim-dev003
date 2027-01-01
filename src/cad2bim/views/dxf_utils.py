@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 from typing import Iterator
+from cad2bim.obs import counters as _counters
 
 try:
     from ezdxf.lldxf.encoding import decode_mif_to_unicode as _ezdxf_decode_mif
@@ -38,7 +39,8 @@ def decode_dxf_escapes(text: str) -> str:
             try:
                 text = _ezdxf_decode_mif(text)
             except Exception:
-                pass
+                pass  # 刻意静默：图元级异常不可枚举，raise 会让整题失败
+                _counters.note_swallow("dxf_utils.decode_dxf_escapes")
         if "\\M+" in text:
             def _mif_sub(m: re.Match[str]) -> str:
                 enc = _MIF_ENCODING_MAP.get(m.group(1), "gb18030")
@@ -127,7 +129,93 @@ _AXIS_BUBBLE_R_MIN = 150.0
 _AXIS_BUBBLE_R_MAX = 600.0
 
 
-def block_has_axis_bubble_geometry(doc, block_name: str, cache: dict[str, bool]) -> bool:
+# ---------------------------------------------------------------------------
+# 块判定缓存（文档级）
+#
+# 为什么挂在 doc 上：`grid_aligner._extract_axes_in_view` 每次调用都新建一个局部
+# `_axis_block_cache`，而一张结构图会被 9~15 个视图反复取轴 —— 同一个天正轴号块
+# （005 `ST_SHEET_xx`、010 `GGH4FG` 这类）被逐图元重扫十几遍。块定义的判定结果
+# 只取决于 doc + block_name，与视图无关，因此天然可跨视图复用。
+# 生命周期与 `iter_grid_entities` 已有的 `_cad2bim_grid_entity_cache` 一致：
+# 挂在文档对象上，文档释放即回收，不会跨图纸串味。
+# ---------------------------------------------------------------------------
+_BLOCK_CACHE_ATTR = "_cad2bim_block_decision_cache"
+
+# 基准开关：置 False 时退化为「仅调用方局部缓存」的旧行为，用于 A/B 计时。
+DOC_BLOCK_CACHE_ENABLED = True
+
+# 可观测性：证明跨视图复用真的发生了（而不是"看起来该快"）。
+
+# 展开结果缓存（iter_filtered_entities）：同一谓词对同一张图只展开一次。
+_FILTERED_CACHE_ATTR = "_cad2bim_filtered_entities_cache"
+FILTERED_CACHE_ENABLED = True
+_FILTERED_STATS = {"hits": 0, "stored": 0}
+
+
+def filtered_cache_stats() -> dict[str, int]:
+    """返回展开结果缓存计数（hits=命中复用次数，stored=实际展开并入库的次数）。"""
+    return dict(_FILTERED_STATS)
+
+
+def reset_filtered_cache_stats() -> None:
+    for k in _FILTERED_STATS:
+        _FILTERED_STATS[k] = 0
+_BLOCK_CACHE_STATS = {"doc_hits": 0, "local_hits": 0, "scans": 0}
+
+
+def block_cache_stats() -> dict[str, int]:
+    """返回块判定缓存计数快照（doc_hits=跨视图命中，scans=真扫过块定义的次数）。"""
+    return dict(_BLOCK_CACHE_STATS)
+
+
+def reset_block_cache_stats() -> None:
+    """清零计数，供基准脚本与测试各自独立计量。"""
+    for k in _BLOCK_CACHE_STATS:
+        _BLOCK_CACHE_STATS[k] = 0
+
+
+def _doc_block_cache(doc) -> dict[str, bool] | None:
+    """取（或首次挂载）文档级块判定缓存；开关关闭或无法挂载时返回 None（无缓存）。"""
+    if not DOC_BLOCK_CACHE_ENABLED:
+        return None
+    cache = getattr(doc, _BLOCK_CACHE_ATTR, None)
+    if cache is None:
+        cache = {}
+        try:
+            setattr(doc, _BLOCK_CACHE_ATTR, cache)
+        except Exception:  # 极少数 doc 包装对象不允许 setattr：退化为无缓存，不影响正确性
+            _note_swallow("dxf_utils.doc_block_cache_attach")
+            return None
+    return cache
+
+
+def _cache_result(doc_cache: dict[str, bool] | None, caller_cache, key: str, value: bool) -> bool:
+    """把判定结果同时写回文档级缓存与调用方缓存（两者可能是同一个对象）。"""
+    if doc_cache is not None:
+        doc_cache[key] = value
+    if caller_cache is not None and caller_cache is not doc_cache:
+        caller_cache[key] = value
+    return value
+
+
+def _lookup(key: str, doc_cache: dict[str, bool] | None, caller_cache) -> bool | None:
+    """先查文档级（跨视图复用），再查调用方局部表；命中即返回，未命中返回 None。"""
+    if doc_cache is not None and key in doc_cache:
+        _BLOCK_CACHE_STATS["doc_hits"] += 1
+        return doc_cache[key]
+    if caller_cache is not None and caller_cache is not doc_cache and key in caller_cache:
+        _BLOCK_CACHE_STATS["local_hits"] += 1
+        return caller_cache[key]
+    _BLOCK_CACHE_STATS["scans"] += 1
+    return None
+
+
+def _note_swallow(site: str) -> None:
+    """静默吞掉异常的可观测计数（见 cad2bim.obs.counters）。"""
+    _counters.note_swallow(site)
+
+
+def block_has_axis_bubble_geometry(doc, block_name: str, cache: dict[str, bool] | None = None) -> bool:
     """几何结构判据：块内同时含「轴号气泡圆」与「≥2 个合法轴号文字」即视为轴号块。
 
     为什么需要它：`block_contains_grid` 只认块名关键词与轴网图层，而初赛实测把轴号
@@ -137,18 +225,22 @@ def block_has_axis_bubble_geometry(doc, block_name: str, cache: dict[str, bool])
 
     只放宽「从哪儿取输入」：展开出的实体仍要过 `_relevant` 与调用方的轴号正则、
     气泡圆配对、P07 间距门禁，对齐红线一字未动。
+
+    `cache` 现为可选：不传即完全走文档级缓存；传了也仍会读写文档级缓存，
+    调用方的局部表继续有效（向后兼容，行为只增不减）。
     """
     key = f"axisgeom:{block_name}"
-    if key in cache:
-        return cache[key]
+    doc_cache = _doc_block_cache(doc)
+    hit = _lookup(key, doc_cache, cache)
+    if hit is not None:
+        return hit
     try:
         blk = doc.blocks.get(block_name)
     except Exception:
-        cache[key] = False
-        return False
+        _note_swallow("dxf_utils.axis_bubble_get_block")
+        return _cache_result(doc_cache, cache, key, False)
     if blk is None:
-        cache[key] = False
-        return False
+        return _cache_result(doc_cache, cache, key, False)
     n_bubble = 0
     n_label = 0
     scanned = 0
@@ -161,6 +253,7 @@ def block_has_axis_bubble_geometry(doc, block_name: str, cache: dict[str, bool])
             try:
                 r = float(ent.dxf.radius)
             except Exception:
+                _note_swallow("dxf_utils.axis_bubble_radius")
                 continue
             if _AXIS_BUBBLE_R_MIN <= r <= _AXIS_BUBBLE_R_MAX:
                 n_bubble += 1
@@ -168,32 +261,35 @@ def block_has_axis_bubble_geometry(doc, block_name: str, cache: dict[str, bool])
             try:
                 raw = ent.dxf.get("text", "") if et != "MTEXT" else ent.text
             except Exception:
+                _note_swallow("dxf_utils.axis_bubble_text")
                 continue
             if raw and _AXIS_LABEL_RE.match(str(raw).strip()):
                 n_label += 1
         if n_bubble >= 1 and n_label >= 2:
-            cache[key] = True
-            return True
-    cache[key] = False
-    return False
+            return _cache_result(doc_cache, cache, key, True)
+    return _cache_result(doc_cache, cache, key, False)
 
 
-def block_contains_grid(doc, block_name: str, cache: dict[str, bool]) -> bool:
-    """带缓存检查指定块定义是否包含轴网图元（块名含关键词或含 ≥3 个轴网图层图元）。"""
-    if block_name in cache:
-        return cache[block_name]
+def block_contains_grid(doc, block_name: str, cache: dict[str, bool] | None = None) -> bool:
+    """带缓存检查指定块定义是否包含轴网图元（块名含关键词或含 ≥3 个轴网图层图元）。
+
+    `cache` 可选：省略即只用文档级缓存（推荐，跨视图复用）。传入时调用方表仍被写入，
+    旧调用点行为不变。
+    """
+    doc_cache = _doc_block_cache(doc)
+    hit = _lookup(block_name, doc_cache, cache)
+    if hit is not None:
+        return hit
     upper_name = block_name.upper()
     if any(k in upper_name for k in ("AXIS", "GRID")) or ("轴" in block_name):
-        cache[block_name] = True
-        return True
+        return _cache_result(doc_cache, cache, block_name, True)
     try:
         blk = doc.blocks.get(block_name)
     except Exception:
-        cache[block_name] = False
-        return False
+        _note_swallow("dxf_utils.grid_block_get_block")
+        return _cache_result(doc_cache, cache, block_name, False)
     if blk is None:
-        cache[block_name] = False
-        return False
+        return _cache_result(doc_cache, cache, block_name, False)
     grid_lines = 0
     grid_count = 0
     for ent in blk:
@@ -204,13 +300,10 @@ def block_contains_grid(doc, block_name: str, cache: dict[str, bool]) -> bool:
         elif is_grid_bubble_layer(ly):
             grid_count += 1
         if grid_lines >= 1 and grid_count >= 3:
-            cache[block_name] = True
-            return True
-    if block_has_axis_bubble_geometry(doc, block_name, cache):
-        cache[block_name] = True
-        return True
-    cache[block_name] = False
-    return False
+            return _cache_result(doc_cache, cache, block_name, True)
+    if block_has_axis_bubble_geometry(doc, block_name, cache if cache is not None else doc_cache):
+        return _cache_result(doc_cache, cache, block_name, True)
+    return _cache_result(doc_cache, cache, block_name, False)
 
 
 def iter_grid_entities(doc, max_depth: int = 5) -> Iterator:
@@ -270,14 +363,16 @@ def iter_grid_entities(doc, max_depth: int = 5) -> Iterator:
                     try:
                         ent.dxf.layer = eff_ly
                     except Exception:
-                        pass
+                        pass  # 刻意静默：图元级异常不可枚举，raise 会让整题失败
+                        _counters.note_swallow("dxf_utils.iter_grid_entities.walk")
                 yield ent
 
     flattened = list(_walk(doc.modelspace(), 0, None))
     try:
         setattr(doc, cache_attr, (max_depth, flattened))
     except Exception:
-        pass
+        pass  # 刻意静默：图元级异常不可枚举，raise 会让整题失败
+        _counters.note_swallow("dxf_utils.iter_grid_entities.walk#2")
     return iter(flattened)
 
 
@@ -286,103 +381,143 @@ def iter_filtered_entities(
     layer_pred,
     max_depth: int = 2,
     min_hits: int = 2,
+    *,
+    cache_key: str | None = None,
 ) -> Iterator:
     """
     安全遍历模型空间，仅展开确实包含目标图层几何图元的 INSERT 块（带缓存）。
     支持块内 `layer == "0"` 子图元继承父级 `INSERT` 图层（借鉴 P04 展开规则）。
     绝不展开无关家具/植物块，避免大图性能退化。
-    """
-    cache: dict[tuple[str, bool], bool] = {}
 
-    def _block_matches(block_name: str, depth: int, inherited_match: bool = False) -> bool:
-        key = (block_name, inherited_match)
-        if key in cache:
-            return cache[key]
-        try:
-            blk = doc.blocks.get(block_name)
-        except Exception:
-            cache[key] = False
-            return False
-        if blk is None:
-            cache[key] = False
-            return False
-        hits = 0
-        for ent in blk:
-            et = ent.dxftype()
-            if et in ("LINE", "LWPOLYLINE", "SOLID", "HATCH"):
-                ent_ly = ent.dxf.layer
-                if layer_pred(ent_ly) or (ent_ly == "0" and inherited_match):
-                    hits += 1
-                    if hits >= min_hits:
+    `cache_key`：该 `layer_pred` 的**稳定语义标识**。传了就把整份展开结果按
+    `(cache_key, max_depth, min_hits)` 挂到文档对象上复用——同一条 predicate 对同一张图
+    只展开一次（001 端到端 profile 显示 `virtual_entities()` 被调 1.19M 次、占 72% 时间，
+    其中梁图层在 `struct_splitter` 与 `beam_detector` 各完整展开一遍，两处谓词逐字相同）。
+
+    **纪律：同一个 `cache_key` 必须对应完全相同的图层判定语义。**两处调用只要判定结果对任意
+    图层名有一次不同，就绝不能共用 key（例如 `struct_splitter._is_found_layer` 比
+    `slab_detector._is_foundation_layer` 多认 `PILE`，就必须分开）。给错 key 会让下游拿到
+    别的谓词的展开集，属于静默错判，比慢严重得多。返回的是缓存列表的浅拷贝：实体对象本身
+    共享，因此调用方不得就地修改返回实体（本仓库各 detector 只读几何，已核对）。
+    """
+    ck: tuple[str, int, int] | None = (cache_key, max_depth, min_hits) if cache_key else None
+    table: dict | None = None
+    if ck is not None and FILTERED_CACHE_ENABLED:
+        table = getattr(doc, _FILTERED_CACHE_ATTR, None)
+        if table is None:
+            table = {}
+            try:
+                setattr(doc, _FILTERED_CACHE_ATTR, table)
+            except Exception:  # doc 包装对象不允许 setattr：退化为无缓存
+                _note_swallow("dxf_utils.filtered_cache_attach")
+                table = None
+        if table is not None:
+            hit = table.get(ck)
+            if hit is not None:
+                _FILTERED_STATS["hits"] += 1
+                return iter(list(hit))
+
+    def _impl() -> Iterator:
+        cache: dict[tuple[str, bool], bool] = {}
+
+        def _block_matches(block_name: str, depth: int, inherited_match: bool = False) -> bool:
+            key = (block_name, inherited_match)
+            if key in cache:
+                return cache[key]
+            try:
+                blk = doc.blocks.get(block_name)
+            except Exception:
+                cache[key] = False
+                return False
+            if blk is None:
+                cache[key] = False
+                return False
+            hits = 0
+            for ent in blk:
+                et = ent.dxftype()
+                if et in ("LINE", "LWPOLYLINE", "SOLID", "HATCH"):
+                    ent_ly = ent.dxf.layer
+                    if layer_pred(ent_ly) or (ent_ly == "0" and inherited_match):
+                        hits += 1
+                        if hits >= min_hits:
+                            cache[key] = True
+                            return True
+                elif et == "INSERT" and depth < max_depth:
+                    sub_name = ent.dxf.get("name", "")
+                    sub_ly = ent.dxf.layer
+                    sub_inh = layer_pred(sub_ly) or (sub_ly == "0" and inherited_match)
+                    if sub_name and sub_name != block_name and _block_matches(sub_name, depth + 1, sub_inh):
                         cache[key] = True
                         return True
-            elif et == "INSERT" and depth < max_depth:
-                sub_name = ent.dxf.get("name", "")
-                sub_ly = ent.dxf.layer
-                sub_inh = layer_pred(sub_ly) or (sub_ly == "0" and inherited_match)
-                if sub_name and sub_name != block_name and _block_matches(sub_name, depth + 1, sub_inh):
-                    cache[key] = True
-                    return True
-        cache[key] = False
-        return False
+            cache[key] = False
+            return False
 
-    def _resolve_virtual_handle(ent, insert_path: tuple[str, ...]) -> str | None:
-        raw_h = ent.dxf.get("handle", None)
-        if raw_h is not None and str(raw_h).strip():
-            return str(raw_h).strip()
-        src = getattr(ent, "source_of_copy", None)
-        if src is not None:
-            sh = src.dxf.get("handle", None)
-            if sh is not None and str(sh).strip():
-                return str(sh).strip()
-        blk_ref = getattr(ent, "source_block_reference", None)
-        if blk_ref is not None:
-            bh = blk_ref.dxf.get("handle", None)
-            if bh is not None and str(bh).strip():
-                return str(bh).strip()
-        for ph in reversed(insert_path):
-            if ph:
-                return ph
-        return None
+        def _resolve_virtual_handle(ent, insert_path: tuple[str, ...]) -> str | None:
+            raw_h = ent.dxf.get("handle", None)
+            if raw_h is not None and str(raw_h).strip():
+                return str(raw_h).strip()
+            src = getattr(ent, "source_of_copy", None)
+            if src is not None:
+                sh = src.dxf.get("handle", None)
+                if sh is not None and str(sh).strip():
+                    return str(sh).strip()
+            blk_ref = getattr(ent, "source_block_reference", None)
+            if blk_ref is not None:
+                bh = blk_ref.dxf.get("handle", None)
+                if bh is not None and str(bh).strip():
+                    return str(bh).strip()
+            for ph in reversed(insert_path):
+                if ph:
+                    return ph
+            return None
 
-    def _walk(entities, depth: int, inherited_layer: str | None = None, insert_path: tuple[str, ...] = ()) -> Iterator:
-        for ent in entities:
-            et = ent.dxftype()
-            ent_ly = ent.dxf.layer
-            eff_ly = inherited_layer if (inherited_layer and ent_ly == "0") else ent_ly
-            if et == "INSERT":
-                if layer_pred(eff_ly):
-                    yield ent
-                if depth < max_depth:
-                    blk_name = ent.dxf.get("name", "")
-                    if blk_name and _block_matches(blk_name, depth + 1, bool(layer_pred(eff_ly))):
-                        try:
-                            children = list(ent.virtual_entities())
-                        except Exception:
-                            continue
-                        ins_h = ent.dxf.get("handle", None)
-                        ins_tok = str(ins_h).strip() if ins_h is not None and str(ins_h).strip() else ""
-                        next_path = (*insert_path, ins_tok) if ins_tok else insert_path
-                        yield from _walk(children, depth + 1, eff_ly, next_path)
-            else:
-                if layer_pred(eff_ly):
-                    if depth > 0:
-                        if ent_ly == "0" and inherited_layer and ent_ly != eff_ly:
+        def _walk(entities, depth: int, inherited_layer: str | None = None, insert_path: tuple[str, ...] = ()) -> Iterator:
+            for ent in entities:
+                et = ent.dxftype()
+                ent_ly = ent.dxf.layer
+                eff_ly = inherited_layer if (inherited_layer and ent_ly == "0") else ent_ly
+                if et == "INSERT":
+                    if layer_pred(eff_ly):
+                        yield ent
+                    if depth < max_depth:
+                        blk_name = ent.dxf.get("name", "")
+                        if blk_name and _block_matches(blk_name, depth + 1, bool(layer_pred(eff_ly))):
                             try:
-                                ent.dxf.layer = eff_ly
+                                children = list(ent.virtual_entities())
                             except Exception:
-                                pass
-                        resolved_h = _resolve_virtual_handle(ent, insert_path)
-                        if resolved_h is not None and ent.dxf.get("handle", None) is None:
-                            try:
-                                ent.dxf.handle = resolved_h
-                            except Exception:
-                                pass
-                        if insert_path:
-                            try:
-                                setattr(ent, "_cad2bim_insert_path", [h for h in insert_path if h])
-                            except Exception:
-                                pass
-                    yield ent
+                                continue
+                            ins_h = ent.dxf.get("handle", None)
+                            ins_tok = str(ins_h).strip() if ins_h is not None and str(ins_h).strip() else ""
+                            next_path = (*insert_path, ins_tok) if ins_tok else insert_path
+                            yield from _walk(children, depth + 1, eff_ly, next_path)
+                else:
+                    if layer_pred(eff_ly):
+                        if depth > 0:
+                            if ent_ly == "0" and inherited_layer and ent_ly != eff_ly:
+                                try:
+                                    ent.dxf.layer = eff_ly
+                                except Exception:
+                                    pass  # 刻意静默：图元级异常不可枚举，raise 会让整题失败
+                                    _counters.note_swallow("dxf_utils.iter_filtered_entities.walk#3")
+                            resolved_h = _resolve_virtual_handle(ent, insert_path)
+                            if resolved_h is not None and ent.dxf.get("handle", None) is None:
+                                try:
+                                    ent.dxf.handle = resolved_h
+                                except Exception:
+                                    pass  # 刻意静默：图元级异常不可枚举，raise 会让整题失败
+                                    _counters.note_swallow("dxf_utils.iter_filtered_entities.walk#4")
+                            if insert_path:
+                                try:
+                                    setattr(ent, "_cad2bim_insert_path", [h for h in insert_path if h])
+                                except Exception:
+                                    pass  # 刻意静默：图元级异常不可枚举，raise 会让整题失败
+                                    _counters.note_swallow("dxf_utils.iter_filtered_entities.walk#5")
+                        yield ent
 
-    yield from _walk(doc.modelspace(), 0, None, ())
+        yield from _walk(doc.modelspace(), 0, None, ())
+
+    items = list(_impl())
+    if ck is not None and FILTERED_CACHE_ENABLED and table is not None:
+        table[ck] = items
+        _FILTERED_STATS["stored"] += 1
+    return iter(items)

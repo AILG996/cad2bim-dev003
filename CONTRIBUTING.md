@@ -24,6 +24,17 @@
    ```
    确保原有全部测试零回退，且新增核心逻辑附带纯合成单元测试（不依赖公开原图）。
 3. **几何与指标验证**（涉及识别/导出改动时）：重跑五题批跑与隔离评测，确认水密回读 `failed_element_count == 0` 并记录改动前后五题 × 八类 P/R/F1 对比。
+4. **历史批次产物的测试必须挂守卫**：`artifacts/` 被 `.gitignore` 整目录排除，不随仓库分发。凡读取某个具体跑批目录
+   （如 `artifacts/codex_acceptance/<时间戳>/...`）的测试，一律加 `@needs_artifacts(...)`（见 `tests/artifact_gate.py`）：
+   产物缺失时诚实 `skip` 并在 reason 里写出缺哪个目录、怎么补；**不许让它 `FileNotFoundError` 红在报告上**，
+   也不许为了绿灯直接删测试。本机/CI 已备好产物时，用 `$env:CAD2BIM_REQUIRE_ARTIFACTS = "1"` 让同一守卫改为报错，
+   防止"本该真跑的回归"被长期静默成 skip。
+5. **默认参数不得写死某一次跑批**：批次路径用 `cad2bim.io.runs.latest_report()` 取最新合法批次；
+   题号/层号用 `runs.pick()`——显式传入优先并校验、候选唯一才自动、歧义一律报错列出可选值。
+   禁止 `def process(cid="001")` 这类"忘传参数就静默跑某一题某一层"的默认值。
+6. **刻意的 `except Exception` 必须可观测**：图元级解析异常种类不可枚举，允许静默跳过（不回改成 raise），
+   但必须紧跟 `_counters.note_swallow("<模块>.<函数>")`（见 `cad2bim.obs`），使"某图大面积解析失败"
+   能从静默的构件数变少变成可读的计数。
 
 ## 四、分支与 Commit 规范
 

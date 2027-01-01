@@ -114,3 +114,15 @@ PYTHONPATH=src .venv/bin/python -m cad2bim.p11 --case-dir data/sample/001 --arti
 3. P11 目前只覆盖“中间楼层板面~板面”的墙柱视图（001 的 F2）；F1 基顶、F3 屋面层需补标高口径后才能纳入。
 4. 批跑默认 `workers=1`；建议 `workers=3–4`，每进程约 0.6–1.5 GB 内存，机器 16 GB 足够；不要把 workers 开到 8+。
 5. 本轮没有改 `reference.ifc` 隔离、P08/P09/P10 校验口径和硬编码红线；所有生成链路仍未读取 reference.ifc。
+
+## 七、第七轮整改（2026-12-27）
+
+本轮不做识别判据改动，只做可移植性、可观测性与默认参数防呆：
+
+- 全量回归 `18 failed / 532 passed / 32 skipped / 64.58s` → **`0 failed / 545 passed / 50 skipped / 31.95s`**（搬到主仓最新 `main` = `75561c8`/R285 后复跑 `0 failed / 546 passed / 50 skipped / 30.35s`）（18 个红字的真因是测试读本机 `artifacts/` 时间戳批次目录，已改为显式 skip 契约）
+- 轴号块判据加文档级缓存：A/B 实测 **4.80×–26.33×**，判据逐位一致；但该环节占单题端到端 < 1.3%，**端到端墙钟无可测变化**
+- `p11`/`p25` 去掉「忘传参数就静默跑 001/F2」的默认值，新增 `cad2bim.io.runs`
+- 新增 `cad2bim.obs.counters`，10 处刻意静默的 `except Exception` 变为可计数
+- 十题端到端逐类构件数、有效件数、水密体积**零变化**
+
+完整取证与下一步判据见 [docs/member/第七轮整改_20261227.md](docs/member/第七轮整改_20261227.md)。
