@@ -84,7 +84,7 @@ def parse_special(sentence: str) -> dict:
 def read_spec(path: Path, case_id: str, adapter: Callable = parse_special) -> dict:
     lines = path.read_text(encoding="utf-8-sig").splitlines()
     title_line, title = field(lines, r"^#\s+.*?(\d{3})\s*$", "标题题号")
-    output_line, output = field(lines, r"输出\s*[\x60]?(\d{3})\.ifc\b", "输出文件名")
+    output_line, output = field(lines, r"(?:输出|提交)\s*[\x60]?(\d{3})\.ifc\b", "输出文件名")
     for n, match, label in [(title_line, title, "标题"), (output_line, output, "输出文件")]:
         require(match[1] == case_id, f"第 {n} 行{label}题号为 {match[1]}，目录为 {case_id}")
     spec = parse_instruction(path)
@@ -95,7 +95,11 @@ def read_spec(path: Path, case_id: str, adapter: Callable = parse_special) -> di
         evidence[key] = source(lines, n)
         return m
 
-    one("unit", r"图纸单位为\s*(毫米|米|厘米|mm|cm|m)(?=[。，\s]|$)", "图纸单位")
+    one(
+        "unit",
+        r"(?:图纸|输入\s*DXF|DXF)[^。\n]{0,40}?单位为\s*(毫米|米|厘米|mm|cm|m)(?=[。，\s]|$)",
+        "图纸单位",
+    )
     formats = one(
         "allowed_schemas",
         r"文件仅支持\s*((?:IFC2X3|IFC4)(?:\s*或\s*(?:IFC2X3|IFC4))*)(?=[（。，\s]|$)",
@@ -104,7 +108,11 @@ def read_spec(path: Path, case_id: str, adapter: Callable = parse_special) -> di
     units = one("output_units", r"可用(毫米|米)(?:或(毫米|米))?，并在文件中声明单位", "输出单位")
     required = one("required", r"建出([^。]+)。", "建模范围")
     excluded = one("exclusions", r"(?:^|。)([^。]+?)不用建。", "排除范围")
-    level = one("datum_mm", r"首层完成面(?:标高)?为\s*(-?\d+(?:\.\d+)?)\s*(毫米|米)", "标高基准")
+    level = one(
+        "datum_mm",
+        r"首层(?:建筑)?完成面(?:(?:标高)?为|\s*±\s*0(?:\.0+)?\s*对应\s*Z\s*=\s*)\s*(-?\d+(?:\.\d+)?)\s*(毫米|米)?",
+        "标高基准",
+    )
     for key, token in [
         ("origin_axes", "平面原点"),
         ("pos_x_axes", r"正\s*X\s*由"),
@@ -114,13 +122,14 @@ def read_spec(path: Path, case_id: str, adapter: Callable = parse_special) -> di
             key, token, {"origin_axes": "原点轴号", "pos_x_axes": "正 X 方向", "pos_y_axes": "正 Y 方向"}[key]
         )
     xy = None
-    if any("坐标为" in line for line in lines):
+    if any(re.search(r"交点在建筑\s*DXF\s*中的坐标为", line) for line in lines):
         m = one(
             "optional_origin_xy_mm",
             r"交点在建筑\s*DXF\s*中的坐标为\s*[(（]\s*(-?\d+(?:\.\d+)?)[,，]\s*(-?\d+(?:\.\d+)?)\s*[)）]\s*(毫米|米)",
             "原点坐标",
         )
         xy = [_to_mm(v, m[3]) for v in m.groups()[:2]]
+    ref_offset = (spec.get("origin_info") or {}).get("ref_storey_offset")
 
     spacings = spec["axis_spacings_mm"]
     distances: dict[tuple[str, ...], float] = {}
@@ -185,7 +194,9 @@ def read_spec(path: Path, case_id: str, adapter: Callable = parse_special) -> di
         exclusions=exclusions,
         origin_rule=spec["origin_info"]["storey_hint"] + " " + " × ".join(spec["origin_axes"]),
         optional_origin_xy_mm=xy,
-        datum_mm=_to_mm(level[1], level[2]),
+        ref_storey_offset=ref_offset,
+        datum_mm=_to_mm(level[1], level[2] or "毫米"),
+        competition_pack=any("严禁人工翻模" in line or "初赛阶段" in line for line in lines),
         choices=options,
         restrictions=restrictions,
         rules=rules,

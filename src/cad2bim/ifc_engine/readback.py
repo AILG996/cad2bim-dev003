@@ -1,7 +1,6 @@
 """独立打开 IFC4 并检查空间树、来源、闭合体和手算偏差。所有距离均为世界坐标毫米。"""
 
 from collections import Counter
-from hashlib import sha256
 from pathlib import Path
 
 import ifcopenshell
@@ -12,14 +11,11 @@ from ifcopenshell.util.placement import get_local_placement
 import numpy as np
 import trimesh
 
+from cad2bim.common import sha256_file as digest
 from cad2bim.ifc_engine.records import finite
 
 DIST_MM = 1.0
 VOL_M3 = 1e-12
-
-
-def digest(path: Path):
-    return sha256(path.read_bytes()).hexdigest()
 
 
 def measure(vertices_mm, faces):

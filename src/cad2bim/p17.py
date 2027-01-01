@@ -2,20 +2,17 @@
 
 import argparse
 from datetime import datetime
-import hashlib
 from pathlib import Path
 import sys
 import webbrowser
 
+from cad2bim.common import sha256_file as sha256
 from cad2bim.geo.column_sections import one, require
 from cad2bim.geo.curtains import (
-    FACADE_EAST_MM,
-    FACADE_NORTH_MM,
-    FACADE_SOUTH_MM,
-    FACADE_WEST_MM,
     build,
     calibrate,
     demos,
+    derive_facade_bounds,
     halves,
     one_floor,
     plan_axes,
@@ -26,29 +23,22 @@ from cad2bim.geo.framing_sources import DrawingSet
 from cad2bim.p02 import dump, embedded, load
 
 
-def sha256(path):
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def side_view(opening, facade, *, allow_stepped_facade=False):
+def side_view(opening, facade, *, allow_stepped_facade=False, facade_bounds=None):
+    b = facade_bounds or derive_facade_bounds([])
     start, end = opening["start_mm"][:2], opening["end_mm"][:2]
     if facade["vertical"]:
         if abs(start[0] - end[0]) > 1:
             return False
         if facade["side"] == "西":
-            return start[0] <= FACADE_WEST_MM
-        return start[0] >= FACADE_EAST_MM
+            return start[0] <= b["west"]
+        return start[0] >= b["east"]
     if abs(start[1] - end[1]) > 1:
         return False
     if facade["side"] == "南":
         if allow_stepped_facade:
-            return start[1] < FACADE_NORTH_MM - 2000.0
-        return start[1] <= FACADE_SOUTH_MM
-    return start[1] >= FACADE_NORTH_MM
+            return start[1] < b["north"] - 2000.0
+        return start[1] <= b["south"]
+    return start[1] >= b["north"]
 
 
 def process(
@@ -104,17 +94,31 @@ def process(
     heights = storey_height(ds.lv["floors"])
     base, actual_height = storey_window(ds.lv["floors"], storey_id)
     stepped = allow_stepped_facade
-    views = [row for row in plans["views"] if "立面" in row["title"]]
-    require(len(views) == 2, "建筑立面图框数量不符")
+    views = [row for row in plans["views"] if "立面" in row["title"] and not row.get("exclusion")]
+    if not allow_empty:
+        require(views, "建筑立面图框缺失")
+    facade_bounds = derive_facade_bounds(drawing["gaps"])
     elevations = []
     for view in views:
-        for number, half in enumerate(halves(flat, view["bbox_mm"])):
+        try:
+            view_groups = halves(flat, view["bbox_mm"], allow_single=True)
+        except ValueError:
+            if allow_empty:
+                continue
+            raise
+        for number, half in enumerate(view_groups):
+            try:
+                cal = calibrate(flat, view["bbox_mm"], half, axes, heights)
+            except ValueError:
+                if allow_empty:
+                    continue
+                raise
             elevations.append(
                 dict(
                     sheet=view["sheet_number"],
                     half=number,
                     rows=flat,
-                    cal=calibrate(flat, view["bbox_mm"], half, axes, heights),
+                    cal=cal,
                 )
             )
     bands, dedupe, summary, facades = build(
@@ -139,7 +143,8 @@ def process(
                 category=row["category"],
             )
             for row in openings
-            if row.get("z_bottom_mm") is not None and side_view(row, facade, allow_stepped_facade=stepped)
+            if row.get("z_bottom_mm") is not None
+            and side_view(row, facade, allow_stepped_facade=stepped, facade_bounds=facade_bounds)
         ]
     summary.update(
         version="P17.1",

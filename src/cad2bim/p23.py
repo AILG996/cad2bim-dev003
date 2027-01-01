@@ -2,24 +2,16 @@
 
 import argparse
 from datetime import datetime
-import hashlib
 from pathlib import Path
 import sys
 import webbrowser
 
+from cad2bim.common import sha256_file as sha256
 from cad2bim.geo.column_sections import require
 from cad2bim.geo.fullmodel import demos, merge
 from cad2bim.geo.structure import load as load_structure
 from cad2bim.p02 import dump, embedded, load
 from cad2bim.review3d import build as build_3d
-
-
-def sha256(path):
-    value = hashlib.sha256()
-    with Path(path).open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1 << 20), b""):
-            value.update(chunk)
-    return value.hexdigest()
 
 
 def _resolve_dir(explicit, fallback, label):

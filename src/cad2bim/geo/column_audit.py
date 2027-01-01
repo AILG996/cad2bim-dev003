@@ -45,8 +45,18 @@ def axis_point(doc, axes):
     values = []
     for i, axis in enumerate(axes):
         line, xy = original(doc, axis["line_id"])
-        check(line.dxftype() == "LINE", "轴线类型")
-        a, b = xy(line.dxf.start), xy(line.dxf.end)
+        if line.dxftype() == "LINE":
+            a, b = xy(line.dxf.start), xy(line.dxf.end)
+        else:
+            check(
+                line.dxftype() == "LWPOLYLINE"
+                and not line.closed
+                and len(line) == 2
+                and all(bulge == 0 for (bulge,) in line.get_points("b")),
+                "轴线类型（仅支持直线或开放两点无弧多段线）",
+            )
+            # 先从多段线自身的 OCS 转到块内坐标，再沿原句柄路径逐级变换。
+            a, b = map(xy, line.vertices_in_wcs())
         check(abs(a[i] - b[i]) < 1e-5 and abs(a[1 - i] - b[1 - i]) > 1500, "轴线方向")
         if not axis.get("auxiliary"):
             check(

@@ -2,22 +2,14 @@
 
 import argparse
 from datetime import datetime
-import hashlib
 from pathlib import Path
 import sys
 import webbrowser
 
+from cad2bim.common import sha256_file as sha256
 from cad2bim.geo.column_sections import require
 from cad2bim.geo.handoff import build, demos, verify_inputs
 from cad2bim.p02 import dump, embedded, load
-
-
-def sha256(path):
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def latest(pattern):
@@ -103,13 +95,26 @@ def process(root=Path("artifacts"), *, p20=None, p01=None, p07=None, p27=None):
     require(len(cases) > 0, "P01 题包为空")
     reports = {"P01": manifest}
     folders = {"P01": p01_dir}
-    for number in range(2, 8):
-        if number == 7 and p07 is not None:
-            folder = Path(p07).resolve()
-            if folder.is_file():
-                folder = folder.parent
-        else:
-            folder = latest(f"artifacts/p0{number}/*/*/report.json")
+    p20_dir = Path(p20).resolve() if p20 else latest("artifacts/p20/*/*/report.json")
+    p20_p07 = load(p20_dir / "report.json").get("p07") if p20_dir is not None else None
+    if p07 is not None:
+        p07_folder = Path(p07).resolve()
+        if p07_folder.is_file():
+            p07_folder = p07_folder.parent
+    elif p20_p07:
+        p07_folder = Path(p20_p07).resolve().parent
+    else:
+        p07_folder = latest("artifacts/p07/*/*/report.json")
+    folders["P07"] = p07_folder
+    reports["P07"] = load(p07_folder / "report.json")
+    require(
+        len(reports["P07"].get("complete_cases", [])) == len(cases),
+        "P07 未覆盖题包全部题目",
+    )
+    for number in range(6, 1, -1):
+        parent_key = f"p0{number}_report"
+        parent_path = reports[f"P0{number + 1}"].get(parent_key)
+        folder = Path(parent_path).resolve().parent if parent_path else latest(f"artifacts/p0{number}/*/*/report.json")
         folders[f"P0{number}"] = folder
         reports[f"P0{number}"] = load(folder / "report.json")
         require(
@@ -117,7 +122,6 @@ def process(root=Path("artifacts"), *, p20=None, p01=None, p07=None, p27=None):
             f"P0{number} 未覆盖题包全部题目",
         )
 
-    p20_dir = Path(p20).resolve() if p20 else latest("artifacts/p20/*/*/report.json")
     downstream_folders, downstream = _trace_downstream_from_p20(p20_dir)
     p20_report = downstream["P20"]
     if p20_report.get("p07"):

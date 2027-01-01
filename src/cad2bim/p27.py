@@ -22,6 +22,7 @@ FORBIDDEN_TOKENS = (
     "反重力工作成品区",
     "isolated_v01",
     "pipeline_v01",
+    "/cad2bim/pipeline/",
     "batch_v01",
     "codex_bridge",
     "/cad2bim/eval/",
@@ -35,7 +36,7 @@ def guard(event, args):
             raise PermissionError("P27 阶段 A 生成与导出禁止访问 " + name)
 
 
-def build_viewer3d(model_doc, out_html: Path):
+def build_viewer3d(model_doc, out_html: Path, *, note: str | None = None):
     from cad2bim.p02 import embedded
     from cad2bim.review3d import build as build_3d
 
@@ -45,9 +46,10 @@ def build_viewer3d(model_doc, out_html: Path):
         f"P27 · {model_doc['case_key']} · {len(model_doc['components'])} 条记录 · "
         f"{three['solids']} 几何体（不含标准答案）"
     )
-    three["note"] = (
-        "P25 多层结构 + P26 三层独立围护 + P18 楼梯栏杆整楼合拢；"
-        "F1 确认无结构楼板；RF 仅局部 6 片坡屋面放行；待人工验收。"
+    three["note"] = note or (
+        f"{model_doc['case_key']} · P25 多层结构 + P26 多层独立围护"
+        + (" + P18 楼梯栏杆整楼合拢；" if model_doc.get("p18") else "（P18 待核）；")
+        + "待人工验收。"
     )
     template = Path(__file__).with_name("p23.html").read_text("utf8")
     out_html.write_text(template.replace("/*DATA*/", embedded(three)), "utf8")
@@ -66,7 +68,12 @@ def _snapshot_file(src: Path, dst: Path, digest_fn):
     return None
 
 
-def run_stage_a(p26_dir: Path, root: Path = Path("artifacts/codex_acceptance")):
+def run_stage_a(
+    p26_dir: Path,
+    root: Path = Path("artifacts/codex_acceptance"),
+    *,
+    out_ifc_name: str = "model.ifc",
+):
     from cad2bim.geo.column_sections import require
     from cad2bim.geo.p27_export import (
         digest,
@@ -103,7 +110,7 @@ def run_stage_a(p26_dir: Path, root: Path = Path("artifacts/codex_acceptance")):
     require(snaps["model_full"]["sha256"] == src_model_sha, "模型快照哈希不一致")
 
     # 2. 整楼真实 IFC4 导出
-    ifc_path = run_dir / "model.ifc"
+    ifc_path = run_dir / out_ifc_name
     export_summary, mapping, expected_table = export_full_model_to_ifc(model_doc, ifc_path)
     dump(run_dir / "mapping.json", mapping)
     dump(run_dir / "expected.json", expected_table)
@@ -121,12 +128,20 @@ def run_stage_a(p26_dir: Path, root: Path = Path("artifacts/codex_acceptance")):
     require(adversarial["ok"], f"错例对抗验证未全部检出: {adversarial['checks']}")
 
     # 5. 生成离线交互 3D 查看产物（不含标准答案，不做视频/动画）
-    viewer_info = build_viewer3d(model_doc, run_dir / "viewer3d.html")
+    col_sids = p25_report.get("column_storeys") or []
+    rf_info = p25_report.get("rf_status") or {}
+    coverage_note = (
+        f"{model_doc['case_key']} 按实图覆盖柱层 {col_sids} / 梁板层 {p25_report.get('framing_storeys') or []}"
+        f" / 围护层 {sorted((p26_report.get('per_storey_runs') or {}).keys())}"
+        f"（{rf_info.get('storey_id', 'RF')} 局部屋面片={rf_info.get('local_meshes', 0)}，"
+        f"P18={'已合拢' if p26_report.get('p18') else '待核'}）"
+    )
+    viewer_info = build_viewer3d(model_doc, run_dir / "viewer3d.html", note=coverage_note + "；待人工验收。")
 
-    # 6. 生成待审计候选清单（经子智能体 1 审计通过后再写正式不可变 frozen.json）
+    # 6. 生成待审计候选清单（经审计通过后再写正式不可变 frozen.json）
     file_names = [
         "model_full.json",
-        "model.ifc",
+        out_ifc_name,
         "mapping.json",
         "expected.json",
         "export_report.json",
@@ -156,7 +171,7 @@ def run_stage_a(p26_dir: Path, root: Path = Path("artifacts/codex_acceptance")):
         source_model_sha256=src_model_sha,
         model_path="model_full.json",
         sha256=digest(run_dir / "model_full.json"),
-        ifc_path="model.ifc",
+        ifc_path=out_ifc_name,
         ifc_sha256=digest(ifc_path),
         components=len(model_doc["components"]),
         aggregate_parents=export_summary["aggregate_parents"],
@@ -169,12 +184,12 @@ def run_stage_a(p26_dir: Path, root: Path = Path("artifacts/codex_acceptance")):
         viewer3d=viewer_info,
         chain=dict(
             P07=str(Path(p26_report["p07_report"]).parent),
-            P18=str(p26_report["p18"]),
+            P18=(str(p26_report["p18"]) if p26_report.get("p18") else None),
             P25=str(p25_dir),
             P26=str(p26_dir),
             P27=str(run_dir),
         ),
-        drawing_coverage_note="001 已按实图覆盖 F1–F3 结构与围护（F1 确认无结构楼板，RF 仅局部 6 片坡屋面放行）；002–005 仅到 P07",
+        drawing_coverage_note=coverage_note,
         files=files,
     )
     dump(run_dir / "freeze_candidate.json", candidate)

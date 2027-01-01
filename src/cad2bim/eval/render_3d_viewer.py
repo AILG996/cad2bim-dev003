@@ -26,6 +26,11 @@ import ifcopenshell.geom
 import numpy as np
 
 from cad2bim.eval.compare_v01 import ALL_CATS, CAT_LABELS_CN, IFC_CLASS_TO_CAT
+from cad2bim.pipeline.run_registry import (
+    now_local_iso,
+    read_conversion_metadata,
+    resolve_latest_run_dir,
+)
 
 MAX_TRIS_PER_BUCKET = 100000  # 仅限制参考侧超高面数构件；我方 pred 侧 100% 无损全量显示
 
@@ -151,8 +156,13 @@ def _build_case_payload(case_id: str, pred_ifc: Path, ref_ifc: Path, all_case_id
         for cat in ALL_CATS:
             buffers[side][cat] = _quantize_to_b64(merged[side][cat], bmin, bspan)
 
+    conv_meta = read_conversion_metadata(pred_ifc.parent, ifc_path=pred_ifc)
     return {
         "case_id": case_id,
+        "run_id": conv_meta["run_id"],
+        "conversion_generated_at": conv_meta["generated_at"],
+        "viewer_generated_at": now_local_iso(),
+        "pred_ifc": str(pred_ifc),
         "all_case_ids": all_case_ids,
         "cats": ALL_CATS,
         "bbox_min": [float(x) for x in bmin],
@@ -189,6 +199,11 @@ HTML_TEMPLATE = """<!doctype html>
   }
   .topbar .left, .topbar .right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .title { font-weight: 700; font-size: 14px; }
+  .meta-badge {
+    display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px;
+    background: rgba(56, 189, 248, 0.14); border: 1px solid rgba(56, 189, 248, 0.35);
+    color: #bae6fd; font-family: ui-monospace, Consolas, monospace;
+  }
   .pill {
     display: inline-block; padding: 4px 10px; border-radius: 6px; font-size: 12px;
     color: var(--text); text-decoration: none; background: var(--btn); border: 1px solid var(--border); cursor: pointer;
@@ -246,6 +261,7 @@ HTML_TEMPLATE = """<!doctype html>
     <div class="left">
       <a class="pill" href="../v09_验收报告.html">← 返回 v0.9 验收报告</a>
       <span class="title" id="titleText">题 __CASE_ID__ · 离线 3D 对比</span>
+      <span class="meta-badge" id="metaBadge"></span>
     </div>
     <div class="right" id="caseLinks"></div>
   </div>
@@ -384,6 +400,12 @@ function mat4LookAt(eye, target, up) {
 }
 
 // 渲染 UI 导航与侧边栏
+const metaBadgeEl = document.getElementById("metaBadge");
+if (metaBadgeEl) {
+  const rid = MODEL_DATA.run_id || "-";
+  const ts = MODEL_DATA.conversion_generated_at || "-";
+  metaBadgeEl.textContent = `批次 ${rid} · 转换 ${ts}`;
+}
 const caseLinksEl = document.getElementById("caseLinks");
 MODEL_DATA.all_case_ids.forEach(cid => {
   const a = document.createElement("a");
@@ -761,8 +783,13 @@ function draw() {
 
 
 def render_3d_viewers(out_root: str | Path, pack_dir: str | Path, case_ids: list[str] | None = None) -> list[Path]:
-    root = Path(out_root).resolve()
+    root = resolve_latest_run_dir(out_root)
     pack = Path(pack_dir).resolve()
+    run_meta = read_conversion_metadata(root)
+    print(
+        f"[3d_viewer] 自动锁定最新转换批次：{root} | "
+        f"run_id={run_meta['run_id']} | conversion_generated_at={run_meta['generated_at'] or '-'}"
+    )
 
     if case_ids is None:
         batch_path = root / "batch_v01_summary.json"

@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
-import json
 import os
 import sys
 import time
@@ -23,8 +22,22 @@ import zipfile
 from pathlib import Path
 
 from cad2bim.adapters.codex_bridge import EVIDENCE_POLICIES
+from cad2bim.agent import (
+    VALID_AI_COMMIT_POLICIES,
+    VALID_MODES as VALID_AI_MODES,
+)
+from cad2bim.agent.disambiguator import scrub_secrets
 from cad2bim.defaults import IGNORED_REFERENCE_FILENAME
+from cad2bim.ifc_engine.builder import VALID_WALL_OPENING_MODES
 from cad2bim.io.manifest import scan_case_dirs
+from cad2bim.pipeline.run_registry import (
+    BATCH_SUMMARY_FILENAME,
+    RUN_META_FILENAME,
+    make_run_timestamp,
+    prepare_timestamped_run_dir,
+    write_json_atomic,
+    write_latest_pointer,
+)
 from cad2bim.pipeline_v01 import run_pipeline_v01
 
 
@@ -34,6 +47,12 @@ def _run_one(payload: dict) -> dict:
     out_path = Path(payload["out_path"])
     do_eval = payload["do_eval"]
     evidence_policy = payload.get("evidence_policy", "balanced")
+    ai_mode = payload.get("ai_mode", "offline_deterministic")
+    ai_commit_policy = payload.get("ai_commit_policy", "off")
+    wall_opening_mode = payload.get("wall_opening_mode", "elevation_extrusion")
+    consolidate_walls = bool(payload.get("consolidate_walls", True))
+    max_visual_rechecks = int(payload.get("max_visual_rechecks", 0))
+    run_id = payload.get("run_id")
     cid = entry["case_id"]
     cdir = Path(entry["case_dir"])
     odir = out_path / cid
@@ -42,12 +61,29 @@ def _run_one(payload: dict) -> dict:
         "case_key": entry["case_key"],
         "status": "failed",
         "evidence_policy": evidence_policy,
+        "ai_mode": ai_mode,
+        "ai_commit_policy": ai_commit_policy,
+        "wall_opening_mode": wall_opening_mode,
+        "run_id": run_id,
     }
     t0 = time.perf_counter()
     try:
-        summary = run_pipeline_v01(cdir, odir, evidence_policy=evidence_policy)
+        summary = run_pipeline_v01(
+            cdir,
+            odir,
+            evidence_policy=evidence_policy,
+            run_id=run_id,
+            ai_mode=ai_mode,
+            ai_commit_policy=ai_commit_policy,
+            wall_opening_mode=wall_opening_mode,
+            consolidate_walls=consolidate_walls,
+            max_visual_rechecks=max_visual_rechecks,
+        )
         row.update({
             "status": "ok",
+            "run_id": summary.get("run_id") or run_id,
+            "generated_at": summary.get("generated_at"),
+            "ifc_mtime": summary.get("ifc_mtime"),
             "elapsed_seconds": summary["elapsed_seconds"],
             "views_detected": summary["views_detected"],
             "storey_count": len(summary.get("storeys", [])),
@@ -57,6 +93,9 @@ def _run_one(payload: dict) -> dict:
             "f1_spacing_checks": summary.get("f1_spacing_checks", []),
             "anti_hallucination": summary.get("anti_hallucination", {}),
             "held_count": summary.get("held_count", 0),
+            "contract_passed": summary.get("contract_passed"),
+            "contract_violation_count": summary.get("contract_violation_count", 0),
+            "envelope_rescued_count": summary.get("envelope_rescued_count", 0),
             "valid_element_count": summary["verify_readback"]["valid_element_count"],
             "failed_element_count": summary["verify_readback"]["failed_element_count"],
             "total_watertight_volume_m3": summary["verify_readback"]["total_watertight_volume_m3"],
@@ -72,6 +111,8 @@ def _run_one(payload: dict) -> dict:
                 cats = ev["categories"]
                 row["eval"] = {
                     "approx_total_score_100": ev["approx_total_score_100"],
+                    "instance_approx_score_100": ev.get("instance_approx_score_100"),
+                    "bim_edit_3axis": ev.get("bim_edit_3axis"),
                     "wall_p": cats["wall"]["precision"],
                     "wall_r": cats["wall"]["recall"],
                     "wall_f1": cats["wall"]["f1"],
@@ -93,8 +134,9 @@ def _run_one(payload: dict) -> dict:
                 }
             row["category_counts"] = summary.get("category_counts", {})
     except Exception as exc:
-        row["error"] = f"{type(exc).__name__}: {exc}"
-        row["traceback"] = traceback.format_exc()
+        row["status"] = "failed"
+        row["error"] = scrub_secrets(f"{type(exc).__name__}: {exc}")
+        row["traceback"] = scrub_secrets(traceback.format_exc())
     row["wall_seconds"] = round(time.perf_counter() - t0, 2)
     return row
 
@@ -129,12 +171,39 @@ def run_batch_v01(
     workers: int = 1,
     package_zip: str | Path | None = None,
     evidence_policy: str = "balanced",
+    timestamped: bool = True,
+    run_prefix: str = "run",
+    ai_mode: str = "offline_deterministic",
+    ai_commit_policy: str = "off",
+    wall_opening_mode: str = "elevation_extrusion",
+    consolidate_walls: bool = True,
+    max_visual_rechecks: int = 0,
 ) -> dict:
     if evidence_policy not in EVIDENCE_POLICIES:
         raise ValueError(f"不支持的证据策略: {evidence_policy!r}，仅允许 {EVIDENCE_POLICIES}")
+    if ai_mode not in VALID_AI_MODES:
+        raise ValueError(f"不支持的 AI 模式: {ai_mode!r}，仅允许 {sorted(VALID_AI_MODES)}")
+    if ai_commit_policy not in VALID_AI_COMMIT_POLICIES:
+        raise ValueError(
+            f"不支持的 AI 提交策略: {ai_commit_policy!r}，仅允许 {sorted(VALID_AI_COMMIT_POLICIES)}"
+        )
+    if wall_opening_mode not in VALID_WALL_OPENING_MODES:
+        raise ValueError(
+            f"不支持的墙洞口导出模式: {wall_opening_mode!r}，仅允许 {sorted(VALID_WALL_OPENING_MODES)}"
+        )
     pack_path = Path(pack_dir).resolve()
-    out_path = Path(out_root).resolve()
-    out_path.mkdir(parents=True, exist_ok=True)
+    base_out_root = Path(out_root).resolve()
+    start_ts = make_run_timestamp()
+    batch_run_id = start_ts["run_id"]
+    start_iso = start_ts["generated_at"]
+
+    if timestamped:
+        run_dir, batch_run_id = prepare_timestamped_run_dir(
+            base_out_root, prefix=run_prefix, run_id=batch_run_id
+        )
+    else:
+        run_dir = base_out_root
+        run_dir.mkdir(parents=True, exist_ok=True)
 
     scan = scan_case_dirs(pack_path, pack_id=pack_path.name)
     case_entries = scan["cases"]
@@ -143,7 +212,18 @@ def run_batch_v01(
         case_entries = [c for c in case_entries if c["case_id"] in wanted]
 
     payloads = [
-        {"entry": entry, "out_path": str(out_path), "do_eval": do_eval, "evidence_policy": evidence_policy}
+        {
+            "entry": entry,
+            "out_path": str(run_dir),
+            "do_eval": do_eval,
+            "evidence_policy": evidence_policy,
+            "ai_mode": ai_mode,
+            "ai_commit_policy": ai_commit_policy,
+            "wall_opening_mode": wall_opening_mode,
+            "consolidate_walls": consolidate_walls,
+            "max_visual_rechecks": int(max_visual_rechecks),
+            "run_id": batch_run_id,
+        }
         for entry in case_entries
     ]
     if workers <= 1 or len(payloads) <= 1:
@@ -170,7 +250,8 @@ def run_batch_v01(
                         "case_id": entry["case_id"],
                         "case_key": entry["case_key"],
                         "status": "failed",
-                        "error": f"{type(exc).__name__}: {exc}",
+                        "run_id": batch_run_id,
+                        "error": scrub_secrets(f"{type(exc).__name__}: {exc}"),
                         "wall_seconds": 0.0,
                     }
                 results[idx] = row
@@ -182,16 +263,38 @@ def run_batch_v01(
 
     ok_rows = [r for r in results if r["status"] == "ok"]
     eval_rows = [r for r in ok_rows if "eval" in r]
+    inst_scores = [
+        float(r["eval"]["instance_approx_score_100"])
+        for r in eval_rows
+        if isinstance((r.get("eval") or {}).get("instance_approx_score_100"), (int, float))
+    ]
+    finish_ts = make_run_timestamp()
+    finished_iso = finish_ts["generated_at"]
+    finished_epoch = finish_ts["generated_at_epoch"]
+
     summary_doc = {
+        "run_id": batch_run_id,
+        "started_at": start_iso,
+        "generated_at": finished_iso,
+        "generated_at_epoch": finished_epoch,
         "pack_dir": str(pack_path),
-        "out_root": str(out_path),
+        "base_out_root": str(base_out_root),
+        "out_root": str(run_dir),
+        "timestamped": bool(timestamped),
         "evidence_policy": evidence_policy,
+        "ai_mode": ai_mode,
+        "ai_commit_policy": ai_commit_policy,
         "total_cases": len(results),
         "ok_cases": len(ok_rows),
         "failed_cases": len(results) - len(ok_rows),
         "avg_approx_score_100": (
             round(sum(r["eval"]["approx_total_score_100"] for r in eval_rows) / len(eval_rows), 2)
             if eval_rows
+            else None
+        ),
+        "avg_instance_score_100": (
+            round(sum(inst_scores) / len(inst_scores), 2)
+            if inst_scores
             else None
         ),
         "avg_wall_f1": (
@@ -204,11 +307,42 @@ def run_batch_v01(
     }
     if package_zip:
         expected_ids = [entry["case_id"] for entry in case_entries]
-        summary_doc["submission"] = package_submission(out_path, package_zip, expected_ids)
-    (out_path / "batch_v01_summary.json").write_text(
-        json.dumps(summary_doc, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+        summary_doc["submission"] = package_submission(run_dir, package_zip, expected_ids)
+    write_json_atomic(run_dir / BATCH_SUMMARY_FILENAME, summary_doc)
+    write_json_atomic(run_dir / RUN_META_FILENAME, {
+        "schema_version": 1,
+        "kind": "batch",
+        "run_id": batch_run_id,
+        "started_at": start_iso,
+        "generated_at": finished_iso,
+        "generated_at_epoch": finished_epoch,
+        "pack_dir": str(pack_path),
+        "base_out_root": str(base_out_root),
+        "out_root": str(run_dir),
+        "timestamped": bool(timestamped),
+        "evidence_policy": evidence_policy,
+        "ai_mode": ai_mode,
+        "ai_commit_policy": ai_commit_policy,
+        "total_cases": len(results),
+        "ok_cases": len(ok_rows),
+        "failed_cases": len(results) - len(ok_rows),
+        "cases": [r["case_id"] for r in ok_rows],
+    })
+    if timestamped and len(ok_rows) > 0:
+        latest_ptr = write_latest_pointer(
+            base_out_root,
+            run_dir,
+            run_id=batch_run_id,
+            generated_at=finished_iso,
+            kind="batch",
+            extra={
+                "pack_dir": str(pack_path),
+                "ok_cases": len(ok_rows),
+                "total_cases": len(results),
+                "cases": [r["case_id"] for r in ok_rows],
+            },
+        )
+        summary_doc["latest_pointer"] = str(latest_ptr)
     return summary_doc
 
 
@@ -217,6 +351,17 @@ def _fmt_pct(v) -> str:
 
 
 def _print_table(summary_doc: dict) -> None:
+    run_id = summary_doc.get("run_id") or "-"
+    generated_at = summary_doc.get("generated_at") or "-"
+    out_root = summary_doc.get("out_root") or "-"
+    meta_line = f"批次号 {run_id} | 生成时间 {generated_at} | 输出目录 {out_root}"
+    if summary_doc.get("timestamped"):
+        latest_ptr = summary_doc.get("latest_pointer")
+        if latest_ptr:
+            meta_line += f" | LATEST.json 已更新 ({latest_ptr})"
+        elif summary_doc.get("ok_cases", 0) > 0:
+            meta_line += " | LATEST.json 已更新"
+    print(meta_line)
     print(f"批量跑通结果：{summary_doc['ok_cases']}/{summary_doc['total_cases']} 成功")
     header = (
         f"{'题号':<5} {'耗时':>6} {'有效/失败':>9} "
@@ -239,9 +384,14 @@ def _print_table(summary_doc: dict) -> None:
             f"{_fmt_pct(ev.get('stair_f1')):>6} {_fmt_pct(ev.get('railing_f1')):>6} {sc:>7}"
         )
     if summary_doc.get("avg_approx_score_100") is not None:
+        inst_part = (
+            f" | 实例级均分 = {summary_doc['avg_instance_score_100']:.2f}/100"
+            if summary_doc.get("avg_instance_score_100") is not None
+            else ""
+        )
         print(
             f"全包均值：墙 F1 = {summary_doc['avg_wall_f1']*100:.1f}% | "
-            f"八类近似总分 = {summary_doc['avg_approx_score_100']:.2f}/100"
+            f"八类近似总分 = {summary_doc['avg_approx_score_100']:.2f}/100{inst_part}"
         )
     if summary_doc.get("submission"):
         sub = summary_doc["submission"]
@@ -262,6 +412,45 @@ def main(argv: list[str] | None = None) -> int:
         default="balanced",
         help="证据门禁策略：strict 仅导出 T1+T2，balanced 允许高置信 T1+T2 与带告警的必要 T3",
     )
+    parser.add_argument(
+        "--flat",
+        action="store_true",
+        help="平铺模式：直接输出到 --out-root，不创建 run_YYYYMMDD_HHMMSS 子目录（默认创建时间戳批次目录并更新 LATEST.json）",
+    )
+    parser.add_argument(
+        "--run-prefix",
+        default="run",
+        help="时间戳批次子目录前缀（默认 'run'，生成 <prefix>_YYYYMMDD_HHMMSS）",
+    )
+    parser.add_argument(
+        "--ai-mode",
+        choices=sorted(VALID_AI_MODES),
+        default="offline_deterministic",
+        help="AI 消歧模式：offline_deterministic（默认离线零网络）或 openai_compatible",
+    )
+    parser.add_argument(
+        "--ai-commit-policy",
+        choices=sorted(VALID_AI_COMMIT_POLICIES),
+        default="off",
+        help="AI 闭环消融策略：off（基线 B）、shadow（对照 C 只记日志不改几何）、commit（对照 D 试建校验提交/回滚）",
+    )
+    parser.add_argument(
+        "--wall-opening-mode",
+        choices=sorted(VALID_WALL_OPENING_MODES),
+        default="elevation_extrusion",
+        help="整墙多洞 IFC 导出模式：elevation_extrusion（立面净轮廓拉伸，默认）、ifc_native_void（原生 IfcOpeningElement+Voids/Fills）或 split_legacy（旧拆分模式）",
+    )
+    parser.add_argument(
+        "--no-consolidate-walls",
+        action="store_true",
+        help="禁用等几何整墙多洞整合（用于基线前后对照实验）",
+    )
+    parser.add_argument(
+        "--max-visual-rechecks",
+        type=int,
+        default=0,
+        help="多轮视觉定向补查上限（0=单轮 D1，1-2=多轮 D2）",
+    )
     args = parser.parse_args(argv)
 
     summary_doc = run_batch_v01(
@@ -272,6 +461,13 @@ def main(argv: list[str] | None = None) -> int:
         workers=max(1, args.workers),
         package_zip=args.package_zip,
         evidence_policy=args.evidence_policy,
+        timestamped=not args.flat,
+        run_prefix=args.run_prefix,
+        ai_mode=args.ai_mode,
+        ai_commit_policy=args.ai_commit_policy,
+        wall_opening_mode=args.wall_opening_mode,
+        consolidate_walls=not args.no_consolidate_walls,
+        max_visual_rechecks=args.max_visual_rechecks,
     )
     _print_table(summary_doc)
     return 0 if summary_doc["failed_cases"] == 0 else 1

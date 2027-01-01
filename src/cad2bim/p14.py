@@ -16,6 +16,11 @@ from cad2bim.geo.column_audit import axis_point, text_of, original
 from cad2bim.geo.framing_audit import raw_path
 from cad2bim.geo.subroof_sources import inputs
 from cad2bim.geo.wall_edges import TOL_MM, measure_pair, search
+from cad2bim.geo.wall_adapters import (
+    extract_wall_layer_lines,
+    filter_parallel_wall_pairs,
+    parse_wall_thickness_rules,
+)
 from cad2bim.p02 import dump, embedded, load
 
 
@@ -258,7 +263,7 @@ def reserve(rows, unknown):
     return confirmed, deferred
 
 
-def process(p11, root=Path("artifacts"), *, allow_xy_only=False):
+def process(p11, root=Path("artifacts"), *, allow_xy_only=False, allow_adapted_enclosure=False):
     p11 = p11.resolve()
     ds, cols = inputs(p11, allow_xy_only=allow_xy_only)
     report = Path(load(p11 / "report.json")["p07_report"])
@@ -267,11 +272,36 @@ def process(p11, root=Path("artifacts"), *, allow_xy_only=False):
     require(ctx["pair"] == load(p11 / "report.json")["pair_id"], "同层柱图串批")
     doc = ezdxf.readfile(ds.source / "input/architecture.dxf")
     origin = axis_point(doc, ctx["axes"])
-    settings = note_widths(rows, doc)
-    zones = brick_zones(rows, doc, origin)
     columns = [(c["element_id"], Polygon(c["profile_mm"])) for c in cols]
-    edges, excluded, context, counts = select_edges(rows, columns, zones, doc, origin)
-    good, held, rejected = search(edges, columns, zones, settings["widths_mm"])
+    if allow_adapted_enclosure:
+        # 优先尝试说明文本在当前图或全建筑图集中解析多句式墙厚规则
+        settings = parse_wall_thickness_rules(rows, doc)
+        if not settings["widths_mm"]:
+            arch_all = load(ds.roots["p04"] / "architecture/flat_geometry.json")
+            settings = parse_wall_thickness_rules(arch_all, doc)
+        try:
+            zones = brick_zones(rows, doc, origin)
+        except ValueError:
+            zones = []
+        if zones and settings["widths_mm"]:
+            edges, excluded, context, counts = select_edges(rows, columns, zones, doc, origin)
+            good, held, rejected = search(edges, columns, zones, settings["widths_mm"])
+        else:
+            edges = extract_wall_layer_lines(rows)
+            excluded = []
+            context = [e["xy_mm"] for e in edges]
+            counts = {"no_brick_hatch_fallback": len(edges)}
+            good = filter_parallel_wall_pairs(
+                edges,
+                columns,
+                allowed_widths_mm=settings["widths_mm"],
+            )
+            held, rejected = [], []
+    else:
+        settings = note_widths(rows, doc)
+        zones = brick_zones(rows, doc, origin)
+        edges, excluded, context, counts = select_edges(rows, columns, zones, doc, origin)
+        good, held, rejected = search(edges, columns, zones, settings["widths_mm"])
     pending = pending_columns(ds, p11, ctx)
     good, unclear = reserve(good, pending)
     held.extend(unclear)

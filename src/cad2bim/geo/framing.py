@@ -18,8 +18,15 @@ def section(text):
     return (w, h) if 100 <= w <= 1200 and 150 <= h <= 3000 else None
 
 
-def beam_mark(text, *, allow_wkl=False):
-    pattern = r"(W?KL\d+)\((\d+)([AB]?)\)\s*(.+)" if allow_wkl else r"(KL\d+)\((\d+)([AB]?)\)\s*(.+)"
+def beam_mark(text, *, allow_wkl=False, allow_secondary_l=False):
+    if allow_wkl and allow_secondary_l:
+        pattern = r"((?:W?KL|L)\d+)\((\d+)([AB]?)\)\s*(.+)"
+    elif allow_secondary_l:
+        pattern = r"((?:KL|L)\d+)\((\d+)([AB]?)\)\s*(.+)"
+    elif allow_wkl:
+        pattern = r"(W?KL\d+)\((\d+)([AB]?)\)\s*(.+)"
+    else:
+        pattern = r"(KL\d+)\((\d+)([AB]?)\)\s*(.+)"
     m = re.fullmatch(pattern, text.strip())
     if m and section(m[4]) and int(m[2]) > 0:
         return m[1], int(m[2]), m[3], section(m[4])
@@ -173,6 +180,10 @@ def support_faces(rows, columns):
             continue
         p = Polygon(r["paths"][0])
         matches = [c for c in columns if p.contains(Point(c["axis_point_mm"]))]
+        if len(matches) > 1:
+            by_center = [c for c in matches if c.get("center_mm") and p.contains(Point(c["center_mm"]))]
+            if by_center:
+                matches = by_center
         require(len(matches) <= 1, "一处支座关联多个 P11 柱")
         result.append((r["id"], p.bounds, matches[0]["element_id"] if matches else None))
     return result
@@ -233,18 +244,30 @@ def leader_axis(label, leaders, k):
     return one(hits, "梁编号引线")
 
 
-def beams(rows, columns, ctx, hold_zones=(), *, allow_wkl=False, allow_width_change=False):
+def beams(
+    rows,
+    columns,
+    ctx,
+    hold_zones=(),
+    *,
+    allow_wkl=False,
+    allow_width_change=False,
+    allow_adjacent_special_slab=False,
+    allow_secondary_l=False,
+):
     supports = support_faces(rows, columns)
     edges = beam_edges(rows)
     leaders = [
         e for e in rows if e["type"] == "LINE" and e.get("role", e["layer"]) not in ("BEAM", "BEAM_CON")
     ]
-    labels = [e for e in rows if e["type"] == "TEXT" and beam_mark(e["text"], allow_wkl=allow_wkl)]
+    labels = [
+        e for e in rows if e["type"] == "TEXT" and beam_mark(e["text"], allow_wkl=allow_wkl, allow_secondary_l=allow_secondary_l)
+    ]
     locals_ = [e for e in rows if e["type"] == "TEXT" and section(e["text"])]
     out = []
     held = []
     for label in labels:
-        mark, count, tail, spec = beam_mark(label["text"], allow_wkl=allow_wkl)
+        mark, count, tail, spec = beam_mark(label["text"], allow_wkl=allow_wkl, allow_secondary_l=allow_secondary_l)
         k = int(abs(math.sin(label["rotation_rad"])) > 0.99)
         try:
             axis, leader = leader_axis(label, leaders, k)
@@ -298,10 +321,9 @@ def beams(rows, columns, ctx, hold_zones=(), *, allow_wkl=False, allow_width_cha
                     span_axis = matched_axis
                 ends = [[span_axis, t] if k else [t, span_axis] for t in (a, b)]
                 poly = beam_polygon(ends[0], ends[1], w)
-                require(
-                    not any(poly.intersection(z).length > EPS for z in hold_zones),
-                    "相邻板有特殊标高，梁顶待核",
-                )
+                hits_special_slab = any(poly.intersection(z).length > EPS for z in hold_zones)
+                if hits_special_slab and not allow_adjacent_special_slab:
+                    require(False, "相邻板有特殊标高，梁顶待核")
                 r = part(
                     f"{ctx['sid']}-{mark}-{i}",
                     "beam",
@@ -322,6 +344,8 @@ def beams(rows, columns, ctx, hold_zones=(), *, allow_wkl=False, allow_width_cha
                     supports=[left[3], right[3]],
                     faces=[left[2], right[2]],
                 )
+                if hits_special_slab:
+                    r.setdefault("warnings", []).append("相邻板有特殊标高，按梁所在层结构基准标高暂列")
                 r.update(width_mm=w, length_mm=b - a)
                 out.append(r)
             except ValueError as exc:
@@ -400,9 +424,15 @@ def _drop_hatch_zones(rows):
     return result
 
 
-def slabs(rows, ctx, *, support_drop_hatch=False, snap_tol=EPS):
-    note = one((r for r in rows if re.search(r"未注明板厚均为\d+mm", r.get("text", ""))), "默认板厚")
-    thickness = int(one(re.findall(r"未注明板厚均为(\d+)mm", note["text"]), "默认板厚数值"))
+def slabs(rows, ctx, *, support_drop_hatch=False, snap_tol=EPS, default_slab_parser=None):
+    if default_slab_parser is not None:
+        parsed = default_slab_parser(rows)
+        require(parsed is not None, "默认板厚")
+        assert parsed is not None
+        thickness, note = parsed
+    else:
+        note = one((r for r in rows if re.search(r"未注明板厚均为\d+mm", r.get("text", ""))), "默认板厚")
+        thickness = int(one(re.findall(r"未注明板厚均为(\d+)mm", note["text"]), "默认板厚数值"))
     holes = [e for e in rows if e.get("role", e["layer"]) == "S-HOLE" and e["type"] == "LWPOLYLINE"]
     # 未闭合区域内沿梁方向标注的局部高差，同向邻梁也不得直接用默认高度。
     zones = [Point(e["at"]).buffer(500) for e in rows if re.fullmatch(r"\(H[+-][0-9.]+\)", e.get("text", ""))]

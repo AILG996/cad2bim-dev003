@@ -24,8 +24,9 @@ def test_p27_guard_blocks_forbidden_paths():
         "data/sample/001/reference.ifc",
         "artifacts/codex_acceptance/20261222-180839-993344/evaluation/index.html",
         "src/cad2bim/pipeline_v01.py",
+        "src/cad2bim/pipeline/context.py",
         "src/cad2bim/batch_v01.py",
-        "src/cad2bim/codex_bridge.py",
+        "src/cad2bim/adapters/codex_bridge.py",
         "artifacts/showcase/model.json",
         "<repo>\\反重力工作成品区\\a.ifc",
     ):

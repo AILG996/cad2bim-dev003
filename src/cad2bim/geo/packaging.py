@@ -1,23 +1,34 @@
 """P22 初赛打包。只收集白盒交付物，排除原始输入与参考模型。"""
 
-from hashlib import sha256
 import json
 from pathlib import Path
 import shutil
 import zipfile
 
+from cad2bim.common import sha256_file as digest
 from cad2bim.geo.column_sections import require
 
 FORBIDDEN = ("reference.ifc", "source/input", "data/sample", "\\data\\", "/data/")
-EXCLUDED_SOURCE_TOKENS = ("pipeline_v01", "batch_v01", "codex_bridge", "showcase")
-
-
-def digest(path):
-    value = sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1 << 20), b""):
-            value.update(chunk)
-    return value.hexdigest()
+EXCLUDED_SOURCE_TOKENS = (
+    "pipeline_v01",
+    "batch_v01",
+    "codex_bridge",
+    "showcase",
+    "cad2bim/pipeline/",
+    "cad2bim/eval/compare_v01",
+    "cad2bim/eval/render_",
+    "cad2bim/eval/build_threejs_showcase",
+    "cad2bim/eval/three_inspector",
+    "tests/test_v01_pipeline",
+    "tests/test_batch_001_005",
+    "tests/test_anti_hallucination",
+    "tests/test_frame_wp",
+    "tests/test_pr1_perf",
+    "tests/test_prelim_readiness",
+    "cad2bim/views/struct_splitter",
+    "cad2bim/geo/elevation_extractor",
+    "cad2bim/ifc_engine/verifier",
+)
 
 
 def collect(files):

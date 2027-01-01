@@ -135,6 +135,67 @@ class DrawingSet:
         )
         return rows, ctx
 
+    def view_by_id(self, vid, discipline="structure"):
+        """优先复用 P07 已配准的视图变换矩阵（含 axis_remap），未配对时回退 view_by_sheet。"""
+        matched_pairs = [
+            p
+            for p in self.fr["pairs"]
+            if p["storey_id"] == self.sid and p[discipline] == vid and p["xy_status"] == "通过"
+        ]
+        if matched_pairs:
+            pair = matched_pairs[0]
+            require(pair["ready_3d"] or (self.allow_xy_only and self.sid == "F1"), "P07 配准暂缓")
+            v = self.fr["views"][vid]
+            matrix = pair["struct_to_global" if discipline == "structure" else "arch_to_global"]
+            verify_transform(matrix)
+            data = self.roots["p04"] / discipline / "flat_geometry.json"
+            index = load(self.roots["p05"] / discipline / "views.json")
+            grids = load(self.roots["p06"] / discipline / "grids.json")
+            frame = one((t for t in index["views"] if t["view_id"] == vid and not t["exclusion"]), "图框")
+            remap = pair.get("axis_remap")
+            if remap:
+                grid = one((t for t in grids["views"] if t["view_id"] == vid), "轴网")
+            else:
+                grid = one((t for t in grids["views"] if t["view_id"] == vid and not t["hold_reason"]), "轴网")
+            require(frame["bbox_mm"] == grid["bbox_mm"] == v["bbox_mm"], "图框不一致")
+            if remap:
+                origin_ref = None
+                for q in grid["intersections"]:
+                    if max(map(abs, transform(matrix, q["point_mm"]))) <= 0.05:
+                        origin_ref = q
+                        break
+                cross = origin_ref or grid["intersections"][0]
+            else:
+                cross = one((t for t in grid["intersections"] if t["labels"] == self.spec["origin_axes"]), "原点")
+                require(max(map(abs, transform(matrix, cross["point_mm"]))) <= 0.01, "原点与同名轴不符")
+            if discipline not in self.cache:
+                self.cache[discipline] = load(data)
+            x, y, u, w = v["bbox_mm"]
+            rows = []
+            for e in self.cache[discipline]:
+                if x <= e["bbox_mm"][0] <= u and y <= e["bbox_mm"][1] <= w:
+                    rows.append(
+                        dict(
+                            e,
+                            at=transform(matrix, e.get("anchor_mm", e["bbox_mm"])),
+                            paths=[[transform(matrix, q) for q in path] for path in e["paths_mm"]],
+                        )
+                    )
+            ctx = dict(
+                sid=self.sid,
+                view=vid,
+                sheet=v["sheet_number"],
+                pair=pair["pair_id"],
+                top=self.floor["struct_top_z_mm"],
+                axes=axes_for(grid, cross),
+                title=v["title"],
+                axis_remap=bool(remap),
+            )
+            return rows, ctx
+        index = load(self.roots["p05"] / discipline / "views.json")
+        frame = one((t for t in index["views"] if t["view_id"] == vid and not t["exclusion"]), "图框 " + str(vid))
+        return self.view_by_sheet(frame["sheet_number"], discipline=discipline)
+
     def view_by_sheet(self, sheet_number, discipline="structure"):
         """用于无建筑图配对的结构层（如闷顶层 GS-13/GS-21），按 P06 全部命名交点对齐至全局原点。"""
         data = self.roots["p04"] / discipline / "flat_geometry.json"

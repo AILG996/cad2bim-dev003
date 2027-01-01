@@ -13,6 +13,12 @@ import json
 import webbrowser
 from pathlib import Path
 
+from cad2bim.pipeline.run_registry import (
+    now_local_iso,
+    read_conversion_metadata,
+    resolve_latest_run_dir,
+)
+
 ALL_CATS = ["wall", "slab", "column", "beam", "door", "window", "stair", "railing"]
 CAT_SHORT_CN = {
     "wall": "墙",
@@ -106,7 +112,7 @@ HTML_TEMPLATE = """<!doctype html>
   <header>
     <div>
       <h1>开发003 · CAD2BIM v0.9.3 全八类构件与 3D 整合验收报告</h1>
-      <div class="subtitle">生成链路零读取 reference.ifc、零题号硬编码；已内嵌交互式 WebGL2 3D 对比查看器（不等价官方最终评分）。</div>
+      <div class="subtitle">检验优先级：<b>P1 3D 效果检验（最优先门禁）</b> ＞ P2 50 mm 定量诊断 ＞ P3 单元测试回归（不等价官方最终评分）；生成链路零读取 reference.ifc。</div>
     </div>
     <div class="subtitle" id="metaLine"></div>
   </header>
@@ -176,10 +182,18 @@ function toggleCheck(key, checked) {
 function renderKPIs() {
   const totalFail = REPORT.cases.reduce((a, c) => a + c.failed_element_count, 0);
   const totalElems = REPORT.cases.reduce((a, c) => a + c.valid_element_count, 0);
-  document.getElementById("metaLine").textContent = `全包 ${REPORT.ok_cases}/${REPORT.total_cases} 跑通 · 总构件 ${totalElems} 件 · pytest 50/50 通过`;
+  const runTxt = REPORT.run_id ? `批次 ${REPORT.run_id}` : "";
+  const timeTxt = REPORT.conversion_generated_at ? `转换时间 ${REPORT.conversion_generated_at}` : "";
+  const portalBtn = REPORT.has_three_index
+    ? ` · <a class="link-pill" style="background:#1d5fd6;color:#fff;" href="three_inspector_index.html">打开旗舰 Three.js r180 五题门户 ↗</a>`
+    : "";
+  document.getElementById("metaLine").innerHTML =
+    `${esc([runTxt, timeTxt].filter(Boolean).join(" · "))}${runTxt || timeTxt ? " · " : ""}` +
+    `全包 ${REPORT.ok_cases}/${REPORT.total_cases} 跑通 · 总构件 ${totalElems} 件${portalBtn}`;
+  const avgScore = REPORT.avg_approx_score_100 ?? 0;
   const kpis = [
     { label: "跑通状态", val: `${REPORT.ok_cases}/${REPORT.total_cases}`, note: "0 失败件，独立回读 100% 有效" },
-    { label: "八类近似均分", val: `${REPORT.avg_approx_score_100.toFixed(2)} / 100`, note: `较 v0.1 基线 11.53 提升 +${(REPORT.avg_approx_score_100 - 11.53).toFixed(2)}` },
+    { label: "八类近似均分", val: `${avgScore.toFixed(2)} / 100`, note: `批次 ${REPORT.run_id || "-"} · ${REPORT.conversion_generated_at || "时间未知"}` },
     { label: "墙体均值 F1", val: pct(REPORT.avg_wall_f1), note: "5 题全部 ≤ 0 mm 中位误差" },
     { label: "独立回读失败件", val: `${totalFail}`, note: `全部 ${totalElems} 个闭合实体通过校验` },
     { label: "轴网对齐误差", val: "0.0 mm", note: "全部楼层轴距与共享轴残差 0.0 mm" },
@@ -197,20 +211,25 @@ let activeCase = REPORT.cases[0]?.case_id || "001";
 
 function renderSummaryTable() {
   const head = `<tr>
-    <th class="left">题号</th><th>耗时</th><th>有效/失败</th><th>层数</th>
+    <th class="left">题号</th><th class="left">转换时间</th><th>耗时</th><th>有效/失败</th><th>层数</th>
     ${CATS.map(c => `<th>${CAT_CN[c]}</th>`).join("")}
-    <th>均分</th><th>IFC</th>
+    <th>均分</th><th>3D / IFC</th>
   </tr>`;
   const body = REPORT.cases.map(c => {
     const cls = c.case_id === activeCase ? "summary-row active" : "summary-row";
+    const viewerHref = c.viewer_3d_rel || (c.has_3d_viewer ? `${c.case_id}/3d_viewer.html` : "");
+    const viewerLink = viewerHref
+      ? `<a class="link-pill" style="background:#0284c7;color:#fff;margin-right:4px;" href="${esc(viewerHref)}" target="_blank">${c.viewer_3d_kind === "three_r180" ? "Three.js 3D" : "3D"}</a>`
+      : "";
     return `<tr class="${cls}" onclick="selectCase('${c.case_id}')">
       <td class="left"><strong>${c.case_id}</strong></td>
+      <td class="left" style="font-size:11px;color:var(--muted)">${esc(c.generated_at || REPORT.conversion_generated_at || "-")}</td>
       <td>${c.elapsed_seconds.toFixed(1)}s</td>
       <td>${c.valid_element_count}/${c.failed_element_count}</td>
       <td>${c.storeys.length}</td>
       ${CATS.map(k => `<td>${f1Badge(c.categories[k]?.f1)}</td>`).join("")}
       <td><strong>${c.approx_total_score_100.toFixed(2)}</strong></td>
-      <td onclick="event.stopPropagation()"><a class="link-pill" href="${c.ifc_rel}">下载 IFC</a></td>
+      <td onclick="event.stopPropagation()">${viewerLink}<a class="link-pill" href="${c.ifc_rel}">IFC</a></td>
     </tr>`;
   }).join("");
   document.getElementById("summaryTable").innerHTML = `<thead>${head}</thead><tbody>${body}</tbody>`;
@@ -256,41 +275,50 @@ function renderCaseDetail() {
   ).join("");
 
   const checks = [
-    ["3d", `核对 ${c.case_id} 三维同视角对照图：层数、建筑朝向、整体轮廓与右侧 reference.ifc 一致。`],
-    ["plan", `核对 ${c.case_id} F1 平面叠图：红色原点 (0,0) 落在题规声明交点，蓝色双线墙贴合灰色原始墙线。`],
-    ["wall", `核对 ${c.case_id} 50 mm 墙体俯视诊断图：绿色命中点覆盖主体墙体，无整体偏移或镜像。`],
-    ["elev", `核对 ${c.case_id} 楼层标高表（来源：${c.elevation_source}）：标高单调合理且层数正确。`],
-    ["cats", `核对 ${c.case_id} 八类明细：已知 0 分或偏低项与“下一轮提分项”一致，无意外回读失败。`],
+    ["3d", `【P1 最优先·必过】核对 ${c.case_id} 交互式 3D 效果：层数、建筑朝向、整体轮廓、屋顶覆盖与参考模型一致，无缺层/悬空/飞件/残屋顶。`],
+    ["3d_topo", `【P1 最优先·必过】核对 ${c.case_id} 3D 拓扑与八类材质：严格水密、0 非流形、0 建模失败；墙/柱/梁/板/屋面/门/窗/楼梯/栏杆清晰可辨。`],
+    ["plan", `【P2 辅助】核对 ${c.case_id} F1 平面叠图：红色原点 (0,0) 落在题规声明交点，蓝色双线墙贴合灰色原始墙线。`],
+    ["wall", `【P2 辅助】核对 ${c.case_id} 50 mm 墙体俯视诊断图：绿色命中点覆盖主体墙体，无整体偏移或镜像。`],
+    ["elev", `【P2 辅助】核对 ${c.case_id} 楼层标高表（来源：${c.elevation_source}）：标高单调合理且层数正确。`],
+    ["cats", `【P2 辅助】核对 ${c.case_id} 八类明细：定量指标仅作根因定位，不得替代上方 P1 3D 效果验收。`],
   ];
   const checkHtml = checks.map(([id, text]) => {
     const key = `${c.case_id}:${id}`;
     return `<label><input type="checkbox" ${CHECK_STATE[key] ? "checked" : ""} onchange="toggleCheck('${key}', this.checked)" /><span>${esc(text)}</span></label>`;
   }).join("");
 
+  const viewerHref = c.viewer_3d_rel || (c.has_3d_viewer ? `${c.case_id}/3d_viewer.html` : "");
+  const isThree = c.viewer_3d_kind === "three_r180";
+  const viewerLabel = isThree ? "Three.js r180 旗舰三维检视器" : "WebGL2 3D 对比查看器";
   document.getElementById("caseDetail").innerHTML = `
     <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px;">
       <div>
         <strong style="font-size:17px;">题 ${c.case_id} 详情</strong>
         <span class="subtitle" style="margin-left:10px;">
-          有效件 ${c.valid_element_count} / 失败 ${c.failed_element_count} · 闭合体积 ${c.total_watertight_volume_m3} m³ · 耗时 ${c.elapsed_seconds.toFixed(2)}s
+          批次 ${esc(c.run_id || REPORT.run_id || "-")} · 转换 ${esc(c.generated_at || REPORT.conversion_generated_at || "-")} · 有效件 ${c.valid_element_count} / 失败 ${c.failed_element_count} · 闭合体积 ${c.total_watertight_volume_m3} m³ · 耗时 ${c.elapsed_seconds.toFixed(2)}s
         </span>
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
         <a class="link-pill" href="${c.ifc_rel}">打开/下载 ${c.case_id}.ifc</a>
-        ${c.has_3d_viewer ? `<a class="link-pill" style="background:#0284c7;color:#fff;" href="${c.case_id}/3d_viewer.html" target="_blank">新窗口全屏打开 3D 对比</a>` : ""}
+        ${viewerHref ? `<a class="link-pill" style="background:#0284c7;color:#fff;" href="${esc(viewerHref)}" target="_blank">新窗口全屏打开 ${viewerLabel}</a>` : ""}
         <a class="link-pill" href="${c.case_id}/eval_v01_report.json">评测 JSON</a>
         <a class="link-pill" href="${c.case_id}/struct_views.json">结构视图 JSON</a>
       </div>
     </div>
 
-    ${c.has_3d_viewer ? `
-    <div style="margin-bottom:16px;">
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
-        <strong style="font-size:14px;">交互式 3D 模型整合展示（鼠标拖拽旋转、滚轮缩放、蓝=我方 / 橙=参考、支持 8 类开关与 Z 轴剖切）</strong>
-        <a class="link-pill" href="${c.case_id}/3d_viewer.html" target="_blank">独立全屏打开</a>
+    ${viewerHref ? `
+    <div style="margin-bottom:16px;padding:12px;border:2px solid #0284c7;border-radius:10px;background:#f0f9ff;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <strong style="font-size:14px;color:#0c4a6e;">【P1 最优先】交互式 ${viewerLabel}（拖拽旋转、滚轮缩放、并排/叠合/误差着色/分层炸开/剖切）</strong>
+        <a class="link-pill" style="background:#0284c7;color:#fff;" href="${esc(viewerHref)}" target="_blank">独立全屏打开</a>
       </div>
-      <iframe src="${c.case_id}/3d_viewer.html" title="题 ${c.case_id} 3D 对比" style="width:100%;height:680px;border:1px solid var(--border);border-radius:8px;background:#0f172a;" loading="lazy"></iframe>
-    </div>` : ""}
+      <div class="checklist" style="margin-bottom:10px;background:#fff;padding:8px 12px;border-radius:8px;border:1px solid #bae6fd;">${checkHtml}</div>
+      <iframe src="${esc(viewerHref)}" title="题 ${c.case_id} 3D 对比" style="width:100%;height:720px;border:1px solid var(--border);border-radius:8px;background:#0f172a;" loading="lazy"></iframe>
+    </div>` : `
+    <div style="margin-bottom:14px;padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:#f8fafc;">
+      <strong style="font-size:14px;">【P1 最优先】3D 效果检验清单（自动保存在浏览器本地）</strong>
+      <div class="checklist">${checkHtml}</div>
+    </div>`}
 
     <div class="img-grid">
       <div class="img-box">
@@ -312,18 +340,12 @@ function renderCaseDetail() {
       </div>`).join("")}
     </div>
 
-    <div class="two-col" style="margin-bottom:14px;">
-      <div class="scroll-x">
-        <h3 style="font-size:14px;margin:0 0 8px;">八类构件 50 mm 表面距离明细</h3>
-        <table>
-          <thead><tr><th class="left">类别</th><th>我方件</th><th>参考件</th><th>P</th><th>R</th><th>F1</th><th>P→R中位</th><th>R→P中位</th></tr></thead>
-          <tbody>${catRows}</tbody>
-        </table>
-      </div>
-      <div>
-        <h3 style="font-size:14px;margin:0 0 8px;">人工肉眼验收清单（自动保存在浏览器本地）</h3>
-        <div class="checklist">${checkHtml}</div>
-      </div>
+    <div class="scroll-x" style="margin-bottom:14px;">
+      <h3 style="font-size:14px;margin:0 0 8px;">【P2 辅助定位】八类构件 50 mm 表面距离明细</h3>
+      <table>
+        <thead><tr><th class="left">类别</th><th>我方件</th><th>参考件</th><th>P</th><th>R</th><th>F1</th><th>P→R中位</th><th>R→P中位</th></tr></thead>
+        <tbody>${catRows}</tbody>
+      </table>
     </div>
 
     <div class="two-col">
@@ -363,11 +385,12 @@ renderCaseDetail();
 
 
 def render_review_html(out_root: str | Path, open_browser: bool = False) -> Path:
-    root = Path(out_root).resolve()
+    root = resolve_latest_run_dir(out_root)
     batch_path = root / "batch_v01_summary.json"
     if not batch_path.exists():
         raise FileNotFoundError(f"缺少批量汇总文件：{batch_path}")
     batch = json.loads(batch_path.read_text(encoding="utf-8"))
+    run_meta = read_conversion_metadata(root)
 
     cases_payload = []
     for row in batch["cases"]:
@@ -400,8 +423,17 @@ def render_review_html(out_root: str | Path, open_browser: bool = False) -> Path
             )
             if (root / rel).exists()
         ]
+        case_meta = read_conversion_metadata(cdir, ifc_path=root / ifc_rel)
+        three_rel = f"{cid}/three_inspector.html"
+        legacy_rel = f"{cid}/3d_viewer.html"
+        has_three = (root / three_rel).is_file()
+        has_legacy = (root / legacy_rel).is_file()
+        viewer_3d_rel = three_rel if has_three else (legacy_rel if has_legacy else None)
+        viewer_3d_kind = "three_r180" if has_three else ("webgl2" if has_legacy else None)
         cases_payload.append({
             "case_id": cid,
+            "run_id": case_meta["run_id"],
+            "generated_at": case_meta["generated_at"],
             "elapsed_seconds": pipe["elapsed_seconds"],
             "storeys": pipe["storeys"],
             "elevation_source": pipe["elevation_source"],
@@ -414,10 +446,17 @@ def render_review_html(out_root: str | Path, open_browser: bool = False) -> Path
             "visuals_rel": visuals_rel,
             "cat_visuals_rel": cat_visuals_rel,
             "ifc_rel": ifc_rel,
-            "has_3d_viewer": (root / f"{cid}/3d_viewer.html").exists(),
+            "has_3d_viewer": bool(viewer_3d_rel),
+            "has_three_inspector": has_three,
+            "viewer_3d_rel": viewer_3d_rel,
+            "viewer_3d_kind": viewer_3d_kind,
         })
 
     payload = {
+        "run_id": batch.get("run_id") or run_meta["run_id"],
+        "conversion_generated_at": batch.get("generated_at") or run_meta["generated_at"],
+        "report_generated_at": now_local_iso(),
+        "has_three_index": (root / "three_inspector_index.html").is_file(),
         "ok_cases": batch["ok_cases"],
         "total_cases": batch["total_cases"],
         "avg_approx_score_100": batch["avg_approx_score_100"],

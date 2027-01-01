@@ -654,7 +654,7 @@ def test_stair_n_plus_1_risers_and_slender_railing_no_window_fp():
     for r in outer_rails:
         assert r["geometry_type"] == "triangulated_mesh"
         assert len(r["vertices_mm"]) == 8 and len(r["faces"]) == 12
-        assert abs(r["provenance"]["rail_height_mm"] - 200.0) < 1.0
+        assert abs(r["provenance"]["rail_height_mm"] - 950.0) < 1.0
     # 内侧护栏应向梯井间隙方向偏移（两跑内侧 X 坐标位于 2200..2400 间隙内）
     in_xs = sorted(sum(v[0] for v in r["vertices_mm"]) / 8.0 for r in handrails)
     assert 2200.0 < in_xs[0] < in_xs[1] < 2400.0
@@ -1319,10 +1319,13 @@ def test_railing_sloped_prism_hdrl_and_text_guardrail_watertight(tmp_path):
             "angle_rad": 0.0,
             "width_mm": 1600.0,
             "height_mm": 2200.0,
-            "z_bottom_mm": 300.0,
-            "z_top_mm": 2500.0,
+            "z_bottom_mm": 3900.0,
+            "z_top_mm": 6100.0,
             "profile_mm": [[5000.0, -100.0], [6600.0, -100.0], [6600.0, 100.0], [5000.0, 100.0]],
-            "provenance": {"handles": ["H1"]},
+            "provenance": {
+                "handles": ["H1"],
+                "field_evidence": {"sill_height_mm": {"status": "verified", "tier": "T1", "source": "opening_schedule"}},
+            },
         },
         {
             "element_id": "W-TEXT",
@@ -1332,10 +1335,13 @@ def test_railing_sloped_prism_hdrl_and_text_guardrail_watertight(tmp_path):
             "angle_rad": 0.0,
             "width_mm": 1800.0,
             "height_mm": 2200.0,
-            "z_bottom_mm": 300.0,
-            "z_top_mm": 2500.0,
+            "z_bottom_mm": 3900.0,
+            "z_top_mm": 6100.0,
             "profile_mm": [[7900.0, -100.0], [9700.0, -100.0], [9700.0, 100.0], [7900.0, 100.0]],
-            "provenance": {"handles": ["H2"]},
+            "provenance": {
+                "handles": ["H2"],
+                "field_evidence": {"sill_height_mm": {"status": "verified", "tier": "T1", "source": "opening_schedule"}},
+            },
         },
         {
             "element_id": "W-HIGH",
@@ -1345,34 +1351,37 @@ def test_railing_sloped_prism_hdrl_and_text_guardrail_watertight(tmp_path):
             "angle_rad": 0.0,
             "width_mm": 1200.0,
             "height_mm": 1500.0,
-            "z_bottom_mm": 900.0,
-            "z_top_mm": 2400.0,
+            "z_bottom_mm": 4500.0,
+            "z_top_mm": 6000.0,
             "profile_mm": [[10400.0, -100.0], [11600.0, -100.0], [11600.0, 100.0], [10400.0, 100.0]],
-            "provenance": {"handles": ["H3"]},
+            "provenance": {
+                "handles": ["H3"],
+                "field_evidence": {"sill_height_mm": {"status": "verified", "tier": "T1", "source": "opening_schedule"}},
+            },
         },
     ]
     floor_entries = [{
-        "view": {"view_id": "F1", "bbox_mm": [-500.0, -500.0, 13000.0, 5000.0]},
+        "view": {"view_id": "F2", "bbox_mm": [-500.0, -500.0, 13000.0, 5000.0]},
         "frame": {"transform_2d": ident},
-        "storey_id": "F1",
-        "storey_name": "首层",
-        "z_bottom_mm": 0.0,
-        "z_top_mm": 3600.0,
+        "storey_id": "F2",
+        "storey_name": "二层",
+        "z_bottom_mm": 3600.0,
+        "z_top_mm": 7200.0,
         "openings": openings,
         "walls": walls,
     }]
 
     _, _, rl_map = build_stairs_and_railings_across_storeys(doc, floor_entries)
-    rails = rl_map["F1"]
+    rails = rl_map["F2"]
     by_src = {}
     for r in rails:
         st = r["provenance"]["source_type"]
         by_src.setdefault(st, []).append(r)
 
-    # 1. 内(950mm)/外(200mm顶部扶手条)水密斜棱柱 + 平台内侧与外圈 U 形（2 侧 + 1 后）
+    # 1. 内(950mm)/外(950mm完整护栏)水密斜棱柱 + 平台内侧与外圈 U 形（2 侧 + 1 后）
     assert len(by_src.get("stair_inner_sloped_balustrade", [])) == 2
     assert len(by_src.get("stair_outer_sloped_handrail", [])) == 2
-    assert all(abs(r["provenance"]["rail_height_mm"] - 200.0) < 1.0 for r in by_src["stair_outer_sloped_handrail"])
+    assert all(abs(r["provenance"]["rail_height_mm"] - 950.0) < 1.0 for r in by_src["stair_outer_sloped_handrail"])
     assert len(by_src.get("stair_landing_balustrade", [])) == 1
     assert len(by_src.get("stair_outer_landing_side", [])) == 2
     assert len(by_src.get("stair_outer_landing_back", [])) == 1
@@ -1393,13 +1402,13 @@ def test_railing_sloped_prism_hdrl_and_text_guardrail_watertight(tmp_path):
                       profile_mm=[[800.0, 4500.0], [3800.0, 4500.0], [3800.0, 4700.0], [800.0, 4700.0]])]
     far_entry = [dict(floor_entries[0], walls=far_walls)]
     _, _, rl_far = build_stairs_and_railings_across_storeys(doc, far_entry)
-    assert not any(r["provenance"]["source_type"] in ("stair_outer_landing_side", "stair_outer_landing_back") for r in rl_far["F1"])
+    assert not any(r["provenance"]["source_type"] in ("stair_outer_landing_side", "stair_outer_landing_back") for r in rl_far["F2"])
 
     # 5. 全部栏杆导出 IFC4 并经独立水密回读校验
     ifc_path = tmp_path / "syn_railings.ifc"
     export_elements_to_ifc(
         elements=rails,
-        storeys=[{"storey_id": "F1", "storey_name": "首层", "elevation_mm": 0.0}],
+        storeys=[{"storey_id": "F2", "storey_name": "二层", "elevation_mm": 3600.0}],
         out_ifc_path=ifc_path,
         project_name="SYN_RAILING",
     )

@@ -119,10 +119,13 @@ def test_checklist_fail():
 
 def test_source_files_excludes_pycache():
     files = source_files(".")
-    names = [str(path) for path, _, _ in files]
+    names = [str(path).replace("\\", "/") for path, _, _ in files]
     assert not any("__pycache__" in name for name in names)
     assert any(name.endswith("p22.py") for name in names)
     assert any(path.name == "P19_使用与验收.md" for path, _, _ in files)
+    assert not any("/cad2bim/pipeline/" in name for name in names)
+    assert not any("pipeline_v01" in name or "batch_v01" in name or "codex_bridge" in name for name in names)
+    assert not any("test_v01_pipeline" in name or "test_batch_001_005" in name for name in names)
 
 
 def test_collect_missing_file(tmp_path):

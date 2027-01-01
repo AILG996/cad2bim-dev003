@@ -5,11 +5,57 @@ from math import hypot
 
 from shapely import Polygon, box, normalize as shapely_normalize
 
-from cad2bim.geo.column_sections import require
+from cad2bim.geo.column_sections import require, transform, verify_transform
+from cad2bim.geo.openings import block_record, build as build_openings, parse_schedule
 from cad2bim.geo.p25_structure import is_test_record
+from cad2bim.geo.wall_adapters import extract_wall_layer_lines, filter_parallel_wall_pairs, parse_wall_thickness_rules
+from cad2bim.geo.wall_topology import analyze
 
 TOL = 1.0
 AREA_TOL = 0.01
+
+
+def independent_plan(flat, instances, bbox, matrix, z0_mm):
+    """无柱层只走建筑图实测双线、墙段拓扑、门窗表和同框图块，不借邻层柱或墙。"""
+    verify_transform(matrix)
+    x0, y0, x1, y1 = bbox
+    rows = []
+    notes = []
+    for item in flat:
+        if item.get("text"):
+            notes.append(dict(item, at=item.get("anchor_mm", item["bbox_mm"])[:2]))
+        x, y, u, v = item["bbox_mm"]
+        if x0 <= x <= u <= x1 and y0 <= y <= v <= y1 and item["type"] in ("LINE", "LWPOLYLINE"):
+            paths = [[transform(matrix, p) for p in path] for path in item["paths_mm"]]
+            rows.append(dict(item, paths=paths))
+    settings = parse_wall_thickness_rules(notes)
+    edges = extract_wall_layer_lines(rows)
+    pairs = filter_parallel_wall_pairs(edges, [], allowed_widths_mm=settings["widths_mm"])
+    require(pairs, "建筑图缺少可独立复量的双线墙")
+    topo = analyze(pairs, {edge["id"]: edge for edge in edges})
+    require(topo["report"]["filled_mm"] == 0, "建筑图墙段违规补洞")
+    walls = topo["segments"]
+    gaps = topo["gaps"]
+    issues = []
+    try:
+        schedule = parse_schedule(flat, allow_short_codes=True)
+        blocks = [b for item in instances if (b := block_record(item, matrix, bbox, schedule))]
+        openings, summary = build_openings(gaps, blocks, schedule, z0_mm, {w["id"]: w for w in walls})
+    except ValueError as exc:
+        # 门窗表缺失或证据冲突不影响已通过拓扑检查的双线墙。保留缺口，不填墙。
+        issues.append(f"门窗暂缓：{exc}")
+        openings, summary = build_openings(gaps, [], {"by_code": {}}, z0_mm, {w["id"]: w for w in walls})
+    require(summary["wall_added_mm"] == summary["filled_mm"] == 0, "建筑图门窗违规补墙")
+    return dict(walls=walls, openings=openings, gaps=gaps, pairs=pairs, settings=settings, issues=issues)
+
+
+def plain_opening_decisions(openings):
+    """无立面去重证据时仅保留已核普通门窗，未决洞口继续留空。"""
+    return [
+        dict(opening_id=op["opening_id"], gap_id=op["gap_id"], absorbed=False,
+             decision="unresolved" if op["category"] == "unresolved" else "keep")
+        for op in openings
+    ]
 
 
 def _rect(start, end, half_depth):
@@ -99,7 +145,7 @@ def build_storey_enclosure(storey_id, z_bottom, z_top, walls, openings, bands, d
         width = hypot(op["end_mm"][0] - op["start_mm"][0], op["end_mm"][1] - op["start_mm"][1])
         lintel_bottom = band["z1_mm"] if band is not None else op["z_top_mm"]
         band_ref = (prefix + band["band_id"]) if band is not None else None
-        if z_top - lintel_bottom > TOL:
+        if lintel_bottom is not None and z_top - lintel_bottom > TOL:
             parts.append(
                 dict(
                     part_id=f"{prefix}WL-{op['opening_id']}",
@@ -117,7 +163,7 @@ def build_storey_enclosure(storey_id, z_bottom, z_top, walls, openings, bands, d
                     volume_m3=round(_area(profile) * (z_top - lintel_bottom) / 1e9, 6),
                 )
             )
-        if op["category"] == "window" and op.get("sill_mm") and op["sill_mm"] > 0:
+        if op["category"] == "window" and op.get("sill_mm") and op["sill_mm"] > 0 and op.get("z_bottom_mm") is not None:
             sill_top = min(op["z_bottom_mm"], band["z0_mm"]) if band is not None else op["z_bottom_mm"]
             if band is not None and op["z_bottom_mm"] - band["z0_mm"] > TOL:
                 decisions.append(
@@ -277,6 +323,20 @@ def build_storey_enclosure(storey_id, z_bottom, z_top, walls, openings, bands, d
             )
         )
     for op in openings:
+        if op["category"] in ("door", "window") and (
+            op.get("z_bottom_mm") is None or op.get("z_top_mm") is None
+        ):
+            decisions.append(
+                dict(
+                    storey_id=storey_id,
+                    kind="unresolved_elevation",
+                    opening_id=prefix + op["opening_id"],
+                    gap_id=op.get("gap_id"),
+                    code=op.get("code"),
+                    note="缺窗台高/顶标高，暂留墙洞待核（禁止捏造窗台高）",
+                )
+            )
+            continue
         if op["category"] == "door":
             components.append(
                 dict(
@@ -435,13 +495,21 @@ def build_stairs_components(stairs, rails):
                 provenance=dict(source="P18"),
             )
         )
+    stair_storey_by_id = {s["stair_id"]: s["upper_storey"] for s in stairs}
     for rail in rails:
+        rid = rail["rail_id"]
+        parent_sid = rid.split("-")[0] if rid.startswith("ST") else None
+        r_storey = (
+            rail.get("storey_id")
+            or (stair_storey_by_id.get(parent_sid) if parent_sid else None)
+            or ("F3" if rid.startswith("ST02") else "F2")
+        )
         components.append(
             dict(
-                component_id=rail["rail_id"],
+                component_id=rid,
                 category="railing",
-                storey_id="F3" if rail["rail_id"].startswith("ST02") else "F2",
-                parent_id=rail["rail_id"].split("-")[0] if rail["rail_id"].startswith("ST") else None,
+                storey_id=r_storey,
+                parent_id=parent_sid,
                 kind=rail["kind"],
                 path=rail["path"],
                 height_mm=rail["height_mm"],
@@ -465,7 +533,15 @@ def wall_signature(components, storey_id):
     return tuple(sorted(segs))
 
 
-def audit_interfaces(components, runs, decisions, storey_bounds, *, stairs_min_headroom_mm=2000.0):
+def audit_interfaces(
+    components,
+    runs,
+    decisions,
+    storey_bounds,
+    *,
+    stairs_min_headroom_mm=2000.0,
+    allow_shared_wall_pairs: set[tuple[str, str]] = frozenset(),
+):
     """跨层围护与结构交接全面复核。返回结构化问题与统计。"""
     issues = []
 
@@ -485,11 +561,14 @@ def audit_interfaces(components, runs, decisions, storey_bounds, *, stairs_min_h
         if p is not None and p not in allowed_parents:
             issues.append(dict(kind="missing_parent", component_id=c["component_id"], parent_id=p, severity="高"))
 
-    # 2. 防复制二层填首层/三层
+    # 2. 防复制二层填首层/三层（标准层共享同一建筑平面图时由调用方显式豁免）
     sigs = {sid: wall_signature(components, sid) for sid in storey_bounds}
     for s_a in storey_bounds:
         for s_b in storey_bounds:
             if s_a < s_b and sigs[s_a] and sigs[s_a] == sigs[s_b]:
+                pair_key = (min(s_a, s_b), max(s_a, s_b))
+                if pair_key in allow_shared_wall_pairs:
+                    continue
                 issues.append(dict(kind="copied_storey_walls", storeys=[s_a, s_b], severity="高"))
 
     # 3. 柱墙交界（平面重叠须 <= 0.01 mm²）

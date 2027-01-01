@@ -59,7 +59,13 @@ def raw_expectations(doc, items, ctx, option=None):
             top = option["struct_top_z_mm"]
             depth = option["thickness_mm"]
         else:
-            top = round(float(text_of(doc, ctx["z_source"]["id"])) * 1000, 6)
+            z_src = ctx.get("z_source") or {}
+            if z_src.get("id"):
+                z_txt = text_of(doc, z_src["id"])
+                m_z = re.search(r"H\s*=\s*([+-]?\d+(?:\.\d+)?)", z_txt) or re.fullmatch(r"\s*([+-]?\d+(?:\.\d+)?)\s*", z_txt)
+                top = round(float(m_z.group(1)) * 1000, 6) if m_z else round(float(ctx["top"]), 6)
+            else:
+                top = round(float(ctx["top"]), 6)
             if e["category"] == "beam":
                 name = text_of(doc, p["source_id"])
                 raw = text_of(doc, p["local_id"]) if p["local_id"] else name.split()[-1]
@@ -79,7 +85,16 @@ def raw_expectations(doc, items, ctx, option=None):
                 )
             else:
                 note = text_of(doc, p["thickness_id"])
-                depth = int(one(re.findall(r"(?:未注明板厚均为|h=)(\d+)", note), "原图板厚"))
+                depth = int(
+                    one(
+                        re.findall(
+                            r"(?:未注明板厚均为(?:h=)?|未特殊注明的结构(?:板)?均为(?:h=)?|现浇板厚除标注外均为(?:h=)?|h=)(\d+)",
+                            note,
+                            re.I,
+                        ),
+                        "原图板厚",
+                    )
+                )
                 if p.get("drop_note_id") is not None:
                     drop_note = text_of(doc, p["drop_note_id"])
                     m = re.search(r"板顶标高为Hs-([0-9.]+)", drop_note)

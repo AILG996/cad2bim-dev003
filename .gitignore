@@ -2,6 +2,10 @@
 artifacts/
 反重力工作成品区/
 
+# 隔离归档中的大体积重复/未完成产物（保留 README 与 JSON 清单）
+_隔离归档_重复与废弃_DO_NOT_READ/01_重复与未完成批次_artifacts/*
+!_隔离归档_重复与废弃_DO_NOT_READ/01_重复与未完成批次_artifacts/move_manifest.json
+
 # 原始题包与参考模型（不随仓库分发，仅保留目录说明）
 data/*
 !data/README.md

@@ -13,8 +13,10 @@ from shapely import Polygon, box
 
 from cad2bim import p08, p09, p10
 from cad2bim.geo.column_sections import require, one
+from cad2bim.geo.storey_helpers import storey_cn_name
 from cad2bim.views.catalog import floor_ids
 from cad2bim.geo.framing import drawing_roles, beams, slabs, part, beam_polygon, span_section, cut_holes
+from cad2bim.geo.framing_adapters import normalize_framing_roles
 from cad2bim.geo.framing_sources import DrawingSet, choose_drop, bathrooms
 from cad2bim.geo.framing_audit import raw_expectations, verify_slice, reference
 from cad2bim.p02 import load, dump, embedded
@@ -186,11 +188,18 @@ def sample_frame_storey(
     *,
     sheet_slab=None,
     sheet_beam=None,
+    slab_view_id=None,
+    beam_view_id=None,
     use_grid_alignment=False,
     support_drop_hatch=False,
     allow_wkl=False,
     allow_width_change=False,
     prefer_matching_column_block=False,
+    allow_adjacent_special_slab=False,
+    allow_secondary_l=False,
+    allow_missing_level_note=False,
+    default_slab_parser=None,
+    use_extended_roles=False,
 ):
     """按显式支座 P11 批次与指定结构图框提取任意已具备标高楼层的梁板（如 F2、F3、ATTIC）。"""
     support_p11 = Path(support_p11).resolve()
@@ -208,32 +217,71 @@ def sample_frame_storey(
         ),
         "支座 P11 未放行的柱不得作支座",
     )
-    if use_grid_alignment:
+    if slab_view_id and beam_view_id:
+        sr, sc = ds.view_by_id(slab_view_id)
+        br, bc = ds.view_by_id(beam_view_id)
+    elif use_grid_alignment:
         require(sheet_slab and sheet_beam, "辅助对齐需显式指定板图与梁图号")
         sr, sc = ds.view_by_sheet(sheet_slab)
         br, bc = ds.view_by_sheet(sheet_beam)
     else:
-        slab_titles = {"F2": "二层结构平面布置图", "F3": "三层结构平面布置图"}
-        beam_titles = {"F2": "二层梁配筋图", "F3": "三层梁配筋图"}
-        sr, sc = ds.view(slab_titles.get(sid, "结构平面布置图"))
-        br, bc = ds.view(beam_titles.get(sid, "梁配筋图"))
-    sr = drawing_roles(sr, cols, prefer_matching_column_block=prefer_matching_column_block)
-    br = drawing_roles(br, cols, prefer_matching_column_block=prefer_matching_column_block)
+        cn_name = storey_cn_name(sid)
+        sr, sc = ds.view(f"{cn_name}结构平面布置图")
+        br, bc = ds.view(f"{cn_name}梁配筋图")
+    if use_extended_roles:
+        sr = normalize_framing_roles(sr, cols)
+        br = normalize_framing_roles(br, cols)
+        if not (any(r.get("role") == "BEAM" for r in sr) and any(r.get("role") == "COLU" for r in sr)):
+            sr = drawing_roles(sr, cols, prefer_matching_column_block=prefer_matching_column_block)
+            sr = normalize_framing_roles(sr, cols)
+        if not (any(r.get("role") == "BEAM" for r in br) and any(r.get("role") == "COLU" for r in br)):
+            br = drawing_roles(br, cols, prefer_matching_column_block=prefer_matching_column_block)
+            br = normalize_framing_roles(br, cols)
+    else:
+        sr = drawing_roles(sr, cols, prefer_matching_column_block=prefer_matching_column_block)
+        br = drawing_roles(br, cols, prefer_matching_column_block=prefer_matching_column_block)
     for context in (sc, bc):
-        context["z_source"] = one(
-            (
-                t["source"]
-                for t in ds.floor["sources"]["struct_top_z_mm"]
-                if t["source"]["sheet_number"] == context["sheet"] and t["mm"] == context["top"]
-            ),
-            "结构层标高 " + context["sheet"],
-        )
-    s, skip, zones = slabs(sr, sc, support_drop_hatch=support_drop_hatch, snap_tol=1e-6)
-    b, held = beams(br, cols, bc, zones, allow_wkl=allow_wkl, allow_width_change=allow_width_change)
-    height_note = one((e for e in br if "楼面梁顶标高Hs" in e.get("text", "")), "梁顶规则")
-    default_note = one((e for e in sr if "板面标高均为结构基准楼面标高" in e.get("text", "")), "板顶规则")
+        matching_z = [
+            t["source"]
+            for t in ds.floor["sources"]["struct_top_z_mm"]
+            if t["source"].get("sheet_number") == context["sheet"] and t["mm"] == context["top"]
+        ]
+        if matching_z:
+            context["z_source"] = matching_z[0]
+        elif allow_missing_level_note:
+            context["z_source"] = dict(kind="elevations_json", storey_id=sid, mm=context["top"])
+        else:
+            context["z_source"] = one(matching_z, "结构层标高 " + context["sheet"])
+    s, skip, zones = slabs(
+        sr,
+        sc,
+        support_drop_hatch=support_drop_hatch,
+        snap_tol=1e-6,
+        default_slab_parser=default_slab_parser,
+    )
+    b, held = beams(
+        br,
+        cols,
+        bc,
+        zones,
+        allow_wkl=allow_wkl,
+        allow_width_change=allow_width_change,
+        allow_adjacent_special_slab=allow_adjacent_special_slab,
+        allow_secondary_l=allow_secondary_l,
+    )
+    height_hits = [e for e in br if "楼面梁顶标高Hs" in e.get("text", "")]
+    default_hits = [e for e in sr if "板面标高均为结构基准楼面标高" in e.get("text", "")]
+    if allow_missing_level_note:
+        height_note = height_hits[0] if len(height_hits) == 1 else None
+        default_note = default_hits[0] if len(default_hits) == 1 else None
+    else:
+        height_note = one(height_hits, "梁顶规则")
+        default_note = one(default_hits, "板顶规则")
     for e in b + s:
-        e["provenance"]["level_note"] = (height_note if e["category"] == "beam" else default_note)["id"]
+        chosen = height_note if e["category"] == "beam" else default_note
+        e["provenance"]["level_note"] = chosen["id"] if chosen is not None else None
+        if chosen is None:
+            e.setdefault("warnings", []).append("未检索到显式梁/板顶规则附注，按 elevations.json 已核 struct_top_z_mm 暂列")
     doc = ezdxf.readfile(ds.dxf)
     refs = raw_expectations(doc, b, bc) + raw_expectations(doc, s, sc)
     evidence = dict(
@@ -246,8 +294,8 @@ def sample_frame_storey(
         held=held,
         voids=skip,
         sheets=[bc, sc],
-        beam_note=height_note["text"],
-        slab_note=default_note["text"],
+        beam_note=height_note["text"] if height_note is not None else None,
+        slab_note=default_note["text"] if default_note is not None else None,
     )
     return b + s, refs, evidence, ds.cid
 
@@ -272,25 +320,32 @@ def sample_drop(report, plan):
     return items, refs, dict(choice=choice, structure=ctx, architecture=ac), ds.cid
 
 
-def process(p11, plan=PLAN, root=Path("artifacts")):
+def process(p11, plan=None, root=Path("artifacts")):
     p11 = p11.resolve()
     root = root.resolve()
     report = Path(load(p11 / "report.json")["p07_report"])
+    plan_path = Path(plan).resolve() if plan is not None else (PLAN.resolve() if PLAN.is_file() else None)
     run = root / "p12" / "sample" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    protected = [p11, report.parent] + ([plan_path.parent] if plan_path is not None else [])
     require(
         run.resolve() == run
-        and not any(run.is_relative_to(p) for p in (p11, report.parent, plan.resolve().parent)),
+        and not any(run.is_relative_to(p) for p in protected),
         "输出与上游冲突",
     )
     frame, refs, diag, cid = sample_frame(p11, report)
-    drop, water_refs, water_info, wcid = sample_drop(report, plan)
+    drop_result = sample_drop(report, plan_path) if plan_path is not None else None
     run.mkdir(parents=True)
     dump(run / "framing.json", diag)
-    dump(run / "decision.json", water_info)
+    if drop_result is not None:
+        drop, water_refs, water_info, wcid = drop_result
+        dump(run / "decision.json", water_info)
+    else:
+        dump(run / "decision.json", dict(status="skipped_no_plan"))
     groups = {}
     with ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) as worker:
         groups["frame"] = pipeline(run / "frame", frame, refs, root, worker, report, cid)
-        groups["drop"] = pipeline(run / "drop", drop, water_refs, root, worker, report, wcid)
+        if drop_result is not None:
+            groups["drop"] = pipeline(run / "drop", drop, water_refs, root, worker, report, wcid)
         groups["before"] = pipeline(run / "before", *demo(False), root, worker)
         groups["demo"] = pipeline(run / "demo", *demo(True), root, worker)
         slope = p09.slope_demo(run)
@@ -331,7 +386,7 @@ def process(p11, plan=PLAN, root=Path("artifacts")):
         run_id=run.name,
         p11=str(p11),
         p07=str(report),
-        plan=str(plan.resolve()),
+        plan=(str(plan_path) if plan_path is not None else None),
         unit="mm",
         groups=groups,
         slope_p10=str(ramp),

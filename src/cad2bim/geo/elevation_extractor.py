@@ -300,7 +300,64 @@ def _iter_elevation_text_records(doc) -> list[tuple[float, float, str, str, list
         px, py = get_text_anchor_xy(ent)
         _add(px, py, txt, ent.dxf.layer, cand_pts)
 
-    for ins in msp.query("INSERT"):
+    def _is_elev_like_text(txt: str, layer: str) -> bool:
+        m = ELEV_TEXT_RE.match(txt)
+        if not m:
+            return False
+        num_str = m.group(1)
+        val_m = float(num_str)
+        if not (-20.0 <= val_m <= 120.0):
+            return False
+        if "." in num_str:
+            return True
+        ly_u = layer.upper()
+        return ("ELEV" in ly_u) or ("LEVL" in ly_u) or ("标高" in layer) or ("±" in txt) or ("%%P" in txt.upper())
+
+    elev_blk_cache: dict[str, bool] = {}
+
+    def _blk_has_elev_texts(blk_name: str, depth: int = 0) -> bool:
+        if blk_name in elev_blk_cache:
+            return elev_blk_cache[blk_name]
+        try:
+            blk = doc.blocks.get(blk_name)
+        except Exception:
+            elev_blk_cache[blk_name] = False
+            return False
+        if blk is None:
+            elev_blk_cache[blk_name] = False
+            return False
+        uniq_vals: set[str] = set()
+        for bent in blk:
+            bt = bent.dxftype()
+            if bt in ("TEXT", "MTEXT"):
+                bt_txt = get_text_content(bent)
+                if bt_txt and _is_elev_like_text(bt_txt, bent.dxf.layer):
+                    m = ELEV_TEXT_RE.match(bt_txt)
+                    if m:
+                        uniq_vals.add(m.group(1))
+                        if len(uniq_vals) >= 3:
+                            elev_blk_cache[blk_name] = True
+                            return True
+            elif bt == "INSERT":
+                for batt in getattr(bent, "attribs", ()):
+                    raw = decode_dxf_escapes(batt.dxf.get("text", "") or "")
+                    bt_txt = raw.replace("\r", " ").replace("\n", " ").strip()
+                    if bt_txt and _is_elev_like_text(bt_txt, batt.dxf.layer):
+                        m = ELEV_TEXT_RE.match(bt_txt)
+                        if m:
+                            uniq_vals.add(m.group(1))
+                            if len(uniq_vals) >= 3:
+                                elev_blk_cache[blk_name] = True
+                                return True
+                if depth < 2:
+                    sub = str(bent.dxf.get("name", "") or "")
+                    if sub and sub != blk_name and _blk_has_elev_texts(sub, depth + 1):
+                        elev_blk_cache[blk_name] = True
+                        return True
+        elev_blk_cache[blk_name] = False
+        return False
+
+    def _expand_insert_elevs(ins, depth: int = 0) -> None:
         try:
             attribs = list(ins.attribs)
         except Exception:
@@ -318,21 +375,27 @@ def _iter_elevation_text_records(doc) -> list[tuple[float, float, str, str, list
 
         blk_name = str(ins.dxf.get("name", "") or "")
         blk_u = blk_name.upper()
-        if any(k in blk_u for k in _ELEV_BLOCK_KEYWORDS) or ("标高" in blk_name):
+        is_elev_blk = any(k in blk_u for k in _ELEV_BLOCK_KEYWORDS) or ("标高" in blk_name)
+        if depth < 2 and (is_elev_blk or (blk_name and _blk_has_elev_texts(blk_name, depth + 1))):
             try:
                 for vent in ins.virtual_entities():
-                    if vent.dxftype() not in ("TEXT", "MTEXT"):
-                        continue
-                    txt = get_text_content(vent)
-                    if not txt:
-                        continue
-                    cand_pts = get_text_candidate_points(vent)
-                    if not cand_pts:
-                        continue
-                    px, py = get_text_anchor_xy(vent)
-                    _add(px, py, txt, vent.dxf.layer, cand_pts)
+                    vt = vent.dxftype()
+                    if vt in ("TEXT", "MTEXT"):
+                        txt = get_text_content(vent)
+                        if not txt:
+                            continue
+                        cand_pts = get_text_candidate_points(vent)
+                        if not cand_pts:
+                            continue
+                        px, py = get_text_anchor_xy(vent)
+                        _add(px, py, txt, vent.dxf.layer, cand_pts)
+                    elif vt == "INSERT" and depth + 1 < 2:
+                        _expand_insert_elevs(vent, depth + 1)
             except Exception:
-                continue
+                return
+
+    for ins in msp.query("INSERT"):
+        _expand_insert_elevs(ins, 0)
 
     return records
 
@@ -996,6 +1059,130 @@ def extract_storey_elevations(
     )
     if table_res is not None:
         return _finish(table_res, table_note)
+
+    # 优先级 2a：地上各层已通过建筑 1:1 标高列自验，仅立面图未画地下室负标高时，
+    # 从建筑图（含封装平面/剖面块）负标高众数与结构层高表交叉补充地下层标高（绝不拍脑袋造标高）。
+    if (
+        arch_res is None
+        and arch_cols
+        and basement_storeys
+        and arch_err
+        and "负标高候选" in arch_err
+    ):
+        above_only_res, _ = _build_result_from_columns(
+            arch_cols,
+            target_above,
+            [],
+            source_type="arch_elevation_column_consensus",
+        )
+        if above_only_res is not None:
+            neg_counts: Counter = Counter()
+            for _, _, txt, _, _ in _iter_elevation_text_records(doc_arch):
+                m_n = ELEV_TEXT_RE.match(txt)
+                if not m_n:
+                    continue
+                ns = m_n.group(1)
+                if "." not in ns or len(ns.split(".", 1)[1]) < 2:
+                    continue
+                try:
+                    vm = float(ns)
+                except ValueError:
+                    continue
+                if -15.0 <= vm <= -2.2:
+                    neg_counts[round(vm * 1000.0, 1)] += 1
+            if doc_struct is not None:
+                struct_neg_counts: Counter = Counter()
+                for _, _, txt, _, _ in _iter_elevation_text_records(doc_struct):
+                    m_n = ELEV_TEXT_RE.match(txt)
+                    if not m_n:
+                        continue
+                    ns = m_n.group(1)
+                    if "." not in ns or len(ns.split(".", 1)[1]) < 2:
+                        continue
+                    try:
+                        vm = float(ns)
+                    except ValueError:
+                        continue
+                    if -15.0 <= vm <= -2.2:
+                        struct_neg_counts[round(vm * 1000.0, 1)] += 1
+            else:
+                struct_neg_counts = Counter()
+
+            verified_negs = sorted(
+                [
+                    (cnt, v_mm)
+                    for v_mm, cnt in neg_counts.items()
+                    if cnt >= 2 or any(abs(sv - v_mm) <= 250.0 for sv in struct_neg_counts)
+                ],
+                key=lambda kv: (-kv[0], -kv[1]),
+            )
+            if len(verified_negs) >= len(basement_storeys):
+                chosen_negs = sorted(v for _, v in verified_negs[: len(basement_storeys)])
+                bsmt_entries = [
+                    {
+                        "storey_id": sid,
+                        "storey_name": _storey_name_from_id(sid),
+                        "elevation_mm": v_mm,
+                        "kind": "arch_finish",
+                        "source_type": "arch_negative_elev_consensus",
+                        "votes": int(neg_counts[v_mm]),
+                        "verified_columns": len(arch_cols),
+                        "is_core_1to1": False,
+                        "tags": [],
+                    }
+                    for sid, v_mm in zip(basement_storeys, chosen_negs)
+                ]
+                return sorted(bsmt_entries + above_only_res, key=lambda e: e["elevation_mm"])
+
+    # 优先级 2b：初赛立面非 1:1 绘制 → 同 X 竖列"标高链"（相邻高差 2.2–6.5 m 记一层）
+    chain_cols = _extract_elevation_chain_columns(doc_arch)
+    chain_res, _ = _build_result_from_columns(
+        chain_cols,
+        target_above,
+        basement_storeys,
+        source_type="arch_elevation_chain_consensus",
+    )
+    if chain_res is not None:
+        return chain_res
+
+    # 优先级 2c：工程概况表「各层层高 + 地上层数」→ 等层高候选带
+    if chain_res is None and chain_cols:
+        # 候选档位数不足目标层数：按中位层高等层高外推补齐（逐条标记来源）
+        chain_vals = [
+            {"elevation_mm": round(float(i["elevation_mm"]), 1), "votes": 1, "tags": [], "is_core": True}
+            for col in chain_cols
+            for i in col.get("values", [])
+        ]
+        uniq = sorted({v["elevation_mm"] for v in chain_vals})
+        if len(uniq) < len(target_above):
+            ext = _extrapolate_above_sequence(chain_vals, target_above)
+            if ext is not None:
+                out_ext: list[dict] = []
+                for sid, cand in zip(target_above, ext):
+                    out_ext.append(
+                        {
+                            "storey_id": sid,
+                            "storey_name": _storey_name_from_id(sid),
+                            "elevation_mm": cand["elevation_mm"],
+                            "kind": "arch_finish",
+                            "source_type": "arch_elevation_chain_extrapolated",
+                            "votes": cand.get("votes", 1),
+                            "is_core_1to1": bool(cand.get("is_core", False)),
+                            "extrapolated": bool(cand.get("extrapolated", False)),
+                        }
+                    )
+                if out_ext:
+                    return out_ext
+
+    table_cols = _storey_table_columns(doc_arch, len(target_above))
+    table_res, _ = _build_result_from_columns(
+        table_cols,
+        target_above,
+        basement_storeys,
+        source_type="arch_storey_height_table",
+    )
+    if table_res is not None:
+        return table_res
 
     # 优先级 3：结构图回退（仅当建筑图无可用 1:1 标高列或序列未匹配时）
     struct_cols: list[dict] = []

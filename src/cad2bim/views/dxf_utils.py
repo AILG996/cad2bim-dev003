@@ -52,10 +52,15 @@ def decode_dxf_escapes(text: str) -> str:
     if "\\U+" in text:
         def _uni_sub(m: re.Match[str]) -> str:
             try:
-                return chr(int(m.group(1), 16))
+                cp = int(m.group(1), 16)
+                if 0xD800 <= cp <= 0xDFFF:
+                    return ""  # 孤立代理项（如 \\U+D83D）直接剔除，防 UTF-8 编码崩溃
+                return chr(cp)
             except Exception:
                 return ""
         text = _UNICODE_ESCAPE_RE.sub(_uni_sub, text)
+    if any(0xD800 <= ord(ch) <= 0xDFFF for ch in text):
+        text = "".join(ch for ch in text if not (0xD800 <= ord(ch) <= 0xDFFF))
     return text
 
 
@@ -100,20 +105,30 @@ def get_text_anchor_xy(ent) -> tuple[float, float]:
 
 
 def is_grid_line_layer(layer_name: str) -> bool:
-    """判定是否为轴线几何图层（排除文字/标注/轴标/尺寸图层）。"""
-    u = layer_name.upper()
-    has_grid = any(k in u for k in ("GRID", "AXIS", "DOTE")) or ("轴网" in layer_name) or ("轴线" in layer_name)
+    """判定是否为轴线几何图层（自动解码 MIF 转义，排除文字/标注/轴标/尺寸图层）。"""
+    dec = decode_layer_name(layer_name)
+    u = dec.upper()
+    has_grid = any(k in u for k in ("GRID", "AXIS", "DOTE")) or ("轴网" in dec) or ("轴线" in dec)
     if not has_grid:
         return False
-    return not any(
-        skip in u for skip in ("NOTE", "TEXT", "DIM", "IDEN")
-    ) and ("轴标" not in layer_name) and ("尺寸" not in layer_name)
+    return (
+        not any(skip in u for skip in ("NOTE", "TEXT", "DIM", "IDEN"))
+        and ("轴标" not in dec)
+        and ("尺寸" not in dec)
+        and ("标注" not in dec)
+    )
 
 
 def is_grid_bubble_layer(layer_name: str) -> bool:
-    """判定是否为轴号气泡（圆圈/文字/属性块）相关图层。"""
-    u = layer_name.upper()
-    return any(k in u for k in ("GRID", "AXIS", "DOTE", "IDEN")) or ("轴" in layer_name)
+    """判定是否为轴号气泡（圆圈/文字/属性块）相关图层（自动解码 MIF 转义）。"""
+    dec = decode_layer_name(layer_name)
+    u = dec.upper()
+    return (
+        any(k in u for k in ("GRID", "AXIS", "DOTE", "IDEN"))
+        or u == "DIMEN"
+        or u.endswith(("_DIMEN", "-DIMEN"))
+        or ("轴" in dec)
+    )
 
 
 # 轴号标签写法，与 geo/grid_aligner.VALID_AXIS_LABEL_RE 同口径。此处独立定义是
@@ -280,8 +295,9 @@ def block_contains_grid(doc, block_name: str, cache: dict[str, bool] | None = No
     hit = _lookup(block_name, doc_cache, cache)
     if hit is not None:
         return hit
-    upper_name = block_name.upper()
-    if any(k in upper_name for k in ("AXIS", "GRID")) or ("轴" in block_name):
+    dec_name = decode_layer_name(block_name)
+    upper_name = dec_name.upper()
+    if any(k in upper_name for k in ("AXIS", "GRID")) or ("轴" in dec_name):
         return _cache_result(doc_cache, cache, block_name, True)
     try:
         blk = doc.blocks.get(block_name)
@@ -500,6 +516,11 @@ def iter_filtered_entities(
                                     pass  # 刻意静默：图元级异常不可枚举，raise 会让整题失败
                                     _counters.note_swallow("dxf_utils.iter_filtered_entities.walk#3")
                             resolved_h = _resolve_virtual_handle(ent, insert_path)
+                            if resolved_h is not None:
+                                try:
+                                    setattr(ent, "_cad2bim_resolved_handle", resolved_h)
+                                except Exception:
+                                    pass
                             if resolved_h is not None and ent.dxf.get("handle", None) is None:
                                 try:
                                     ent.dxf.handle = resolved_h
@@ -521,3 +542,145 @@ def iter_filtered_entities(
         table[ck] = items
         _FILTERED_STATS["stored"] += 1
     return iter(items)
+
+
+# --- 自 dev003-local-full 合并的句柄/图层名助手（原分支专有 API，多个模块 import） ---
+
+def decode_layer_name(layer_name: str) -> str:
+    """带 LRU 缓存解码 DXF 图层名/块名中的 AutoCAD MIF（`\\M+5xxxx`）与 Unicode 转义。"""
+    if not layer_name:
+        return ""
+    return decode_dxf_escapes(str(layer_name))
+
+
+
+
+def _clean_handle_token(val) -> str | None:
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s or s.lower() in {"none", "null"}:
+        return None
+    return s
+
+
+
+
+def _resolve_virtual_handle(ent, insert_path: tuple[str, ...] = ()) -> str | None:
+    """从虚拟图元自身、源块图元（source_of_copy）、父级块引用或 insert_path 解析真实 DXF 句柄。"""
+    cached_h = _clean_handle_token(getattr(ent, "_cad2bim_resolved_handle", None))
+    if cached_h is not None:
+        return cached_h
+    dxf_obj = getattr(ent, "dxf", None)
+    if dxf_obj is not None:
+        raw_h = _clean_handle_token(dxf_obj.get("handle", None))
+        if raw_h is not None:
+            return raw_h
+    cur = getattr(ent, "source_of_copy", None)
+    for _ in range(8):
+        if cur is None:
+            break
+        ch = _clean_handle_token(getattr(cur, "_cad2bim_resolved_handle", None))
+        if ch is not None:
+            return ch
+        cdxf = getattr(cur, "dxf", None)
+        if cdxf is not None:
+            sh = _clean_handle_token(cdxf.get("handle", None))
+            if sh is not None:
+                return sh
+        cur = getattr(cur, "source_of_copy", None)
+    blk_ref = getattr(ent, "source_block_reference", None)
+    if blk_ref is not None:
+        bh = _clean_handle_token(getattr(blk_ref, "_cad2bim_resolved_handle", None))
+        if bh is not None:
+            return bh
+        bdxf = getattr(blk_ref, "dxf", None)
+        if bdxf is not None:
+            bh = _clean_handle_token(bdxf.get("handle", None))
+            if bh is not None:
+                return bh
+        bsrc = getattr(blk_ref, "source_of_copy", None)
+        if bsrc is not None:
+            bsdxf = getattr(bsrc, "dxf", None)
+            if bsdxf is not None:
+                bh = _clean_handle_token(bsdxf.get("handle", None))
+                if bh is not None:
+                    return bh
+    for ph in reversed(getattr(ent, "_cad2bim_insert_path", None) or ()):
+        tok = _clean_handle_token(ph)
+        if tok is not None:
+            return tok
+    for ph in reversed(insert_path or ()):
+        tok = _clean_handle_token(ph)
+        if tok is not None:
+            return tok
+    return None
+
+
+
+
+def resolve_entity_handle_and_path(
+    ent,
+    insert_path: tuple[str, ...] = (),
+) -> tuple[str | None, list[str]]:
+    """
+    统一解析普通图元或嵌套块虚拟图元的有效 DXF 句柄与父级 INSERT 路径。
+
+    查找优先级：
+    `_cad2bim_resolved_handle` -> `ent.dxf.get("handle")` -> `_resolve_virtual_handle(ent, eff_path)`。
+    """
+    stored = [
+        tok
+        for tok in (_clean_handle_token(p) for p in (getattr(ent, "_cad2bim_insert_path", None) or ()))
+        if tok is not None
+    ]
+    passed = [tok for tok in (_clean_handle_token(p) for p in (insert_path or ())) if tok is not None]
+    if passed and stored:
+        if stored[: len(passed)] == passed:
+            eff_path = list(stored)
+        elif passed[: len(stored)] == stored:
+            eff_path = list(passed)
+        else:
+            eff_path = list(passed) + [p for p in stored if p not in passed]
+    else:
+        eff_path = list(passed or stored)
+
+    if not eff_path:
+        blk_ref = getattr(ent, "source_block_reference", None)
+        if blk_ref is not None:
+            bh = _clean_handle_token(getattr(blk_ref, "_cad2bim_resolved_handle", None))
+            if bh is None:
+                bdxf = getattr(blk_ref, "dxf", None)
+                if bdxf is not None:
+                    bh = _clean_handle_token(bdxf.get("handle", None))
+            if bh is not None:
+                eff_path = [bh]
+
+    resolved_h = _clean_handle_token(getattr(ent, "_cad2bim_resolved_handle", None))
+    if resolved_h is None:
+        dxf_obj = getattr(ent, "dxf", None)
+        if dxf_obj is not None:
+            resolved_h = _clean_handle_token(dxf_obj.get("handle", None))
+    if resolved_h is None:
+        resolved_h = _resolve_virtual_handle(ent, tuple(eff_path))
+    return resolved_h, eff_path
+
+
+
+
+def get_effective_handle(
+    ent,
+    fallback_handles: tuple[str, ...] | list[str] = (),
+) -> str | None:
+    """
+    获取图元有效句柄；若图元本身与虚拟块溯源链均无有效句柄，则回退取 `fallback_handles` 中首个非空句柄。
+    """
+    resolved_h, _ = resolve_entity_handle_and_path(ent)
+    if resolved_h is not None:
+        return resolved_h
+    for fh in fallback_handles or ():
+        tok = _clean_handle_token(fh)
+        if tok is not None:
+            return tok
+    return None
+

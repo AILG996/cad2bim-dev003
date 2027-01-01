@@ -1,12 +1,18 @@
 """P18 楼梯、平台与栏杆。只按建筑平面、剖面和栏杆详图取值。"""
 
 from math import ceil, hypot
+import re
 
 from cad2bim.geo.column_sections import require
+from cad2bim.geo.storey_helpers import ordered_arch_storeys
 
 STAIR_LAYER = "0A-E-STRS"
 RAIL_LAYER = "0A-E-STRS-RAIL"
 TEXT_LAYER = "0A-A-TEXT"
+_STAIR_LAYER_RE = re.compile(r"STRS|STAIR|S_E_STAIR|A-Strs|楼梯", re.I)
+_RAIL_LAYER_RE = re.compile(r"RAIL|HANDRAIL|GUARD|BARR|栏杆|扶手|无障碍扶手", re.I)
+_TEXT_LAYER_RE = re.compile(r"TEXT|ANNO|ELEV|LEVEL|标高|文字", re.I)
+_SKIP_LAYER_RE = re.compile(r"DIM|NOTE|标注|尺寸", re.I)
 SOUTH_BAND = (6720.0, 7860.0)
 NORTH_BAND = (8820.0, 9960.0)
 LANDING_BAND = (7860.0, 8820.0)
@@ -23,6 +29,21 @@ RAIL_POST_MM = 1000.0
 STAIR_RAIL_MM = 900.0
 TERRACE_RAIL_MM = 1200.0
 TERRACE_PANEL_GAP_MM = 100.0
+
+
+def _is_stair_layer(name: str) -> bool:
+    s = str(name or "")
+    return s == STAIR_LAYER or (bool(_STAIR_LAYER_RE.search(s)) and not _RAIL_LAYER_RE.search(s) and not _SKIP_LAYER_RE.search(s))
+
+
+def _is_rail_layer(name: str) -> bool:
+    s = str(name or "")
+    return s == RAIL_LAYER or (bool(_RAIL_LAYER_RE.search(s)) and not _SKIP_LAYER_RE.search(s))
+
+
+def _is_text_layer(name: str) -> bool:
+    s = str(name or "")
+    return s == TEXT_LAYER or (bool(_TEXT_LAYER_RE.search(s)) and not _SKIP_LAYER_RE.search(s))
 
 
 def transform(matrix, point):
@@ -62,12 +83,13 @@ def view_rows(rows, frame, matrix):
     ]
 
 
-def tread_positions(rows, band):
+def tread_positions(rows, band, *, east_edge_mm=None):
     """踏面竖线：只取梯段宽度内的短竖线，排除平台东边线。"""
     y0, y1 = band
+    limit_x = EAST_EDGE_MM if east_edge_mm is None else east_edge_mm
     values = []
     for row in rows:
-        if row.get("layer") != STAIR_LAYER or row.get("type") != "LINE":
+        if not _is_stair_layer(row.get("layer")) or row.get("type") != "LINE":
             continue
         box = row["bbox_mm"]
         center = (box[1] + box[3]) / 2
@@ -78,14 +100,78 @@ def tread_positions(rows, band):
         length = box[3] - box[1]
         if not (y1 - y0 - FLIGHT_WIDTH_TOL_MM <= length <= y1 - y0 + FLIGHT_WIDTH_TOL_MM):
             continue
-        if box[0] >= EAST_EDGE_MM - FLIGHT_WIDTH_TOL_MM:
+        if limit_x is not None and box[0] >= limit_x - FLIGHT_WIDTH_TOL_MM:
             continue
         values.append(round(box[0], 3))
     return sorted(set(values))
 
 
-def flight(rows, band, name):
-    xs = tread_positions(rows, band)
+def _cluster_tread_bands(rows):
+    """从楼梯层平行短竖线自动聚类梯段带（零 001 绝对坐标依赖）。"""
+    groups: list[tuple[float, float, list[float]]] = []
+    for row in rows:
+        if not _is_stair_layer(row.get("layer")) or row.get("type") != "LINE":
+            continue
+        box = row["bbox_mm"]
+        if abs(box[2] - box[0]) > 1:
+            continue
+        length = box[3] - box[1]
+        if not (800.0 <= length <= 2200.0):
+            continue
+        y0, y1, x = round(box[1], 1), round(box[3], 1), round(box[0], 3)
+        matched = False
+        for i, (gy0, gy1, xs) in enumerate(groups):
+            if abs(gy0 - y0) <= 20.0 and abs(gy1 - y1) <= 20.0:
+                xs.append(x)
+                groups[i] = (gy0, gy1, xs)
+                matched = True
+                break
+        if not matched:
+            groups.append((y0, y1, [x]))
+    valid = []
+    for y0, y1, raw_xs in groups:
+        xs = sorted(set(raw_xs))
+        # 按 X 间距拆分独立梯跑（排除同 Y 带上的平台端边线）
+        runs: list[list[float]] = []
+        for x in xs:
+            if not runs or (x - runs[-1][-1]) > 3.2 * TREAD_BASE_MM:
+                runs.append([x])
+            else:
+                runs[-1].append(x)
+        for run in runs:
+            if len(run) >= 3 and FLIGHT_MIN_LENGTH_MM <= (run[-1] - run[0]) <= FLIGHT_MAX_LENGTH_MM:
+                steps = [round(run[k + 1] - run[k], 3) for k in range(len(run) - 1)]
+                if all(
+                    any(abs(step - count * TREAD_BASE_MM) <= TREAD_TOL_MM for count in (1, 2, 3))
+                    for step in steps
+                ):
+                    valid.append((y0, y1, run))
+    valid.sort(key=lambda item: (item[0], item[2][0]))
+    return valid
+
+
+def _detect_landing_edge(rows, lower, upper):
+    """在两梯段间中空带内探测平台外端边线（无显式端线时按梯宽估算）。"""
+    gap_y0 = min(lower["y1_mm"], upper["y1_mm"])
+    gap_y1 = max(lower["y0_mm"], upper["y0_mm"])
+    x_right = max(lower["x1_mm"], upper["x1_mm"])
+    edges = []
+    for row in rows:
+        if not _is_stair_layer(row.get("layer")) or row.get("type") != "LINE":
+            continue
+        box = row["bbox_mm"]
+        if abs(box[2] - box[0]) > 1:
+            continue
+        if box[0] > x_right + 400.0 and box[0] <= x_right + 3000.0:
+            if box[3] >= gap_y0 and box[1] <= gap_y1:
+                edges.append(round(box[0], 3))
+    if edges:
+        return min(edges)
+    return round(x_right + max(lower["width_mm"], upper["width_mm"]), 3)
+
+
+def flight(rows, band, name, *, east_edge_mm=None):
+    xs = tread_positions(rows, band, east_edge_mm=east_edge_mm)
     require(len(xs) >= 3, "梯段踏面不足 " + name)
     x0, x1 = min(xs), max(xs)
     run = x1 - x0
@@ -111,22 +197,148 @@ def flight(rows, band, name):
     )
 
 
+def _cluster_vertical_tread_bands(rows):
+    """从楼梯层平行短水平线自动聚类竖向梯段带（支持旋转 90° 的双跑楼梯）。"""
+    groups: list[tuple[float, float, list[float]]] = []
+    for row in rows:
+        if not _is_stair_layer(row.get("layer")) or row.get("type") != "LINE":
+            continue
+        box = row["bbox_mm"]
+        if abs(box[3] - box[1]) > 1:
+            continue
+        length = box[2] - box[0]
+        if not (800.0 <= length <= 2200.0):
+            continue
+        x0, x1, y = round(box[0], 1), round(box[2], 1), round(box[1], 3)
+        matched = False
+        for i, (gx0, gx1, ys) in enumerate(groups):
+            if abs(gx0 - x0) <= 20.0 and abs(gx1 - x1) <= 20.0:
+                ys.append(y)
+                groups[i] = (gx0, gx1, ys)
+                matched = True
+                break
+        if not matched:
+            groups.append((x0, x1, [y]))
+    valid = []
+    for x0, x1, raw_ys in groups:
+        ys = sorted(set(raw_ys))
+        runs: list[list[float]] = []
+        for y in ys:
+            if not runs or (y - runs[-1][-1]) > 3.2 * TREAD_BASE_MM:
+                runs.append([y])
+            else:
+                runs[-1].append(y)
+        for run in runs:
+            if len(run) >= 3 and FLIGHT_MIN_LENGTH_MM <= (run[-1] - run[0]) <= FLIGHT_MAX_LENGTH_MM:
+                steps = [round(run[k + 1] - run[k], 3) for k in range(len(run) - 1)]
+                if all(
+                    any(abs(step - count * TREAD_BASE_MM) <= TREAD_TOL_MM for count in (1, 2, 3))
+                    for step in steps
+                ):
+                    valid.append((x0, x1, run))
+    valid.sort(key=lambda item: (item[0], item[2][0]))
+    return valid
+
+
+def _build_vertical_flight(cl, name):
+    x0, x1, ys = cl
+    y0, y1 = ys[0], ys[-1]
+    steps = [round(ys[k + 1] - ys[k], 3) for k in range(len(ys) - 1)]
+    return dict(
+        name=name,
+        x0_mm=x0,
+        x1_mm=x1,
+        y0_mm=y0,
+        y1_mm=y1,
+        run_mm=round(y1 - y0, 3),
+        width_mm=round(x1 - x0, 3),
+        treads=steps,
+        visible_treads=len(steps),
+    )
+
+
 def storey_flights(rows):
+    clusters = _cluster_tread_bands(rows)
+    if len(clusters) >= 2:
+        # 优先选择横向 X 重叠且上下紧邻的一对双跑梯段
+        best_pair = None
+        for i in range(len(clusters)):
+            for j in range(i + 1, len(clusters)):
+                y0a, y1a, xsa = clusters[i]
+                y0b, y1b, xsb = clusters[j]
+                gap = y0b - y1a
+                if 200.0 <= gap <= 2500.0:
+                    ov = min(xsa[-1], xsb[-1]) - max(xsa[0], xsb[0])
+                    if ov >= 1000.0:
+                        score = (-abs(gap - 960.0), ov)
+                        if best_pair is None or score > best_pair[0]:
+                            best_pair = (score, clusters[i], clusters[j])
+        if best_pair is not None:
+            _, s_cl, n_cl = best_pair
+            south = flight(rows, (s_cl[0], s_cl[1]), "south", east_edge_mm=s_cl[2][-1] + 50.0)
+            north = flight(rows, (n_cl[0], n_cl[1]), "north", east_edge_mm=n_cl[2][-1] + 50.0)
+            return dict(
+                south=south,
+                north=north,
+                landing_edge_mm=_detect_landing_edge(rows, south, north),
+                orientation="horizontal",
+            )
+    v_clusters = _cluster_vertical_tread_bands(rows)
+    if len(v_clusters) >= 2:
+        best_v = None
+        for i in range(len(v_clusters)):
+            for j in range(i + 1, len(v_clusters)):
+                x0a, x1a, ysa = v_clusters[i]
+                x0b, x1b, ysb = v_clusters[j]
+                gap = x0b - x1a
+                if 0.0 <= gap <= 2500.0:
+                    ov = min(ysa[-1], ysb[-1]) - max(ysa[0], ysb[0])
+                    if ov >= 1000.0:
+                        score = (-abs(gap - 960.0), ov)
+                        if best_v is None or score > best_v[0]:
+                            best_v = (score, v_clusters[i], v_clusters[j])
+        if best_v is not None:
+            _, w_cl, e_cl = best_v
+            south = _build_vertical_flight(w_cl, "south")
+            north = _build_vertical_flight(e_cl, "north")
+            y_top = max(south["y1_mm"], north["y1_mm"])
+            edges = [
+                round(r["bbox_mm"][1], 3)
+                for r in rows
+                if _is_stair_layer(r.get("layer"))
+                and r.get("type") == "LINE"
+                and abs(r["bbox_mm"][3] - r["bbox_mm"][1]) <= 1
+                and y_top + 400.0 < r["bbox_mm"][1] <= y_top + 3000.0
+            ]
+            return dict(
+                south=south,
+                north=north,
+                landing_edge_mm=min(edges) if edges else round(y_top + max(south["width_mm"], north["width_mm"]), 3),
+                orientation="vertical",
+            )
     return dict(
         south=flight(rows, SOUTH_BAND, "south"),
         north=flight(rows, NORTH_BAND, "north"),
     )
 
 
-def landing_rect(lower, upper):
+def landing_rect(lower, upper, *, east_edge_mm=None):
     x0 = min(lower["x1_mm"], upper["x1_mm"])
+    x1 = EAST_EDGE_MM if east_edge_mm is None else float(east_edge_mm)
+    if all(k in lower and k in upper for k in ("y0_mm", "y1_mm")):
+        y0 = min(lower["y1_mm"], upper["y1_mm"])
+        y1 = max(lower["y0_mm"], upper["y0_mm"])
+        if y1 <= y0:
+            y0, y1 = LANDING_BAND
+    else:
+        y0, y1 = LANDING_BAND
     return dict(
         x0_mm=round(x0, 3),
-        x1_mm=EAST_EDGE_MM,
-        y0_mm=LANDING_BAND[0],
-        y1_mm=LANDING_BAND[1],
-        width_mm=round(EAST_EDGE_MM - x0, 3),
-        depth_mm=round(LANDING_BAND[1] - LANDING_BAND[0], 3),
+        x1_mm=round(x1, 3),
+        y0_mm=round(y0, 3),
+        y1_mm=round(y1, 3),
+        width_mm=round(x1 - x0, 3),
+        depth_mm=round(y1 - y0, 3),
     )
 
 
@@ -134,7 +346,7 @@ def level_values(rows, frame):
     x0, y0, x1, y1 = frame
     values = []
     for row in rows:
-        if row.get("layer") != TEXT_LAYER:
+        if not _is_text_layer(row.get("layer")):
             continue
         box = row["bbox_mm"]
         if not (x0 <= box[0] <= x1 and y0 <= box[1] <= y1):
@@ -305,20 +517,23 @@ def stair_rails(stair_id, lower, upper, landing, levels):
     return runs
 
 
-def terrace_rails(rows, base):
+def terrace_rails(rows, base, *, storey_id=None, id_prefix="TR", min_points=3, min_length_mm=500.0):
     paths = []
     for row in rows:
-        if row.get("layer") != RAIL_LAYER:
+        if not _is_rail_layer(row.get("layer")):
+            continue
+        if row.get("type") == "HATCH":
             continue
         for path in row.get("paths_mm") or []:
             points = [[round(point[0], 3), round(point[1], 3)] for point in path]
-            if len(points) < 3:
-                continue
-            if points[0] == points[-1]:
+            if len(points) >= 2 and points[0] == points[-1]:
                 points = points[:-1]
-            if len(points) < 3:
+            if len(points) < min_points:
                 continue
-            if max(abs(point[0]) for point in points) < 1:
+            if max(abs(point[0]) for point in points) < 1 and max(abs(point[1]) for point in points) < 1:
+                continue
+            seg_len = sum(hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(points, points[1:]))
+            if seg_len < min_length_mm:
                 continue
             paths.append(points)
     groups: list[list[list[list[float]]]] = []
@@ -336,31 +551,61 @@ def terrace_rails(rows, base):
     merged = [min(group, key=lambda item: sum(abs(value) for point in item for value in point)) for group in groups]
     runs = []
     for number, points in enumerate(merged, 1):
-        runs.append(
-            rail_run(
-                f"TR{number:02d}",
-                "terrace_guard",
-                points,
-                [base + TERRACE_RAIL_MM] * len(points),
-                TERRACE_RAIL_MM,
-                "露台/阳台栏杆，顶 +1200 mm，按建筑说明第 12 条",
-            )
+        rr = rail_run(
+            f"{id_prefix}{number:02d}",
+            "terrace_guard",
+            points,
+            [base + TERRACE_RAIL_MM] * len(points),
+            TERRACE_RAIL_MM,
+            "露台/阳台栏杆，顶 +1200 mm，按建筑说明第 12 条",
         )
+        if storey_id is not None:
+            rr["storey_id"] = storey_id
+        runs.append(rr)
     return runs
 
 
-def build(storeys, section, floors, f2_rows):
-    """storeys: F1/F2/F3 的局部梯段；section: 剖面半平台候选。"""
-    require({"F1", "F2", "F3"} <= set(storeys), "缺少 F1/F2/F3 平面")
+def build(
+    storeys,
+    section,
+    floors,
+    f2_rows,
+    *,
+    stair_pairs=None,
+    turn_risers=None,
+    terrace_storey=None,
+):
+    """按有效楼层顺序构建相邻层楼梯与露台栏杆；未指定参数时自动由 floors 推导。"""
     zones = {row["storey_id"]: row["arch_finish_z_mm"] for row in floors}
-    require(zones.get("F1") == 0 and zones.get("F2") and zones.get("F3"), "楼层标高不全")
+    ordered = [sid for sid in ordered_arch_storeys(floors) if sid in zones]
+    if stair_pairs is not None:
+        required_sids = []
+        for low_sid, high_sid in stair_pairs:
+            for sid in (low_sid, high_sid):
+                if sid not in required_sids:
+                    required_sids.append(sid)
+    else:
+        required_sids = [sid for sid in ordered if sid not in ("ATTIC", "RF", "BASE")]
+    missing = [sid for sid in required_sids if sid not in storeys]
+    require(
+        len(required_sids) >= 2 and not missing,
+        f"缺少楼层平面: 需 {'/'.join(required_sids)}，缺 {'/'.join(missing)}",
+    )
+    require(
+        all(zones.get(sid) is not None for sid in required_sids),
+        "楼层标高不全",
+    )
+    pairs = (
+        list(stair_pairs)
+        if stair_pairs is not None
+        else [(required_sids[i], required_sids[i + 1]) for i in range(len(required_sids) - 1)]
+    )
+    turn_map = dict(turn_risers or {})
     stairs = []
     rails = []
-    spec = [
-        ("ST01", "F1", "F2", 4),
-        ("ST02", "F2", "F3", 3),
-    ]
-    for stair_id, lower_sid, upper_sid, turn_risers in spec:
+    for idx, (lower_sid, upper_sid) in enumerate(pairs, 1):
+        stair_id = f"ST{idx:02d}"
+        turn_count = turn_map.get(stair_id, turn_map.get((lower_sid, upper_sid), 4 if idx == 1 else 3))
         lower_floor = zones[lower_sid]
         upper_floor = zones[upper_sid]
         landing = pick_landing(section, lower_floor, upper_floor)
@@ -386,9 +631,15 @@ def build(storeys, section, floors, f2_rows):
             upper_floor,
             risers_high,
         )
-        rect = landing_rect(low, high)
+        rect = landing_rect(
+            low,
+            high,
+            east_edge_mm=storeys[lower_sid].get("landing_edge_mm"),
+        )
         slab = stair_landing(stair_id + "-L1", rect, landing["value_mm"])
         runs = stair_rails(stair_id, lower, upper, slab, (lower_floor, landing["value_mm"], upper_floor))
+        for rr in runs:
+            rr["storey_id"] = upper_sid
         stairs.append(
             dict(
                 stair_id=stair_id,
@@ -398,7 +649,7 @@ def build(storeys, section, floors, f2_rows):
                 z_top_mm=upper_floor,
                 landing_level_mm=landing["value_mm"],
                 landing_evidence=landing["id"],
-                turn_level_mm=round(landing["value_mm"] - turn_risers * RISER_TARGET_MM, 3),
+                turn_level_mm=round(landing["value_mm"] - turn_count * RISER_TARGET_MM, 3),
                 risers=risers_low + risers_high,
                 riser_mm=round((upper_floor - lower_floor) / (risers_low + risers_high), 3),
                 flights=[lower, upper],
@@ -408,12 +659,13 @@ def build(storeys, section, floors, f2_rows):
                     sum(item["volume_m3"] for item in (lower, upper)) + slab["volume_m3"], 6
                 ),
                 warnings=[
-                    "图面东侧 3–4 道转向踏步并入下跑，半平台取剖面建筑标高",
+                    "图面东侧转向踏步并入下跑，半平台取剖面建筑标高",
                 ],
             )
         )
         rails.extend(runs)
-    terrace = terrace_rails(f2_rows, zones["F2"])
+    t_sid = terrace_storey if terrace_storey is not None else required_sids[1]
+    terrace = terrace_rails(f2_rows, zones[t_sid], storey_id=t_sid)
     rails.extend(terrace)
     summary = dict(
         stairs=len(stairs),

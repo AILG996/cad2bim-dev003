@@ -7,7 +7,8 @@ import re
 from cad2bim.geo.column_sections import require, transform
 
 CODE_RE = re.compile(r"^([A-Z]+[0-9]+(?:\.[0-9]{2})?)'?$")
-SIZE_RE = re.compile(r"^(\d+)[xX](\d+)$")
+SHORT_CODE_RE = re.compile(r"^([A-Z]{1,4}[0-9]{1,5}(?:\.[0-9]{2})?)'?$")
+SIZE_RE = re.compile(r"^(\d+)[xX×](\d+)$")
 ROW_TOL_MM = 10.0
 MATCH_TOL_MM = 20.0
 MIN_WIDTH_MM = 300.0
@@ -15,9 +16,9 @@ MAX_OVERHANG_MM = 400.0
 OVERLAP_RATIO = 0.6
 NORMAL_TOL_MM = 500.0
 VOID_PAD_MM = 20.0
-DOOR_PREFIX = {"M", "TLM", "ZDM", "MLC"}
-WINDOW_PREFIX = {"C", "BYC"}
-OPENING_PREFIX = {"DK"}
+DOOR_PREFIX = {"M", "FM", "DTM", "TLM", "ZDM", "MLC", "TM", "MC", "JZM", "GM", "D"}
+WINDOW_PREFIX = {"C", "BYC", "LC", "GC", "TC", "PC", "BC", "XC", "FDC"}
+OPENING_PREFIX = {"DK", "KD"}
 
 
 def normalize(text):
@@ -48,24 +49,36 @@ def sill(code, kind):
     return 0 if kind in ("door", "opening") else None
 
 
-def parse_schedule(rows):
-    """从 0A-A-TAB 层读门窗编号、洞口尺寸和编号说明。"""
-    codes = []
-    sizes = []
-    note = None
-    for row in rows:
-        if row.get("type") not in ("TEXT", "MTEXT", "ATTRIB"):
-            continue
-        text = row.get("text", "").strip()
-        if "门窗编号表示" in text:
-            note = dict(id=row["id"], text=text, layer=row.get("layer"))
-        if row.get("layer") != "0A-A-TAB":
-            continue
-        raw = text
-        if CODE_RE.fullmatch(raw):
-            codes.append(row)
-        elif SIZE_RE.fullmatch(raw):
-            sizes.append(row)
+def parse_schedule(rows, *, allow_any_layer=True, allow_short_codes=False):
+    """优先从 0A-A-TAB 层读门窗表；缺失时自动按编号+同行尺寸启发式探测表格层。"""
+    def _collect(only_tab: bool):
+        codes = []
+        sizes = []
+        note = None
+        for row in rows:
+            if row.get("type") not in ("TEXT", "MTEXT", "ATTRIB"):
+                continue
+            text = row.get("text", "").strip()
+            if "门窗编号表示" in text:
+                note = dict(id=row["id"], text=text, layer=row.get("layer"))
+            layer = str(row.get("layer") or "")
+            if only_tab and layer != "0A-A-TAB":
+                continue
+            if not only_tab and not any(k in layer.upper() for k in ("TAB", "SCHE", "TABLE", "表", "D&W", "DOOR", "WIN")):
+                continue
+            if CODE_RE.fullmatch(text):
+                if (not allow_short_codes) or category(normalize(text)) is not None:
+                    codes.append(row)
+            elif allow_short_codes and SHORT_CODE_RE.fullmatch(text) and category(normalize(text)) is not None:
+                codes.append(row)
+            elif SIZE_RE.fullmatch(text):
+                sizes.append(row)
+        return codes, sizes, note
+
+    codes, sizes, note = _collect(only_tab=True)
+    if (not codes or not sizes) and allow_any_layer:
+        codes, sizes, note2 = _collect(only_tab=False)
+        note = note or note2
     entries = []
     by_code: dict[str, dict] = {}
     issues = []
@@ -194,7 +207,13 @@ def match(gap, blocks, schedule):
         if entry is None or entry["category"] is None:
             continue
         item = project(block, axis)
-        if abs(item["span_mm"] - entry["width_mm"]) > MATCH_TOL_MM:
+        span_diff = item["span_mm"] - entry["width_mm"]
+        gap_exact = (
+            abs(axis["length"] - entry["width_mm"]) <= MATCH_TOL_MM
+            and 0.0 <= span_diff <= 120.0
+            and abs(item["center_mm"]) <= 50.0
+        )
+        if abs(span_diff) > MATCH_TOL_MM and not gap_exact:
             continue
         if item["span_mm"] < MIN_WIDTH_MM:
             continue
@@ -269,9 +288,10 @@ def opening(gap, found, storey_z):
     clear_low = max(low, found["center_mm"] - width / 2)
     clear_high = min(high, found["center_mm"] + width / 2)
     clipped = (clear_high - clear_low) - width
+    clear_center = (clear_low + clear_high) / 2
     center = [
-        round(axis["cx"] + found["center_mm"] * axis["ux"], 6),
-        round(axis["cy"] + found["center_mm"] * axis["uy"], 6),
+        round(axis["cx"] + clear_center * axis["ux"], 6),
+        round(axis["cy"] + clear_center * axis["uy"], 6),
     ]
     half = (clear_high - clear_low) / 2
     void = (

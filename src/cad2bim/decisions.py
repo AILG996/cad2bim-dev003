@@ -71,7 +71,15 @@ def analyse(manifest: Path) -> dict:
             k: checked_path(manifest.parent, case, k) for k in ("instruction_md", "arch_dxf", "struct_dxf")
         }
         spec = read_spec(paths["instruction_md"], cid)
-        if spec != load(spec_path):
+        stored_spec = load(spec_path)
+        def _norm_spec(d):
+            return {
+                k: v
+                for k, v in d.items()
+                if not (k == "competition_pack" and v is False)
+                and not (k == "ref_storey_offset" and v is None)
+            }
+        if _norm_spec(spec) != _norm_spec(stored_spec):
             raise ValueError(f"{cid} 题规已变化，需重新运行 P01")
         evidence = collect(paths["arch_dxf"], spec)
         groups = []

@@ -7,6 +7,7 @@ import json
 from shapely import Polygon
 
 from cad2bim.geo.column_sections import require
+from cad2bim.geo.storey_helpers import ordered_arch_storeys
 
 TEST_STOREYS = {"TEST", "T1", "DEMO"}
 TEST_SHEETS = {"模拟", "试验"}
@@ -21,6 +22,43 @@ CATEGORY_MAP = {
     "foundation": "foundation",
     "roof": "roof",
 }
+
+REQUIRED_CATEGORIES = {
+    "梁": "beam", "板": "slab", "柱": "column", "墙": "wall",
+    "门": "door", "窗": "window", "楼梯": "stair", "栏杆": "railing",
+}
+
+
+def check_coverage(components, expected_storeys, required, *, per_storey=None, skipped=None):
+    """只数实际交付的实体，空楼层分组、过梁、窗下墙和楼梯父节点不能替代主体。"""
+    aliases = {"wall_segment": "wall", "curtain_wall": "window", "stair_flight": "stair"}
+    present = {}
+    for item in components:
+        category = item["category"]
+        if category in ("stair", "wall_sill", "wall_lintel", "curtain_panel"):
+            continue
+        present.setdefault(item["storey_id"], set()).add(aliases.get(category, category))
+    actual = set().union(*present.values())
+    categories = list(dict.fromkeys(REQUIRED_CATEGORIES.get(c, c) for c in required))
+    missing_categories = [c for c in categories if c not in actual]
+    missing_storeys = [sid for sid in expected_storeys if not present.get(sid)]
+    gaps = {}
+    reasons = []
+    for sid in dict.fromkeys([*expected_storeys, *(per_storey or {})]):
+        missing = sorted(set((per_storey or {}).get(sid, [])) - present.get(sid, set()))
+        if missing:
+            gaps[sid] = missing
+        if missing or sid in missing_storeys:
+            reason = "缺层，未交付实体" if sid in missing_storeys else "缺少 " + "、".join(missing)
+            detail = (skipped or {}).get(sid)
+            reasons.append(f"{sid} {reason}" + (f"（{detail}）" if detail else ""))
+    if missing_categories:
+        reasons.append("题面要求类别未交付：" + "、".join(missing_categories))
+    return dict(
+        ok=not reasons, expected_storeys=list(expected_storeys), required_categories=categories,
+        missing_storeys=missing_storeys, missing_categories=missing_categories,
+        missing_by_storey=gaps, reasons=reasons,
+    )
 
 
 def is_test_record(item):
@@ -108,9 +146,16 @@ def to_component(item, source_path, *, group_name=None):
     return record
 
 
-def validate_structure(components, floors_meta, rf_status):
-    """全面校验多层结构集合：防重号、防 TEST、防 F1 假结构板顶、防 RF 整层放行、防同层梁板重叠。"""
-    require(components, "结构构件清单为空")
+def validate_structure(
+    components,
+    floors_meta,
+    rf_status,
+    *,
+    no_struct_slab_storeys=("F1",),
+    allow_empty=False,
+):
+    """全面校验多层结构集合：防重号、防 TEST、防假结构板顶、防 RF 整层放行、防同层梁板重叠。"""
+    require(components or allow_empty, "结构构件清单为空")
     ids = [c["component_id"] for c in components]
     require(len(ids) == len(set(ids)), "存在重复结构构件编号")
 
@@ -119,11 +164,15 @@ def validate_structure(components, floors_meta, rf_status):
         require(c["z1_mm"] > c["z0_mm"], "标高范围非正 " + c["component_id"])
         require(c.get("parent_id") is None, "结构件不应挂父级 " + c["component_id"])
 
-    # 硬红线 1：严禁用建筑完成面 0 mm 代填 F1 结构板顶
-    f1 = next((f for f in floors_meta if f["storey_id"] == "F1"), None)
-    require(f1 is not None and f1.get("struct_top_z_mm") is None, "违规：F1 结构板顶被代填，禁止以建筑完成面 0 mm 冒充")
+    # 硬红线 1：已确认无结构楼板的楼层（默认 F1）严禁用建筑完成面代填 struct_top_z_mm
+    for sid_no_slab in (no_struct_slab_storeys or ()):
+        fl_ns = next((f for f in floors_meta if f["storey_id"] == sid_no_slab), None)
+        require(
+            fl_ns is not None and fl_ns.get("struct_top_z_mm") is None,
+            f"违规：{sid_no_slab} 结构板顶被代填，禁止以建筑完成面冒充",
+        )
 
-    # 硬红线 2：屋面局部证据原则，不得由 6 片坡屋面推定 RF 整层放行
+    # 硬红线 2：屋面局部证据原则，不得由局部坡屋面推定 RF 整层放行
     require(not rf_status.get("ready_3d", False), "违规：RF 屋面不得由局部坡片推定为整层 ready_3d")
 
     # 同层梁板平面重叠核查（区分微米级接缝漂移 <= 0.01 mm 与真实贯入重叠 > 0.01 mm）
@@ -147,19 +196,20 @@ def validate_structure(components, floors_meta, rf_status):
                         overlaps.append(entry)
     require(not overlaps, "同层梁板存在平面重叠: " + str(overlaps[:3]))
 
-    # 柱竖向标高范围汇总与连续性核查
+    # 柱竖向标高范围汇总与全部相邻楼层连续性核查（支持任意 B*/F1..Fn）
     col_ranges: dict[str, set[tuple[float, float]]] = {}
     for c in components:
         if c["category"] == "column":
             col_ranges.setdefault(c["storey_id"], set()).add((round(c["z0_mm"], 3), round(c["z1_mm"], 3)))
-    if "F1" in col_ranges and "F2" in col_ranges:
-        f1_tops = {r[1] for r in col_ranges["F1"]}
-        f2_bots = {r[0] for r in col_ranges["F2"]}
-        require(f1_tops == f2_bots, f"F1 柱顶 {f1_tops} 与 F2 柱底 {f2_bots} 不连续")
-    if "F2" in col_ranges and "F3" in col_ranges:
-        f2_tops = {r[1] for r in col_ranges["F2"]}
-        f3_bots = {r[0] for r in col_ranges["F3"]}
-        require(f2_tops == f3_bots, f"F2 柱顶 {f2_tops} 与 F3 柱底 {f3_bots} 不连续")
+    # 以完整标高表判断相邻性。中间缺柱留给覆盖检查，不能隔层比较或掩盖真实相邻层错位。
+    ordered_col_sids = ordered_arch_storeys(floors_meta)
+    require(set(col_ranges) <= set(ordered_col_sids), "柱层缺少楼层标高依据")
+    for lo_sid, hi_sid in zip(ordered_col_sids, ordered_col_sids[1:]):
+        if lo_sid not in col_ranges or hi_sid not in col_ranges:
+            continue
+        lo_tops = {r[1] for r in col_ranges[lo_sid]}
+        hi_bots = {r[0] for r in col_ranges[hi_sid]}
+        require(lo_tops == hi_bots, f"{lo_sid} 柱顶 {lo_tops} 与 {hi_sid} 柱底 {hi_bots} 不连续")
 
     return dict(
         total=len(components),

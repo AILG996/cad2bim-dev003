@@ -1,12 +1,18 @@
 """P17 幕墙分区与去重。只消费 P16 已定位门窗，按立面分格回到平面墙线。"""
 
 from collections import defaultdict
+import re
 
 from cad2bim.geo.column_sections import require
+from cad2bim.geo.storey_helpers import ordered_arch_storeys, storey_cn_name
 
 FRAME_LAYER = "立面门窗"
 GRID_LAYER = "0A-A-GRID"
 AXIS_LAYER = "AXIS_TEXT"
+_FRAME_LAYER_RE = re.compile(r"立面门窗|CURT|幕墙|MULL|GLAZ|GLASS|WINDOW", re.I)
+_GRID_LAYER_RE = re.compile(r"GRID|AXIS|DOTE|轴", re.I)
+_AXIS_TEXT_LAYER_RE = re.compile(r"AXIS_TEXT|GRID.*TEXT|AXIS.*IDEN|轴号|轴标", re.I)
+_SKIP_LAYER_RE = re.compile(r"DIM|NOTE|IDEN|标注|尺寸", re.I)
 MIN_HEIGHT_MM = 2400.0
 SILL_TOL_MM = 600.0
 STOREY_TOL_MM = 60.0
@@ -21,6 +27,55 @@ FACADE_SOUTH_MM = 1000.0
 FACADE_NORTH_MM = 15_580.0
 FACADE_WEST_MM = 1000.0
 FACADE_EAST_MM = 10_810.0
+
+
+def _is_grid_layer(name: str) -> bool:
+    s = str(name or "")
+    return s == GRID_LAYER or (bool(_GRID_LAYER_RE.search(s)) and not _SKIP_LAYER_RE.search(s) and "TEXT" not in s.upper())
+
+
+def _is_axis_text_layer(name: str) -> bool:
+    s = str(name or "")
+    return s == AXIS_LAYER or bool(_AXIS_TEXT_LAYER_RE.search(s))
+
+
+def _is_frame_layer(name: str) -> bool:
+    s = str(name or "")
+    return s == FRAME_LAYER or (bool(_FRAME_LAYER_RE.search(s)) and not _SKIP_LAYER_RE.search(s))
+
+
+def derive_facade_bounds(gaps, plan_bounds_mm=None, band_mm: float = 1500.0) -> dict[str, float]:
+    """根据当层轴网/缺口外包框动态推导四向立面判定阈值（零 001 绝对坐标依赖）。"""
+    xs: list[float] = []
+    ys: list[float] = []
+    if plan_bounds_mm and len(plan_bounds_mm) == 4:
+        x0, y0, x1, y1 = (float(v) for v in plan_bounds_mm)
+        xs.extend([x0, x1])
+        ys.extend([y0, y1])
+    for gap in gaps or []:
+        for pt in (gap.get("start") or [], gap.get("end") or []):
+            if len(pt) >= 2:
+                xs.append(float(pt[0]))
+                ys.append(float(pt[1]))
+    if not xs or not ys:
+        return dict(
+            south=FACADE_SOUTH_MM,
+            north=FACADE_NORTH_MM,
+            west=FACADE_WEST_MM,
+            east=FACADE_EAST_MM,
+        )
+    x_min, x_max = min(xs), max(xs)
+    y_min, y_max = min(ys), max(ys)
+    dx = max(0.0, x_max - x_min)
+    dy = max(0.0, y_max - y_min)
+    bx = min(band_mm, dx * 0.25) if dx > 0 else band_mm
+    by = min(band_mm, dy * 0.25) if dy > 0 else band_mm
+    return dict(
+        south=y_min + by,
+        north=y_max - by,
+        west=x_min + bx,
+        east=x_max - bx,
+    )
 
 
 def bbox(row):
@@ -50,7 +105,7 @@ def inside(box, x0, y0, x1, y1, pad=0.0):
 def horizontal_lines(rows, x0, y0, x1, y1):
     values = []
     for row in rows:
-        if row.get("layer") != GRID_LAYER or row.get("type") != "LINE":
+        if not _is_grid_layer(row.get("layer")) or row.get("type") != "LINE":
             continue
         box = bbox(row)
         if not inside(box, x0, y0, x1, y1):
@@ -63,7 +118,7 @@ def horizontal_lines(rows, x0, y0, x1, y1):
 def vertical_lines(rows, x0, y0, x1, y1):
     values = []
     for row in rows:
-        if row.get("layer") != GRID_LAYER or row.get("type") != "LINE":
+        if not _is_grid_layer(row.get("layer")) or row.get("type") != "LINE":
             continue
         box = bbox(row)
         if not inside(box, x0, y0, x1, y1):
@@ -73,18 +128,21 @@ def vertical_lines(rows, x0, y0, x1, y1):
     return sorted(set(values))
 
 
-def halves(rows, frame):
-    """一个立面条带里可能叠放两个立面，按水平网格线的空档分开。"""
+def halves(rows, frame, *, allow_single=True):
+    """一个立面条带里可能叠放多个立面，按水平网格线的空档分开。"""
     x0, y0, x1, y1 = frame
     lines = horizontal_lines(rows, x0, y0, x1, y1)
-    require(len(lines) >= 4, "立面水平网格线不足")
+    require(len(lines) >= 2, "立面水平网格线不足")
     groups = [[lines[0]]]
     for value in lines[1:]:
         if value - groups[-1][-1] > 5000:
             groups.append([value])
         else:
             groups[-1].append(value)
-    require(len(groups) == 2, "立面数量不是两个")
+    if allow_single:
+        require(len(groups) >= 1, "未找到立面网格组")
+    else:
+        require(len(groups) == 2, "立面数量不是两个")
     return [
         dict(y0=group[0] - 2000.0, y1=group[-1] + 2000.0, levels=group)
         for group in groups
@@ -92,21 +150,28 @@ def halves(rows, frame):
 
 
 def storey_height(floors):
-    base = one_floor(floors, "F1")
-    upper = one_floor(floors, "F2")
+    order = ordered_arch_storeys(floors)
+    require(len(order) >= 2, "楼层标高不足两层")
+    base = one_floor(floors, order[0])
+    upper = one_floor(floors, order[1])
     delta = upper - base
     require(abs(delta) >= 2400, "层高不足")
     return delta
 
 
 def storey_window(floors, storey_id):
-    """返回目标楼层的建筑完成面底标高与层高（优先使用下一层完成面标高差）。"""
-    order = ["F1", "F2", "F3", "ATTIC"]
-    require(storey_id in order[:-1], "不支持的幕墙楼层 " + str(storey_id))
+    """返回目标楼层的建筑完成面底标高与层高（通用有序楼层表，兼容 B*/F*）。"""
+    order = ordered_arch_storeys(floors)
+    require(storey_id in order, "不支持的幕墙楼层 " + str(storey_id))
     idx = order.index(storey_id)
     base = one_floor(floors, storey_id)
-    upper = one_floor(floors, order[idx + 1])
-    delta = upper - base
+    if idx + 1 < len(order):
+        upper = one_floor(floors, order[idx + 1])
+        delta = upper - base
+    elif idx > 0:
+        delta = base - one_floor(floors, order[idx - 1])
+    else:
+        raise ValueError("缺少上层标高 " + str(storey_id))
     require(delta >= 2400, "层高不足 " + storey_id)
     return base, delta
 
@@ -157,7 +222,7 @@ def axis_labels(rows, frame, half):
     high = min(half["levels"]) - 1500.0
     labels = []
     for row in rows:
-        if row.get("layer") != AXIS_LAYER:
+        if not _is_axis_text_layer(row.get("layer")):
             continue
         box = bbox(row)
         if x0 <= box[0] <= x1 and low <= box[1] <= high and str(row.get("text", "")).strip():
@@ -238,7 +303,7 @@ def frames_in(rows, cal):
     return [
         row
         for row in rows
-        if row.get("layer") == FRAME_LAYER
+        if _is_frame_layer(row.get("layer"))
         and row.get("closed")
         and x0 <= bbox(row)[0] <= x1
         and y0 <= bbox(row)[1] <= y1
@@ -326,20 +391,27 @@ def plane_of(gap, vertical):
     return float(gap["start"][0] if vertical else gap["start"][1])
 
 
-def on_side(gap, vertical, side):
+def on_side(gap, vertical, side, bounds=None):
     plane = plane_of(gap, vertical)
+    b = bounds or dict(
+        south=FACADE_SOUTH_MM,
+        north=FACADE_NORTH_MM,
+        west=FACADE_WEST_MM,
+        east=FACADE_EAST_MM,
+    )
     if side == "南":
-        return not vertical and plane <= FACADE_SOUTH_MM
+        return not vertical and plane <= b["south"]
     if side == "北":
-        return not vertical and plane >= FACADE_NORTH_MM
+        return not vertical and plane >= b["north"]
     if side == "西":
-        return vertical and plane <= FACADE_WEST_MM
+        return vertical and plane <= b["west"]
     if side == "东":
-        return vertical and plane >= FACADE_EAST_MM
+        return vertical and plane >= b["east"]
     return False
 
 
-def attach_plane(unit, gaps, vertical, side, *, allow_stepped_facade=False):
+def attach_plane(unit, gaps, vertical, side, *, allow_stepped_facade=False, facade_bounds=None):
+    b = facade_bounds or derive_facade_bounds(gaps)
     best = None
     width = unit["u1_mm"] - unit["u0_mm"]
     candidates = []
@@ -360,7 +432,7 @@ def attach_plane(unit, gaps, vertical, side, *, allow_stepped_facade=False):
             continue
         plane = plane_of(gap, vertical)
         center_err = abs((span["u0"] + span["u1"]) / 2 - (unit["u0_mm"] + unit["u1_mm"]) / 2)
-        if on_side(gap, vertical, side):
+        if on_side(gap, vertical, side, bounds=b):
             score = (ratio, -center_err)
             if best is None or score > best["score"]:
                 best = dict(
@@ -371,7 +443,7 @@ def attach_plane(unit, gaps, vertical, side, *, allow_stepped_facade=False):
                     wall_id=gap.get("before"),
                     ratio=round(ratio, 6),
                 )
-        elif allow_stepped_facade and side == "南" and not vertical and plane < FACADE_NORTH_MM - 2000.0:
+        elif allow_stepped_facade and side == "南" and not vertical and plane < b["north"] - 2000.0:
             candidates.append(
                 dict(
                     plane=plane,
@@ -563,15 +635,14 @@ def build(
     storey_id="F2",
     allow_stepped_facade=False,
     allow_empty=False,
+    plan_bounds_mm=None,
 ):
     """elevations 为已标定的立面；返回幕墙带、去重清单、汇总和立面单元。"""
-    require(elevations, "没有立面")
-    if storey_id == "F2":
-        height = storey_height(floors)
-        base = one_floor(floors, "F2")
-    else:
-        base, height = storey_window(floors, storey_id)
-    storey_label = {"F1": "首层", "F2": "二层", "F3": "三层"}.get(storey_id, storey_id)
+    if not allow_empty:
+        require(elevations, "没有立面")
+    base, height = storey_window(floors, storey_id)
+    storey_label = storey_cn_name(storey_id)
+    bounds = derive_facade_bounds(gaps, plan_bounds_mm)
     units = []
     facades = []
     for elevation in elevations:
@@ -583,6 +654,7 @@ def build(
                 elevation["cal"]["vertical"],
                 elevation["cal"]["side"],
                 allow_stepped_facade=allow_stepped_facade,
+                facade_bounds=bounds,
             )
             if plane is None:
                 continue

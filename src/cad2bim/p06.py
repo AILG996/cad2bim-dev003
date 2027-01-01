@@ -151,6 +151,11 @@ def summarize(view, checks):
             )
         },
         intersections=[] if reason else view["intersections"],
+        **(
+            {"raw_intersections": view["intersections"]}
+            if reason and "同名轴距与题面不符" in reason and view.get("intersections")
+            else {}
+        ),
     )
 
 
